@@ -2711,6 +2711,15 @@ async def email_inbound_webhook(request: Request):
             return JSONResponse(content={"ok": False, "error": "unauthorized"}, status_code=401)
     try:
         body = await request.json()
+        # Lender mail is claimed first: lead ingest only matches senders that
+        # exist in `leads`, so SBA/SBDC replies would otherwise be dropped.
+        try:
+            import loan_outreach
+
+            for r in await loan_outreach.handle_inbound(body):
+                print(f"[outreach] replied to {r['sender']}: {r['status']}", flush=True)
+        except Exception as exc:
+            print(f"[email-inbound] outreach reply failed: {exc}", flush=True)
         result = inbound_email.handle_webhook_payload(
             body, "broom", os.getenv("SMTP_FROM", "") or "hello@bizstackperks.com"
         )
