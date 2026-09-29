@@ -1,4 +1,4 @@
-# Without this, `COPY . .` in the Dockerfile pulls in the local venv/ (1.3GB,
+# Without this, `COPY . .` in the Dockerfile packaged the local venv/ (1.3GB)
 # wrong Python version) plus caches and agent state. The image still builds but
 # containers are killed on deploy, and every `railway up` takes minutes.
 .git
@@ -9,6 +9,9 @@
 venv/
 .venv/
 myenv/
+
+# vendored SDK checkout — 1.1GB, and the package is already in requirements.txt
+signalwire-python/
 
 __pycache__/
 *.py[cod]
