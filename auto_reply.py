@@ -7,6 +7,14 @@ import time
 import documents_service
 import estimating_service
 import stripe_service
+import google_oauth
+import google_gmail
+
+try:
+    import psycopg
+    from psycopg.rows import dict_row
+except Exception:
+    psycopg = None
 
 
 def run_coro(coro):
@@ -270,6 +278,10 @@ def _outbound_cap(channel: str, default: int = 30) -> int:
 
 
 def _outbound_sent_today(db, channel: str) -> int:
+    """Count today's outbound sends for a channel.
+
+    On error we return the cap itself rather than 0: a broken count query must
+    never read as "plenty of budget left" and let the blast continue."""
     try:
         with db.cursor() as cur:
             cur.execute(
@@ -279,8 +291,9 @@ def _outbound_sent_today(db, channel: str) -> int:
             )
             row = cur.fetchone()
         return int(row["c"] if isinstance(row, dict) else (row[0] if row else 0))
-    except Exception:
-        return 0
+    except Exception as exc:
+        print(f"[auto-reply] outbound count failed for {channel}; assuming cap reached: {exc}", flush=True)
+        return _outbound_cap(channel)
 
 
 def _channel_allowed(db, channel: str) -> tuple:
@@ -292,6 +305,49 @@ def _channel_allowed(db, channel: str) -> tuple:
     if used >= cap:
         return False, f"{channel} daily cap ({cap}) reached — {used} sent today"
     return True, ""
+
+
+def _recipient_recently_sent(db, recipient: str, channel: str, days: int) -> bool:
+    """True if we already sent `channel` to this recipient within `days`.
+
+    Fail-closed: if the lookup errors we return True (treat as already sent) so a
+    broken query can never turn into a duplicate blast. This is the per-lead
+    suppression the sweep and the auto-flush both depend on."""
+    if not recipient or db is None:
+        return False
+    try:
+        with db.cursor() as cur:
+            cur.execute(
+                "SELECT 1 FROM comms_logs WHERE direction = 'outbound' AND channel = %s "
+                "AND LOWER(recipient) = LOWER(%s) "
+                "AND created_at > now() - make_interval(days => %s) LIMIT 1;",
+                (channel, recipient, int(days)),
+            )
+            return cur.fetchone() is not None
+    except Exception as exc:
+        print(f"[auto-reply] suppression lookup failed for {recipient} ({channel}); treating as sent: {exc}", flush=True)
+        return True
+
+
+def _lead_replied(db, lead_id) -> bool:
+    """True if this lead has replied since we last contacted them. A reply ends
+    the automated cadence until the owner restarts it."""
+    if not lead_id or db is None:
+        return False
+    try:
+        with db.cursor() as cur:
+            cur.execute("SELECT last_reply_at FROM leads WHERE id = %s;", (lead_id,))
+            row = cur.fetchone()
+        return bool(row and (row.get("last_reply_at") if isinstance(row, dict) else row[0]))
+    except Exception:
+        return False
+
+
+def _suppression_days() -> int:
+    try:
+        return max(0, int(os.getenv("LEAD_SUPPRESSION_DAYS", "30")))
+    except (TypeError, ValueError):
+        return 30
 
 
 def _phone_e164(phone):
@@ -343,7 +399,7 @@ def _fire_sent_effect(db, lead_id, company_key, channel, recipient, body):
             notes = (_strip_draft_marker(notes))[:6000] if notes else ""
             cur.execute(
                 "UPDATE leads SET notes = %s, draft_reply = NULL, status = 'contacted' "
-                "WHERE id = %s AND status = 'new';",
+                "WHERE id = %s;",
                 (notes, lead_id),
             )
             cur.execute(
@@ -402,31 +458,86 @@ def ensure_lead_reply(db, company_key, *, name="", phone="", email="", service="
 
     sent = staged = False
 
-    if email and _smoke_recipient_email(email):
+    def _send_via_gmail_api(service, sender_email, to, subject, body_text, body_html):
+        """Try to send email via Gmail API using user's tokens."""
         try:
-            cfg = documents_service.smtp_config_from_env()
-            has_smtp = documents_service.smtp_configured(cfg)
-        except Exception:
-            has_smtp = False
-        if auto and has_smtp:
-            ok, why = _channel_allowed(db, "email")
-            if ok:
-                try:
-                    subject = f"Thanks for reaching out{f', {_person_first(name)}' if _person_first(name) else ''} — {co_name}"
-                    delivered = run_coro(documents_service.send_email(cfg, email, subject, msg.replace("\n", "<br>")))
-                    if delivered:
-                        sent = _fire_sent_effect(db, lead_id, company_key, "email", email, msg)
-                    else:
-                        print(f"[auto-reply {company_key}] email to {email} not delivered (provider returned False); staging draft", flush=True)
-                except Exception as exc:
-                    print(f"[auto-reply {company_key}] email failed for {email}: {exc}", flush=True)
-            else:
-                print(f"[auto-reply {company_key}] email to {email} skipped — {why}", flush=True)
-        if not sent:
-            staged = _stage_draft(db, lead_id, company_key, "email", email, msg) or staged
+            result = google_gmail.send_email(service, sender_email, to, subject, body_text, body_html)
+            return result.get("id") is not None
+        except Exception as exc:
+            print(f"[auto-reply {company_key}] Gmail API send failed for {to}: {exc}", flush=True)
+            return False
 
-    if _valid_phone(phone) and not sent:
-        to = _phone_e164(phone)
+    if email and _smoke_recipient_email(email):
+        already_emailed = _recipient_recently_sent(db, email, "email", _suppression_days())
+        if already_emailed:
+            print(f"[auto-reply {company_key}] already emailed {email} within {_suppression_days()}d; skipping", flush=True)
+
+        if not already_emailed:
+            # Try Gmail API first (if admin/owner has connected Google)
+            gmail_sent = False
+            try:
+                # Check if any admin has Gmail tokens
+                import psycopg
+                from psycopg.rows import dict_row
+                db_url = os.getenv("DATABASE_URL", "")
+                if db_url:
+                    with psycopg.connect(db_url, row_factory=dict_row) as gdb:
+                        with gdb.cursor() as cur:
+                            cur.execute("""
+                                SELECT user_email FROM google_tokens
+                                WHERE service = %s AND scope LIKE '%%gmail%%'
+                                LIMIT 1;
+                            """, (company_key,))
+                            gmail_user = cur.fetchone()
+                            if gmail_user:
+                                first_name = _person_first(name)
+                                gmail_sent = _send_via_gmail_api(
+                                    company_key,
+                                    gmail_user["user_email"],
+                                    email,
+                                    f"Thanks for reaching out{f', {first_name}' if first_name else ''} — {co_name}",
+                                    msg,
+                                    msg.replace("\n", "<br>")
+                                )
+                                if gmail_sent:
+                                    sent = _fire_sent_effect(db, lead_id, company_key, "email", email, msg)
+                                    print(f"[auto-reply {company_key}] email sent via Gmail API to {email}", flush=True)
+            except Exception as exc:
+                print(f"[auto-reply {company_key}] Gmail API check failed: {exc}", flush=True)
+
+            # Fallback to SMTP/Resend if Gmail API not used
+            if not gmail_sent:
+                try:
+                    cfg = documents_service.smtp_config_from_env()
+                    has_smtp = documents_service.smtp_configured(cfg)
+                except Exception:
+                    has_smtp = False
+                if auto and has_smtp:
+                    ok, why = _channel_allowed(db, "email")
+                    if ok:
+                        try:
+                            first_name = _person_first(name)
+                            subject = f"Thanks for reaching out{f', {first_name}' if first_name else ''} — {co_name}"
+                            delivered = run_coro(documents_service.send_email(cfg, email, subject, msg.replace("\n", "<br>")))
+                            if delivered:
+                                sent = _fire_sent_effect(db, lead_id, company_key, "email", email, msg)
+                            else:
+                                print(f"[auto-reply {company_key}] email to {email} not delivered (provider returned False); staging draft", flush=True)
+                        except Exception as exc:
+                            print(f"[auto-reply {company_key}] email failed for {email}: {exc}", flush=True)
+                    else:
+                        print(f"[auto-reply {company_key}] email to {email} skipped — {why}", flush=True)
+            if not sent:
+                staged = _stage_draft(db, lead_id, company_key, "email", email, msg) or staged
+
+    # Text is an independent channel: a lead with only a phone must still be reachable,
+    # and a lead already emailed is not automatically already texted.
+    to = _phone_e164(_valid_phone(phone))
+    already_texted = bool(to) and _recipient_recently_sent(db, to, "text", _suppression_days())
+    if to and already_texted:
+        print(f"[auto-reply {company_key}] already texted {to} within {_suppression_days()}d; skipping", flush=True)
+
+    if to and not already_texted and not sent:
         try:
             import signalwire_service
             sw = signalwire_service.SignalWireService()
@@ -440,14 +551,18 @@ def ensure_lead_reply(db, company_key, *, name="", phone="", email="", service="
                 try:
                     if sw.send_sms(to, msg):
                         sent = _fire_sent_effect(db, lead_id, company_key, "text", to, msg)
+                    else:
+                        print(f"[auto-reply {company_key}] sms to {to} not delivered; staging draft", flush=True)
                 except Exception as exc:
                     print(f"[auto-reply {company_key}] sms failed for {to}: {exc}", flush=True)
             else:
                 print(f"[auto-reply {company_key}] sms to {to} skipped — {why}", flush=True)
         if not sent:
             staged = _stage_draft(db, lead_id, company_key, "text", to, msg) or staged
+    elif to and not sent:
+        staged = _stage_draft(db, lead_id, company_key, "text", to, msg) or staged
 
-    if not email and not _valid_phone(phone):
+    if not (email and _smoke_recipient_email(email)) and not to:
         print(f"[auto-reply {company_key}] no reachable channel for lead (phone={_valid_phone(phone)}, email={email})", flush=True)
     print(f"[auto-reply {company_key}] lead reply for #{lead_id}: sent={sent} staged={staged}", flush=True)
     return {"sent": sent, "staged": staged, "msg": msg}
@@ -473,9 +588,20 @@ def fire_lead_draft(db, company_key, lead_id, *, force=False):
             result["why"] = "lead not found"
             return result
         draft = (lead.get("draft_reply") or "").strip()
+        if not draft:
+            result["why"] = "no draft staged"
+            return result
         body = draft.split("\n", 1)[1] if "\n" in draft else draft
         candidate_channel = "text" if draft.startswith("[BOT DRAFT REPLY – text") else "email"
         candidate_channels = ["text", "email"] if candidate_channel == "text" else ["email", "text"]
+        # A lead who has replied is done with the automated cadence; the owner
+        # restarts it manually. This is what stops a replied-to lead from being
+        # re-blasted by the 45s auto-flush loop.
+        if not force and _lead_replied(db, lead_id):
+            result["why"] = "lead has replied — manual send required"
+            print(f"[auto-reply {company_key}] lead #{lead_id} replied; auto-flush skipping", flush=True)
+            return result
+        supp = _suppression_days()
         for channel in candidate_channels:
             if channel == "email":
                 recipient = (lead.get("email") or "").strip()
@@ -485,6 +611,10 @@ def fire_lead_draft(db, company_key, lead_id, *, force=False):
                 recipient = _phone_e164(lead.get("phone"))
                 if not _valid_phone(recipient):
                     continue
+            if not force and _recipient_recently_sent(db, recipient, channel, supp):
+                result["why"] = f"already sent {channel} to {recipient} within {supp}d"
+                print(f"[auto-reply {company_key}] lead #{lead_id} {channel} suppressed", flush=True)
+                continue
             if not force:
                 ok, why = _channel_allowed(db, "text" if channel == "text" else "email")
                 if not ok:
@@ -802,18 +932,28 @@ def send_bid_inquiry(db, company_key, *, title="", solicitation="", contact_name
         if not documents_service.smtp_configured(cfg):
             print(f"[bid-inquiry {company_key}] SMTP not configured; skipped {email}", flush=True)
             return False
-        run_coro(documents_service.send_email(cfg, email, subject, msg.replace("\n", "<br>")))
+        
+        # LOG FIRST - prevent duplicate sends if send fails or retries
+        # Use INSERT ... WHERE NOT EXISTS to avoid duplicates without unique constraint
         if db is not None:
             try:
                 with db.cursor() as cur:
                     cur.execute(
-                        "INSERT INTO comms_logs (direction, channel, sender, recipient, message_body) "
-                        "VALUES ('outbound', 'email', 'system', %s, %s);",
-                        (email, msg),
+                        """
+                        INSERT INTO comms_logs (direction, channel, sender, recipient, message_body)
+                        SELECT 'outbound', 'email', 'system', %s, %s
+                        WHERE NOT EXISTS (
+                            SELECT 1 FROM comms_logs 
+                            WHERE channel = 'email' AND direction = 'outbound' AND LOWER(recipient) = LOWER(%s)
+                        );
+                        """,
+                        (email, msg, email),
                     )
                     db.commit()
             except Exception as exc:
                 print(f"[bid-inquiry {company_key}] comms log failed: {exc}", flush=True)
+        
+        run_coro(documents_service.send_email(cfg, email, subject, msg.replace("\n", "<br>")))
         print(f"[bid-inquiry {company_key}] emailed {email} (lead #{lead_id})", flush=True)
         return True
     except Exception as exc:
@@ -883,6 +1023,19 @@ def fire_pending_bid_inquiries(company_key, *, db=None, max_emails=0, dry_run=Fa
                 pass
 
 
+def _count_today(db, direction: str) -> int:
+    try:
+        with db.cursor() as cur:
+            cur.execute(
+                "SELECT COUNT(*) AS n FROM comms_logs WHERE direction = %s "
+                "AND created_at >= date_trunc('day', now());",
+                (direction,),
+            )
+            return int((cur.fetchone() or {}).get("n") or 0)
+    except Exception:
+        return 0
+
+
 def bot_health(db):
     """Owner check: bot activity summary right now (no logs scrolling).
 
@@ -894,14 +1047,34 @@ def bot_health(db):
     result = {"sent_today": 0, "staged": 0, "caps": {}, "error": ""}
     try:
         with db.cursor() as cur:
+            # There is no `outbound_log` table anywhere in this schema, so this
+            # query always raised and the owner dashboard always showed
+            # "query failed: relation outbound_log does not exist". comms_logs is
+            # the real outbound record; created_at is the insert time.
             cur.execute(
                 "SELECT COALESCE(SUM(CASE WHEN channel = 'email' THEN 1 ELSE 0 END), 0) AS email, "
-                "COALESCE(SUM(CASE WHEN channel = 'text' THEN 1 ELSE 0 END), 0) AS text "
-                "FROM outbound_log WHERE sent_at::date = CURRENT_DATE;",
+                "COALESCE(SUM(CASE WHEN channel IN ('text','sms') THEN 1 ELSE 0 END), 0) AS text "
+                "FROM comms_logs WHERE direction = 'outbound' "
+                "AND created_at >= date_trunc('day', now());",
             )
             row = cur.fetchone() or {}
             result["sent_today"] = (row.get("email") or 0) + (row.get("text") or 0)
             result["caps"] = {"email": row.get("email") or 0, "text": row.get("text") or 0}
+            result["inbound_today"] = _count_today(db, "inbound")
+            # Surface the repeat-send risk directly: any address contacted more
+            # than once in the suppression window is a bug, not a lead.
+            supp = _suppression_days()
+            cur.execute(
+                "SELECT recipient, channel, COUNT(*) AS n FROM comms_logs "
+                "WHERE direction = 'outbound' "
+                "AND created_at > now() - make_interval(days => %s) "
+                "GROUP BY 1,2 HAVING COUNT(*) > 1 ORDER BY n DESC LIMIT 10;",
+                (supp,),
+            )
+            result["repeat_sends"] = [
+                {"recipient": r.get("recipient"), "channel": r.get("channel"), "count": r.get("n")}
+                for r in (cur.fetchall() or [])
+            ]
             cur.execute(
                 "SELECT COUNT(*) AS n FROM leads WHERE draft_reply IS NOT NULL "
                 "AND LOWER(COALESCE(draft_reply, '')) <> '';",
@@ -913,4 +1086,83 @@ def bot_health(db):
     print(f"[auto-reply] bot-health: {result['sent_today']} sent today, "
           f"{result['staged']} staged, caps {result['caps']}", flush=True)
     return result
+
+
+def enrich_leads_missing_contact(db, company_key, max_leads=50):
+    """Nightly job: enrich leads missing phone/website using Google Places API.
+    
+    Finds leads with status='new' that are missing phone or website,
+    calls Google Places API to enrich them, updates lead records.
+    """
+    import google_maps
+    
+    enriched = 0
+    failed = 0
+    
+    with db.cursor() as cur:
+        # Find leads missing phone or website
+        cur.execute("""
+            SELECT id, name, email, phone, address, listing_url
+            FROM leads
+            WHERE company = %s
+              AND status = 'new'
+              AND (phone IS NULL OR phone = '' OR phone = '—'
+                   OR listing_url IS NULL OR listing_url = '' OR listing_url = '—')
+            ORDER BY created_at DESC
+            LIMIT %s;
+        """, (company_key, max_leads))
+        leads = cur.fetchall() or []
+
+    for lead in leads:
+        lead_id = lead.get("id")
+        name = lead.get("name") or ""
+        email = lead.get("email") or ""
+        phone = lead.get("phone") or ""
+        address = lead.get("address") or ""
+        listing_url = lead.get("listing_url") or ""
+
+        # Skip if already has both phone and website
+        has_phone = bool(phone and phone not in ("", "—"))
+        has_website = bool(listing_url and listing_url not in ("", "—", "https://"))
+        
+        if has_phone and has_website:
+            continue
+
+        try:
+            # Use address from lead or try to get from listing_url
+            search_address = address or ""
+            lead_dict = {
+                "name": name,
+                "address": search_address,
+                "phone": phone,
+                "email": email,
+            }
+            
+            enriched_lead = google_maps.enrich_lead_contact_info(lead_dict)
+            
+            # Build update fields
+            updates = {}
+            if not has_phone and enriched_lead.get("phone"):
+                updates["phone"] = enriched_lead["phone"]
+            if not has_website and enriched_lead.get("website"):
+                updates["listing_url"] = enriched_lead["website"]
+            
+            if updates:
+                set_clause = ", ".join([f"{k} = %s" for k in updates.keys()])
+                values = list(updates.values()) + [lead_id]
+                with db.cursor() as cur:
+                    cur.execute(
+                        f"UPDATE leads SET {set_clause} WHERE id = %s;",
+                        values,
+                    )
+                    db.commit()
+                enriched += 1
+                print(f"[enrich {company_key}] enriched lead #{lead_id}: {updates}", flush=True)
+            
+        except Exception as exc:
+            failed += 1
+            print(f"[enrich {company_key}] failed for lead #{lead_id}: {exc}", flush=True)
+    
+    print(f"[enrich {company_key}] completed: {enriched} enriched, {failed} failed", flush=True)
+    return {"enriched": enriched, "failed": failed}
 

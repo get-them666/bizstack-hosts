@@ -245,7 +245,10 @@ def _mark_seen(M, num) -> None:
 def _email_due(conn, email_addr: str) -> bool:
     """True if a lead address should be emailed now: never contacted, or last outbound contact was
     more than EMAIL_FOLLOWUP_DAYS ago. This emails EVERY lead (first touch) and re-engages
-    unconverted leads on a cadence, WITHOUT re-emailing every poll pass (which would be spam)."""
+    unconverted leads on a cadence, WITHOUT re-emailing every poll pass (which would be spam).
+
+    Fail-CLOSED: if the lookup errors we return False. Returning True on error (the old
+    behaviour) meant a transient DB blip turned every poll pass into a full re-blast."""
     days = EMAIL_FOLLOWUP_DAYS
     try:
         with conn.cursor() as cur:
@@ -255,8 +258,9 @@ def _email_due(conn, email_addr: str) -> bool:
                 (email_addr, days),
             )
             return cur.fetchone() is None
-    except Exception:
-        return True
+    except Exception as e:
+        print(f"📧[emailbot] due-check failed for {email_addr}; treating as NOT due: {e}", flush=True)
+        return False
 
 
 def _email_lead(conn, company: str, row: dict) -> bool:
@@ -320,6 +324,10 @@ def email_outstanding_leads() -> int:
                     "FROM leads WHERE company = %s "
                     "AND email IS NOT NULL AND LOWER(email) <> '' AND LOWER(email) NOT LIKE %s "
                     "AND draft_reply IS NULL "
+                    # A lead who has replied is out of the automated cadence; the
+                    # owner resumes contact manually. last_reply_at used to be
+                    # written by the inbound path and read by nothing.
+                    "AND last_reply_at IS NULL "
                     "ORDER BY id DESC LIMIT 1000;",
                     (company, "%@lead.local"),
                 )

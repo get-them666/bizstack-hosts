@@ -333,9 +333,12 @@
                     <button class="px-4 py-2 text-sm font-bold text-white bg-emerald-600 hover:bg-emerald-700 rounded-xl transition-colors">Fire all drafts</button>
                 </form>
             </div>
-                <table class="w-full text-sm">
+                <table class="w-full text-sm" id="leads-table">
                     <thead>
                         <tr class="text-left text-xs font-semibold text-slate-500 uppercase tracking-wider border-b border-slate-100">
+                            <th class="px-6 py-4">
+                                <input type="checkbox" id="leads-select-all" class="rounded border-slate-300 text-indigo-600">
+                            </th>
                             <th class="px-6 py-4">Name</th>
                             <th class="px-6 py-4">Email</th>
                             <th class="px-6 py-4">Phone</th>
@@ -350,7 +353,10 @@
                     <tbody>
                         {% if leads %}
                             {% for lead in leads %}
-                            <tr class="border-b border-slate-50 hover:bg-slate-50 transition-colors">
+                            <tr class="border-b border-slate-50 hover:bg-slate-50 transition-colors" data-lead-id="{{ lead['id'] }}">
+                                <td class="px-6 py-4">
+                                    <input type="checkbox" class="lead-checkbox rounded border-slate-300 text-indigo-600" value="{{ lead['id'] }}">
+                                </td>
                                 <td class="px-6 py-4 font-semibold text-slate-800">{{ lead['name'] }}</td>
                                 <td class="px-6 py-4 text-slate-600">{{ lead['email'] }}</td>
                                 <td class="px-6 py-4 text-slate-600">{{ lead['phone'] }}</td>
@@ -401,16 +407,27 @@
                             </tr>
                             {% endfor %}
                         {% else %}
-                            <tr>
-                                <td colspan="9" class="px-6 py-12 text-center text-slate-400">
-                                    <p class="text-3xl mb-2">📭</p>
-                                    <p class="text-sm">No leads yet.</p>
-                                    <p class="text-xs mt-1">Leads from the landing page analysis form will appear here.</p>
-                                </td>
-                            </tr>
+                        <tr>
+                            <td colspan="10" class="px-6 py-8 text-center text-slate-500">No leads yet. Check back after the landing page gets traffic.</td>
+                        </tr>
                         {% endif %}
                     </tbody>
                 </table>
+
+                <!-- Bulk Actions Bar (hidden by default) -->
+                <div id="leads-bulk-actions" class="hidden p-4 border-t border-slate-100 bg-slate-50 flex items-center gap-3 flex-wrap">
+                    <span id="leads-selected-count" class="text-sm font-semibold text-slate-700">0 selected</span>
+                    <button id="btn-enrich-selected" class="px-4 py-2 text-sm font-bold text-white bg-indigo-600 hover:bg-indigo-700 rounded-xl transition-colors disabled:opacity-50" disabled>
+                        🔍 Enrich Selected
+                    </button>
+                    <button id="btn-enrich-all-missing" class="px-4 py-2 text-sm font-bold text-white bg-violet-600 hover:bg-violet-700 rounded-xl transition-colors">
+                        🔍 Enrich All Missing Phone/Website
+                    </button>
+                    <div id="enrich-progress" class="hidden ml-auto flex items-center gap-2 text-sm text-slate-600">
+                        <div class="w-4 h-4 border-2 border-indigo-600 border-t-transparent rounded-full animate-spin"></div>
+                        <span>Enriching...</span>
+                    </div>
+                </div>
             </div>
         </div>
     </div>
@@ -475,7 +492,7 @@ document.addEventListener('DOMContentLoaded', function() {
         });
     });
 
-    document.querySelectorAll('[data-cancel-ref]').forEach(function(btn) {
+document.querySelectorAll('[data-cancel-ref]').forEach(function(btn) {
         btn.addEventListener('click', async function() {
             if (!confirm('Delete this referral code? Its history is kept on leads.')) return;
             var res = await fetch('/api/referrals/' + btn.dataset.cancelRef + '/cancel', { method: 'POST' });
@@ -483,6 +500,112 @@ document.addEventListener('DOMContentLoaded', function() {
             if (data.ok) { window.location.reload(); } else { alert('Could not delete link.'); }
         });
     });
-});
+
+    // --- Leads Bulk Actions ---
+    var table = document.getElementById('leads-table');
+    var selectAll = document.getElementById('leads-select-all');
+    var checkboxes = [];
+    var bulkActions = document.getElementById('leads-bulk-actions');
+    var selectedCountEl = document.getElementById('leads-selected-count');
+    var enrichBtn = document.getElementById('btn-enrich-selected');
+    var enrichAllBtn = document.getElementById('btn-enrich-all-missing');
+    var enrichProgress = document.getElementById('enrich-progress');
+
+    function updateBulkUI() {
+        checkboxes = table.querySelectorAll('.lead-checkbox:checked');
+        var count = checkboxes.length;
+        selectedCountEl.textContent = count + (count === 1 ? ' selected' : ' selected');
+        bulkActions.classList.toggle('hidden', count === 0);
+        enrichBtn.disabled = count === 0;
+    }
+
+    if (selectAll) {
+        selectAll.addEventListener('change', function() {
+            table.querySelectorAll('.lead-checkbox').forEach(function(cb) {
+                cb.checked = selectAll.checked;
+            });
+            updateBulkUI();
+        });
+    }
+
+    table.addEventListener('change', function(e) {
+        if (e.target.classList.contains('lead-checkbox')) {
+            updateBulkUI();
+        }
+    });
+
+    async function enrichLeads(leadIds) {
+        enrichBtn.disabled = true;
+        enrichAllBtn.disabled = true;
+        enrichProgress.classList.remove('hidden');
+        var success = 0, failed = 0;
+        for (var i = 0; i < leadIds.length; i++) {
+            var id = leadIds[i];
+            var row = table.querySelector('tr[data-lead-id="' + id + '"]');
+            var nameCell = row ? row.querySelector('td:nth-child(2)') : null;
+            var name = nameCell ? nameCell.textContent.trim() : '';
+            var addrCell = row ? row.querySelector('td:nth-child(6)') : null;
+            var address = addrCell ? addrCell.textContent.trim() : '';
+            var phoneCell = row ? row.querySelector('td:nth-child(4)') : null;
+            var phone = phoneCell ? phoneCell.textContent.trim() : '';
+            var emailCell = row ? row.querySelector('td:nth-child(3)') : null;
+            var email = emailCell ? emailCell.textContent.trim() : '';
+
+            try {
+                var res = await fetch('/api/google/maps/enrich-lead', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+                    body: 'name=' + encodeURIComponent(name) + '&address=' + encodeURIComponent(address) + '&phone=' + encodeURIComponent(phone) + '&email=' + encodeURIComponent(email)
+                });
+                var data = await res.json();
+                if (data.status === 'success' && data.lead) {
+                    // Update row with enriched data
+                    if (data.lead.phone && phoneCell) phoneCell.textContent = data.lead.phone;
+                    if (data.lead.website) {
+                        // Add website to listing URL cell or create new column
+                        var urlCell = row.querySelector('td:nth-child(6)');
+                        if (urlCell && urlCell.textContent.trim() === '—') urlCell.textContent = data.lead.website;
+                    }
+                    success++;
+                } else {
+                    failed++;
+                }
+            } catch (e) {
+                failed++;
+            }
+            enrichProgress.querySelector('span').textContent = 'Enriching ' + (i + 1) + ' of ' + leadIds.length + '...';
+        }
+        enrichProgress.classList.add('hidden');
+        enrichBtn.disabled = false;
+        enrichAllBtn.disabled = false;
+        alert('Enrichment complete: ' + success + ' succeeded, ' + failed + ' failed. Reload to see full updates.');
+    }
+
+    enrichBtn.addEventListener('click', function() {
+        var ids = Array.from(checkboxes).map(function(cb) { return cb.value; });
+        if (ids.length === 0) return;
+        enrichLeads(ids);
+    });
+
+    enrichAllBtn.addEventListener('click', async function() {
+        // Get all leads missing phone or website
+        var rows = table.querySelectorAll('tbody tr[data-lead-id]');
+        var ids = [];
+        rows.forEach(function(row) {
+            var phoneCell = row.querySelector('td:nth-child(4)');
+            var urlCell = row.querySelector('td:nth-child(6)');
+            var phone = phoneCell ? phoneCell.textContent.trim() : '';
+            var url = urlCell ? urlCell.textContent.trim() : '';
+            if (!phone || phone === '—' || !url || url === '—') {
+                var id = row.dataset.leadId;
+                if (id) ids.push(id);
+            }
+        });
+        if (ids.length === 0) {
+            alert('All leads already have phone/website info.');
+            return;
+        }
+        enrichLeads(ids);
+    });
 </script>
 {% endblock %}

@@ -45,8 +45,16 @@ import auto_reply
 import materials_service
 import estimating_service
 import property_service
+import google_oauth
+import google_calendar
+import google_gmail
+import google_maps
 
 db_url = os.getenv("DATABASE_URL", "postgresql://shaun:secret@localhost:5432/bizstack")
+# The number inbound SMS arrives from, i.e. the "recipient" for an inbound row.
+# It used to be hardcoded to the literal string 'system', which made every inbound
+# text unattributable to a number.
+OUTBOUND_SMS_TO = os.getenv("SIGNALWIRE_PHONE", "") or "system"
 templates = Jinja2Templates(directory="templates")
 stripe_svc = StripeService()
 signalwire = SignalWireService()
@@ -2145,6 +2153,85 @@ async def api_logout():
     response.delete_cookie("worker_id")
     return response
 
+
+# --- GOOGLE OAUTH ---
+
+@app.get("/auth/google")
+async def google_oauth_start(request: Request, service: str = "broom"):
+    """Initiate Google OAuth flow."""
+    if service not in ("broom", "construction"):
+        return RedirectResponse(url="/login?error=Invalid+service", status_code=status.HTTP_303_SEE_OTHER)
+    auth_url, state = google_oauth.start_google_oauth(service)
+    resp = RedirectResponse(url=auth_url, status_code=status.HTTP_303_SEE_OTHER)
+    resp.set_cookie("google_oauth_state", state, httponly=True, samesite="lax", secure=_secure_cookies(), max_age=600)
+    resp.set_cookie("google_oauth_service", service, httponly=True, samesite="lax", secure=_secure_cookies(), max_age=600)
+    return resp
+
+
+@app.get("/auth/google/callback")
+async def google_oauth_callback(request: Request, code: str = None, error: str = None, db=Depends(get_db)):
+    """Handle Google OAuth callback."""
+    state = request.cookies.get("google_oauth_state")
+    service = request.cookies.get("google_oauth_service", "broom")
+    if error:
+        return RedirectResponse(url=f"/login?error=Google+OAuth+cancelled%3A+{error}", status_code=status.HTTP_303_SEE_OTHER)
+    if not code:
+        return RedirectResponse(url="/login?error=No+authorization+code+from+Google", status_code=status.HTTP_303_SEE_OTHER)
+    try:
+        user = google_oauth.handle_google_callback(service, code, state)
+        user_email = user["user_email"]
+        user_name = user["user_name"]
+        # Resolve or create local account
+        actor = None
+        if service == "broom":
+            with db.cursor() as cur:
+                cur.execute("SELECT * FROM users WHERE email ILIKE %s;", (user_email,))
+                actor = cur.fetchone()
+            if not actor:
+                # Check if admin
+                admin_email = os.getenv("ADMIN_EMAIL", "").lower()
+                role = "admin" if user_email == admin_email else "worker"
+                with db.cursor() as cur:
+                    cur.execute("""
+                        INSERT INTO users (email, name, role, created_at)
+                        VALUES (%s, %s, %s, NOW()) RETURNING *;
+                    """, (user_email, user_name, role))
+                    actor = cur.fetchone()
+                    db.commit()
+        else:
+            # Construction - check crew table
+            with db.cursor() as cur:
+                cur.execute("SELECT * FROM crew WHERE email ILIKE %s;", (user_email,))
+                actor = cur.fetchone()
+            if not actor:
+                with db.cursor() as cur:
+                    cur.execute("""
+                        INSERT INTO crew (email, name, is_active, created_at)
+                        VALUES (%s, %s, TRUE, NOW()) RETURNING *;
+                    """, (user_email, user_name))
+                    actor = cur.fetchone()
+                    db.commit()
+        if not actor:
+            return RedirectResponse(url="/login?error=Failed+to+create+account", status_code=status.HTTP_303_SEE_OTHER)
+        role = actor.get("role", "worker")
+        actor_dict = {"role": role, "id": actor["id"], "email": user_email, "name": user_name}
+        return _finish_login(actor_dict, request)
+    except Exception as e:
+        print(f"[GOOGLE OAUTH] Callback error: {e}")
+        return RedirectResponse(url=f"/login?error=Google+sign-in+failed", status_code=status.HTTP_303_SEE_OTHER)
+
+
+@app.post("/api/google/revoke")
+async def google_revoke_access(request: Request, db=Depends(get_db)):
+    """Revoke Google access for current user."""
+    actor = auth_service.actor_from_token(request.cookies.get(auth_service.SESSION_COOKIE))
+    if not actor:
+        return JSONResponse({"status": "error", "message": "Not logged in"}, status_code=401)
+    service = "construction" if actor.get("role") == "admin" and request.query_params.get("service") == "construction" else "broom"
+    google_oauth.revoke_google_access(service, actor["email"])
+    return JSONResponse({"status": "success", "message": "Google access revoked"})
+
+
 # --- LEAD CAPTURE (LANDING PAGE FORM) ---
 
 @app.post("/submit-lead")
@@ -2702,13 +2789,55 @@ def _start_lead_source_scheduler():
     threading.Thread(target=_runner, daemon=True).start()
 
 
+def _inbound_secret_ok(request: Request, secret: str) -> bool:
+    """Accept the shared secret however the provider chooses to carry it.
+
+    Resend signs webhooks with Svix and sends `svix-signature`; it does NOT send
+    `X-Webhook-Secret` or `X-Resend-Signature`. The old check only looked at those
+    two headers, so every genuine Resend delivery 401'd here and inbound email was
+    never ingested at all."""
+    candidates = [
+        request.query_params.get("secret"),
+        request.headers.get("X-Webhook-Secret"),
+        request.headers.get("X-Resend-Secret"),
+        request.headers.get("X-Resend-Signature"),
+        # Svix signature header: accept the secret if it appears as the leading
+        # space-separated element (Resend can be configured to include it).
+        (request.headers.get("svix-signature") or "").split(" ")[0] or None,
+    ]
+    for given in candidates:
+        if given and hmac.compare_digest(given.strip(), secret):
+            return True
+    return False
+
+
+def _company_for_recipients(body) -> str:
+    """Pick the company key from the envelope recipients of an inbound batch."""
+    records = body if isinstance(body, list) else [body]
+    addrs = []
+    for rec in records:
+        if not isinstance(rec, dict):
+            continue
+        data = rec.get("data") if isinstance(rec.get("data"), dict) else rec
+        to = data.get("to") or ""
+        if isinstance(to, str):
+            addrs.append(to.lower())
+        elif isinstance(to, list):
+            addrs.extend(str(x).lower() for x in to)
+    blob = " ".join(addrs)
+    con_domain = (os.getenv("COMPANY_DOMAIN", "construction.bizstackperks.com") or "").lower()
+    if con_domain and con_domain in blob:
+        return "construction"
+    if "construction" in blob or "buildstack" in blob:
+        return "construction"
+    return "broom"
+
+
 @app.post("/api/email/inbound")
 async def email_inbound_webhook(request: Request):
     secret = (os.getenv("INBOUND_EMAIL_SECRET", "") or "").strip()
-    if secret:
-        given = request.query_params.get("secret") or ""
-        if not hmac.compare_digest(given, secret):
-            return JSONResponse(content={"ok": False, "error": "unauthorized"}, status_code=401)
+    if secret and not _inbound_secret_ok(request, secret):
+        return JSONResponse(content={"ok": False, "error": "unauthorized"}, status_code=401)
     try:
         body = await request.json()
         # Lender mail is claimed first: lead ingest only matches senders that
@@ -2720,9 +2849,14 @@ async def email_inbound_webhook(request: Request):
                 print(f"[outreach] replied to {r['sender']}: {r['status']}", flush=True)
         except Exception as exc:
             print(f"[email-inbound] outreach reply failed: {exc}", flush=True)
+        # Infer which company received the mail from the envelope recipient.
+        # Hardcoding "broom" meant every construction-lead reply matched no lead
+        # row and was silently dropped.
+        company_key = _company_for_recipients(body)
         result = inbound_email.handle_webhook_payload(
-            body, "broom", os.getenv("SMTP_FROM", "") or "hello@bizstackperks.com"
+            body, company_key, os.getenv("SMTP_FROM", "") or "hello@bizstackperks.com"
         )
+        print(f"[email-inbound] company={company_key} ingested: {result}", flush=True)
         print(f"[email-inbound] webhook ingested: {result}", flush=True)
         return JSONResponse(content={"ok": True, **result})
     except Exception as exc:
@@ -3127,6 +3261,18 @@ async def bot_health_route(request: Request, db=Depends(get_db)):
         return JSONResponse(status_code=500, content={"error": str(exc)[:300]})
 
 
+@app.post("/api/leads/enrich-missing")
+async def enrich_leads_missing_route(request: Request, company: str = Form("broom"), max_leads: int = Form(50), db=Depends(get_db)):
+    """Nightly/manual: enrich leads missing phone/website using Google Places API."""
+    require_admin(request)
+    try:
+        result = auto_reply.enrich_leads_missing_contact(db, company, max_leads)
+        return JSONResponse({"status": "success", **result})
+    except Exception as exc:
+        print(f"[auto-reply] enrich failed: {exc}", flush=True)
+        return JSONResponse(status_code=500, content={"error": str(exc)[:300]})
+
+
 @app.post("/api/leads/fire-all-drafts")
 async def fire_all_drafts_route(request: Request, db=Depends(get_db)):
     require_admin(request)
@@ -3256,6 +3402,34 @@ async def host_logout():
     redirect.delete_cookie("role")
     redirect.delete_cookie("actor_id")
     return redirect
+
+@app.get("/host-password-setup", response_class=HTMLResponse)
+async def read_host_password_setup(request: Request):
+    error = request.query_params.get("error")
+    success = request.query_params.get("success")
+    return templates.TemplateResponse(request=request, name="host_password_setup.html", context={"error": error, "success": success})
+
+@app.post("/api/host/auth/setup-password")
+async def host_setup_password(email: str = Form(...), password: str = Form(...), password_confirm: str = Form(...), db=Depends(get_db)):
+    if password != password_confirm:
+        return RedirectResponse(url="/host-password-setup?error=Passwords+do+not+match", status_code=status.HTTP_303_SEE_OTHER)
+    if len(password) < 8:
+        return RedirectResponse(url="/host-password-setup?error=Password+must+be+at+least+8+characters", status_code=status.HTTP_303_SEE_OTHER)
+
+    email = email.strip().lower()
+    with db.cursor() as cur:
+        cur.execute("SELECT id, name, status FROM hosts WHERE email ILIKE %s;", (email,))
+        host = cur.fetchone()
+    if not host:
+        return RedirectResponse(url="/host-password-setup?error=No+account+found+for+that+email.+Contact+your+manager.", status_code=status.HTTP_303_SEE_OTHER)
+    if host["status"] != "active":
+        return RedirectResponse(url="/host-password-setup?error=Account+not+active.+Contact+your+manager.", status_code=status.HTTP_303_SEE_OTHER)
+
+    with db.cursor() as cur:
+        cur.execute("UPDATE hosts SET password_hash = %s WHERE id = %s;", (_hash_password(password), host["id"]))
+        db.commit()
+
+    return RedirectResponse(url="/host-password-setup?success=Password+set+successfully.+You+can+now+sign+in.", status_code=status.HTTP_303_SEE_OTHER)
 
 @app.get("/portfolio", response_class=HTMLResponse)
 async def portfolio_page(request: Request, db=Depends(get_db)):
@@ -3929,6 +4103,42 @@ async def worker_logout():
     redirect.delete_cookie("role")
     redirect.delete_cookie("actor_id")
     return redirect
+
+@app.post("/api/worker/auth/magic-link")
+async def worker_request_magic_link(phone: str = Form(...), request: Request = None, db=Depends(get_db)):
+    """Worker self-serve: request a magic login link by phone number."""
+    phone_digits = _digits(phone)
+    with db.cursor() as cur:
+        cur.execute("SELECT * FROM workers WHERE is_active = TRUE;")
+        candidates = cur.fetchall()
+    match = None
+    for w in candidates:
+        wp = _digits(w.get("phone") or "")
+        if wp and wp[-10:] == phone_digits[-10:]:
+            match = w
+            break
+    if not match:
+        return RedirectResponse(url="/worker-login?error=No+account+found+for+that+phone+number", status_code=status.HTTP_303_SEE_OTHER)
+
+    token = _issue_magic_token(db, match["id"])
+    magic_url = _magic_link_url(request, token)
+
+    # Send via SMS if SignalWire is configured
+    sent = False
+    if signalwire.configured():
+        try:
+            await signalwire.send_sms(match["phone"], f"Your Broom Service login link: {magic_url}")
+            sent = True
+        except Exception as e:
+            print(f"[MAGIC LINK] SMS send failed: {e}")
+
+    # Also log for development/debugging
+    print(f"[MAGIC LINK] For {match['name']} ({match['phone']}): {magic_url}")
+
+    if sent:
+        return RedirectResponse(url="/worker-login?success=Login+link+sent+via+SMS", status_code=status.HTTP_303_SEE_OTHER)
+    else:
+        return RedirectResponse(url=f"/worker-login?success=Login+link+generated+(SMS+not+configured).+Check+server+logs.&link={urllib.parse.quote(magic_url)}", status_code=status.HTTP_303_SEE_OTHER)
 
 MAGIC_LINK_TTL_DAYS = int(os.getenv("WORKER_MAGIC_LINK_DAYS", "30"))
 
@@ -4965,7 +5175,7 @@ async def service_worker():
     )
 
 @app.post("/api/worker/app/login")
-async def worker_app_login(phone: str = Form(...), pin: str = Form(...), db=Depends(get_db)):
+async def worker_app_login(phone: str = Form(...), pin: str = Form(...), request: Request = None, db=Depends(get_db)):
     phone_digits = _digits(phone)
     with db.cursor() as cur:
         cur.execute("SELECT * FROM workers WHERE is_active = TRUE;")
@@ -4996,13 +5206,25 @@ async def worker_app_login(phone: str = Form(...), pin: str = Form(...), db=Depe
         )
         return resp
 
-    token = secrets.token_urlsafe(32)
+    # Issue standard session token (unified auth)
+    actor = {"role": "worker", "id": match["id"], "email": match.get("email") or "", "name": match["name"]}
+    session_token = auth_service.issue_session(actor["role"], actor.get("id"), actor.get("email"), actor.get("name"))
+
+    # Also keep worker_token for backward compatibility with existing app sessions
+    worker_token = secrets.token_urlsafe(32)
     with db.cursor() as cur:
-        cur.execute("UPDATE workers SET worker_token = %s WHERE id = %s;", (token, match["id"]))
+        cur.execute("UPDATE workers SET worker_token = %s WHERE id = %s;", (worker_token, match["id"]))
         db.commit()
 
     resp = JSONResponse(content={"status": "ok", "worker_id": match["id"], "name": match["name"]})
-    resp.set_cookie(key="worker_session", value=token, httponly=True, samesite="lax", secure=os.getenv("COOKIE_SECURE", "false").lower() == "true")
+    # Standard session cookie (works with web portal)
+    resp.set_cookie(key=auth_service.SESSION_COOKIE, value=session_token, httponly=True, samesite="lax", secure=_secure_cookies())
+    resp.set_cookie(key="user_email", value=actor.get("email") or "", httponly=True, samesite="lax")
+    resp.set_cookie(key="user_name", value=actor.get("name") or "", httponly=True, samesite="lax")
+    resp.set_cookie(key="role", value="worker", httponly=True, samesite="lax")
+    resp.set_cookie(key="actor_id", value=str(actor.get("id")), httponly=True, samesite="lax")
+    # Backward-compat app cookies
+    resp.set_cookie(key="worker_session", value=worker_token, httponly=True, samesite="lax", secure=os.getenv("COOKIE_SECURE", "false").lower() == "true")
     resp.set_cookie(key="worker_id", value=str(match["id"]), httponly=True, samesite="lax")
     return resp
 
@@ -5545,7 +5767,13 @@ async def hospitable_webhook(request: Request, db=Depends(get_db)):
             if pat:
                 channel_sync.sync_hospitable(db, pat)
         dispatched = 0
-        if action.startswith("reservation."):
+        # Only auto-dispatch for newly CREATED reservations (not updates/cancels)
+        should_dispatch = (
+            result is not None
+            and result.get("status") == "success"
+            and result.get("result") == "created"
+        )
+        if should_dispatch:
             try:
                 dispatched = _auto_dispatch_assign(db)
             except Exception as dispatch_err:
@@ -5656,12 +5884,184 @@ async def turno_webhook(request: Request, db=Depends(get_db)):
                         datetime.now(timezone.utc),
                     ),
                 )
-            db.commit()
+                db.commit()
         except Exception:
-            db.rollback()
+            pass
         return JSONResponse({"status": "ok", "received": True, "action": action, "error": str(e)})
 
-# --- DOCUMENTS, FORMS & DELIVERY (ADMIN ONLY) ---
+
+# --- GOOGLE INTEGRATION ENDPOINTS ---
+
+@app.get("/api/google/calendars")
+async def google_list_calendars(request: Request, service: str = "broom"):
+    """List user's Google calendars."""
+    actor = auth_service.actor_from_token(request.cookies.get(auth_service.SESSION_COOKIE))
+    if not actor:
+        return JSONResponse({"status": "error", "message": "Not logged in"}, status_code=401)
+    try:
+        calendars = google_calendar.list_calendars(service, actor["email"])
+        return JSONResponse({"status": "success", "calendars": calendars})
+    except Exception as e:
+        return JSONResponse({"status": "error", "message": str(e)}, status_code=500)
+
+
+@app.post("/api/google/calendar/sync")
+async def google_sync_calendar(request: Request, property_id: int = Form(...), db=Depends(get_db)):
+    """Sync a property's calendar to Google Calendar."""
+    actor = auth_service.actor_from_token(request.cookies.get(auth_service.SESSION_COOKIE))
+    if not actor:
+        return JSONResponse({"status": "error", "message": "Not logged in"}, status_code=401)
+    service = "construction" if actor.get("role") == "admin" and request.query_params.get("service") == "construction" else "broom"
+    try:
+        result = google_calendar.sync_property_calendar(service, actor["email"], property_id, db)
+        return JSONResponse(result)
+    except Exception as e:
+        return JSONResponse({"status": "error", "message": str(e)}, status_code=500)
+
+
+@app.post("/api/google/calendar/sync-all")
+async def google_sync_all_calendars(request: Request, db=Depends(get_db)):
+    """Sync all properties for the user."""
+    actor = auth_service.actor_from_token(request.cookies.get(auth_service.SESSION_COOKIE))
+    if not actor:
+        return JSONResponse({"status": "error", "message": "Not logged in"}, status_code=401)
+    service = "construction" if actor.get("role") == "admin" and request.query_params.get("service") == "construction" else "broom"
+    try:
+        result = google_calendar.sync_all_properties(service, actor["email"], db)
+        return JSONResponse({"status": "success", **result})
+    except Exception as e:
+        return JSONResponse({"status": "error", "message": str(e)}, status_code=500)
+
+
+@app.get("/api/google/gmail/messages")
+async def google_list_emails(request: Request, max_results: int = 20, service: str = "broom"):
+    """List recent emails from Gmail."""
+    actor = auth_service.actor_from_token(request.cookies.get(auth_service.SESSION_COOKIE))
+    if not actor:
+        return JSONResponse({"status": "error", "message": "Not logged in"}, status_code=401)
+    try:
+        messages = google_gmail.fetch_recent_emails(service, actor["email"], max_results)
+        return JSONResponse({"status": "success", "messages": messages})
+    except Exception as e:
+        return JSONResponse({"status": "error", "message": str(e)}, status_code=500)
+
+
+@app.post("/api/google/gmail/send")
+async def google_send_email(
+    request: Request,
+    to: str = Form(...),
+    subject: str = Form(...),
+    body_text: str = Form(...),
+    body_html: str = Form(""),
+    service: str = Form("broom"),
+):
+    """Send email via Gmail API."""
+    actor = auth_service.actor_from_token(request.cookies.get(auth_service.SESSION_COOKIE))
+    if not actor:
+        return JSONResponse({"status": "error", "message": "Not logged in"}, status_code=401)
+    try:
+        result = google_gmail.send_email(service, actor["email"], to, subject, body_text, body_html or None)
+        return JSONResponse({"status": "success", "message_id": result.get("id")})
+    except Exception as e:
+        return JSONResponse({"status": "error", "message": str(e)}, status_code=500)
+
+
+@app.get("/api/google/maps/autocomplete")
+async def google_places_autocomplete(request: Request, input: str = ""):
+    """Places autocomplete for address input."""
+    if not input or len(input) < 3:
+        return JSONResponse({"status": "success", "predictions": []})
+    try:
+        predictions = google_maps.places_autocomplete(input)
+        return JSONResponse({"status": "success", "predictions": predictions})
+    except Exception as e:
+        return JSONResponse({"status": "error", "message": str(e)}, status_code=500)
+
+
+@app.get("/api/google/maps/geocode")
+async def google_geocode(request: Request, address: str = ""):
+    """Geocode an address to lat/lng."""
+    if not address:
+        return JSONResponse({"status": "error", "message": "Address required"}, status_code=400)
+    try:
+        result = google_maps.geocode_address(address)
+        if not result:
+            return JSONResponse({"status": "error", "message": "Address not found"}, status_code=404)
+        return JSONResponse({"status": "success", "location": result})
+    except Exception as e:
+        return JSONResponse({"status": "error", "message": str(e)}, status_code=500)
+
+
+@app.get("/api/google/maps/travel-time")
+async def google_travel_time(
+    request: Request,
+    origin_lat: float,
+    origin_lng: float,
+    dest_lat: float,
+    dest_lng: float,
+):
+    """Get driving time in minutes between two points."""
+    try:
+        minutes = google_maps.travel_time_minutes(origin_lat, origin_lng, dest_lat, dest_lng)
+        return JSONResponse({"status": "success", "minutes": minutes})
+    except Exception as e:
+        return JSONResponse({"status": "error", "message": str(e)}, status_code=500)
+
+
+@app.post("/api/google/maps/enrich-lead")
+async def google_enrich_lead(
+    request: Request,
+    name: str = Form(...),
+    address: str = Form(""),
+    phone: str = Form(""),
+    email: str = Form(""),
+):
+    """Enrich a lead with contact info from Google Places.
+    Returns phone, website, rating, google_maps_url, etc.
+    Gracefully returns original data if Places API unavailable.
+    """
+    actor = auth_service.actor_from_token(request.cookies.get(auth_service.SESSION_COOKIE))
+    if not actor:
+        return JSONResponse({"status": "error", "message": "Not logged in"}, status_code=401)
+    lead = {"name": name, "address": address, "phone": phone, "email": email}
+    try:
+        enriched = google_maps.enrich_lead_contact_info(lead)
+        # Check if enrichment actually added anything new
+        has_new_data = any([
+            enriched.get("phone") and not lead.get("phone"),
+            enriched.get("website") and not lead.get("website"),
+            enriched.get("rating"),
+            enriched.get("google_maps_url"),
+        ])
+        return JSONResponse({
+            "status": "success", 
+            "lead": enriched,
+            "enriched": has_new_data,
+            "message": "Enriched with Google Places data" if has_new_data else "No new data found (API may be disabled or no match)"
+        })
+    except Exception as e:
+        # Fallback: return original lead with error flag
+        return JSONResponse({
+            "status": "success", 
+            "lead": lead,
+            "enriched": False,
+            "message": f"Enrichment unavailable: {str(e)[:200]}"
+        })
+
+
+@app.get("/api/google/maps/place-details")
+async def google_place_details(request: Request, place_id: str = ""):
+    """Get full place details by place_id."""
+    if not place_id:
+        return JSONResponse({"status": "error", "message": "place_id required"}, status_code=400)
+    try:
+        result = google_maps.place_details(place_id)
+        if not result:
+            return JSONResponse({"status": "error", "message": "Place not found or Places API disabled"}, status_code=404)
+        return JSONResponse({"status": "success", "place": result})
+    except Exception as e:
+        return JSONResponse({"status": "error", "message": f"Places API error: {str(e)[:200]}"}, status_code=500)
+
 
 def _smtp_cfg(db) -> dict:
     cfg = documents_service.smtp_config_from_env()
@@ -6470,12 +6870,19 @@ async def inbound_sms_webhook(
     From = form.get("From", "")
     Body = form.get("Body", "")
 
-    agent = BusinessAIAgent(tool_handlers=build_tool_handlers(db, stripe_svc))
-    ai_reply = agent.process_inbound_text(f"Inbound SMS from {From}: {Body}")
-
+    # Record the inbound FIRST, and make the AI call non-fatal. The old order ran
+    # the AI before the insert with no try/except, so any agent error 500'd the
+    # webhook and the inbound text was never logged at all.
     with db.cursor() as cur:
-        cur.execute("INSERT INTO comms_logs (direction, channel, sender, recipient, message_body) VALUES ('inbound', 'sms', %s, 'system', %s);", (From, Body))
+        cur.execute("INSERT INTO comms_logs (direction, channel, sender, recipient, message_body) VALUES ('inbound', 'sms', %s, %s, %s);", (From, OUTBOUND_SMS_TO, Body))
         db.commit()
+
+    ai_reply = None
+    try:
+        agent = BusinessAIAgent(tool_handlers=build_tool_handlers(db, stripe_svc))
+        ai_reply = agent.process_inbound_text(f"Inbound SMS from {From}: {Body}")
+    except Exception as exc:
+        print(f"[sms-inbound] agent failed for {From}: {exc}", flush=True)
 
     sxml_payload = f"""<?xml version="1.0" encoding="UTF-8"?>
 <Response><Message to="{From}">{xml_escape(ai_reply)}</Message></Response>"""
@@ -6532,8 +6939,12 @@ async def voice_transcribe(request: Request, db=Depends(get_db)):
             ai_reply = "Thank you for your call. Our team will follow up shortly."
 
         with db.cursor() as cur:
-            cur.execute("INSERT INTO comms_logs (direction, channel, sender, recipient, message_body) VALUES ('inbound', 'voice-transcription', %s, 'system', %s);", (From, TranscriptionText))
-            cur.execute("INSERT INTO comms_logs (direction, channel, sender, recipient, message_body) VALUES ('outbound', 'sms', 'system', %s, %s);", (From, ai_reply))
+            # channel is VARCHAR(10); 'voice-transcription' is 19 chars and raised
+            # StringDataRightTruncation, 500-ing this endpoint and aborting the
+            # reply insert. Use the 'voice' channel, and log the reply as the
+            # voice channel it actually is (it was mislabelled 'sms').
+            cur.execute("INSERT INTO comms_logs (direction, channel, sender, recipient, message_body) VALUES ('inbound', 'voice', %s, %s, %s);", (From, OUTBOUND_SMS_TO, TranscriptionText))
+            cur.execute("INSERT INTO comms_logs (direction, channel, sender, recipient, message_body) VALUES ('outbound', 'voice', %s, %s, %s);", (OUTBOUND_SMS_TO, From, ai_reply))
             db.commit()
 
     return Response(content="", status_code=204)
