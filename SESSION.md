@@ -225,7 +225,7 @@ These were pasted in plaintext in the old handoff docs — treat as compromised:
 - [ ] `CON_GOOGLE_CLIENT_SECRET` (construction)
 - [ ] `RESEND_API_KEY`
 - [ ] `GOOGLE_MAPS_API_KEY`
-- [ ] `INBOUND_EMAIL_SECRET` (was `290a6602d795218a6f69e48e36a6cdea`)
+- [ ] `INBOUND_EMAIL_SECRET` (value was pasted in `HANDOFF_TO_GEMINI.md`)
 - [ ] `OPENAI_API_KEY`, `SIGNALWIRE_API_TOKEN`, `DATABASE_URL` password
 - [ ] `HOSPITABLE_PAT` (a live Hospitable token)
 
