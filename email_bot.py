@@ -432,6 +432,42 @@ def _process_message(raw: bytes) -> dict:
         db.close()
 
 
+def _poll_gmail_inbound() -> list:
+    """Collect lead replies from the connected Google mailbox.
+
+    Mail is on Google now, not Zoho, so this is the inbound path that matters.
+    The Zoho IMAP account is disabled ("You are yet to enable IMAP"), which is
+    why inbound recorded nothing."""
+    results = []
+    try:
+        import inbound_email
+        from psycopg.rows import dict_row
+        db = psycopg.connect(os.environ["DATABASE_URL"], row_factory=dict_row)
+    except Exception as e:
+        print(f"📧[emailbot] gmail inbound unavailable: {e}", flush=True)
+        return results
+    try:
+        mailbox_from = os.environ.get("SMTP_FROM", "hello@bizstackperks.com")
+        for service, company in (("broom", "broom"), ("construction", "construction")):
+            try:
+                res = inbound_email.poll_gmail_inbox(db, service, company, mailbox_from)
+            except Exception as e:
+                print(f"📧[emailbot] gmail inbound {service} failed: {e}", flush=True)
+                continue
+            if res.get("error"):
+                print(f"📧[emailbot] gmail inbound {service}: {res['error']}", flush=True)
+                continue
+            if res.get("inserted"):
+                print(f"📧[emailbot] gmail inbound {service}: {res}", flush=True)
+            results.append(res)
+    finally:
+        try:
+            db.close()
+        except Exception:
+            pass
+    return results
+
+
 def _poll_inbox() -> list:
     results = []
     if not IMAP_USER:
@@ -658,6 +694,12 @@ def _worker_loop() -> None:
                     print(f"📡[pdl] enriched {enriched} leads this pass", flush=True)
             except Exception as e:
                 print(f"📡[pdl] enrichment pass failure: {e}")
+            # Gmail first — that is where mail lives now. The Zoho IMAP account
+            # is disabled, so _poll_inbox is only a legacy fallback.
+            for r in _poll_gmail_inbound():
+                if r.get("inserted"):
+                    print(f"📧[emailbot] gmail inbound matched={r.get('matched')} "
+                          f"inserted={r.get('inserted')} unmatched={r.get('unmatched')}", flush=True)
             results = _poll_inbox()
             for r in results:
                 if r["status"] != "skipped":
@@ -684,6 +726,19 @@ def _worker_loop() -> None:
         time.sleep(POLL_SECONDS)
 
 
+def _google_connected() -> bool:
+    """True if any Google refresh token is stored, i.e. the owner has signed in."""
+    try:
+        import psycopg as _psycopg
+        with _psycopg.connect(os.environ["DATABASE_URL"]) as conn:
+            with conn.cursor() as cur:
+                cur.execute("SELECT 1 FROM google_tokens WHERE refresh_token IS NOT NULL LIMIT 1;")
+                return cur.fetchone() is not None
+    except Exception as e:
+        print(f"📧[emailbot] google token check failed: {e}", flush=True)
+        return False
+
+
 def start_email_bot() -> None:
     global _started
     if _started:
@@ -692,8 +747,15 @@ def start_email_bot() -> None:
         if _started:
             return
         _started = True
-    if not EMAIL_BOT_ENABLED or not IMAP_USER:
-        print("📧[emailbot] disabled (EMAIL_BOT_ENABLED unset or no IMAP user)")
+    # Mail is on Google now, so a connected Google account is a valid reason to
+    # run. The old check required a Zoho IMAP user, and that account is disabled
+    # ("You are yet to enable IMAP"), which meant the whole worker loop — and
+    # therefore inbound collection — never started.
+    if not EMAIL_BOT_ENABLED:
+        print("📧[emailbot] disabled (EMAIL_BOT_ENABLED=0)")
+        return
+    if not IMAP_USER and not _google_connected():
+        print("📧[emailbot] disabled: no IMAP user and no Google token connected")
         return
     t = threading.Thread(target=_worker_loop, name="email-bot", daemon=True)
     t.start()

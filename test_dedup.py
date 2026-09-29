@@ -281,6 +281,31 @@ def test_bot_health_table():
     check("surfaces repeat sends", "repeat_sends" in body)
 
 
+def test_gmail_is_the_inbound_path():
+    print("\n[11] Gmail is the inbound path (mail moved off Zoho/Resend)")
+    src = open("inbound_email.py").read()
+    check("poll_gmail_inbox exists", "def poll_gmail_inbox" in src)
+    check("uses a stable gmail external_id", 'f"gmail|{mid}"' in src)
+    check("reads google_tokens for a refresh token", "refresh_token" in src)
+    body = src[src.index("def poll_gmail_inbox"):]
+    body = body[:body.index("\ndef poll_inbox")]
+    check("reuses _ingest so dedup applies", "_ingest(" in body)
+    check("does not require IMAP creds", "INBOUND_IMAP" not in body)
+
+    bot = open("email_bot.py").read()
+    check("worker loop polls Gmail", "_poll_gmail_inbound()" in bot)
+    # Gmail must run BEFORE the dead Zoho path
+    gi = bot.index("_poll_gmail_inbound()")
+    zi = bot.index("results = _poll_inbox()")
+    check("Gmail is polled before the Zoho fallback", gi < zi, f"gmail@{gi} imap@{zi}")
+    check(
+        "bot can start without a Zoho IMAP user",
+        "if not IMAP_USER and not _google_connected():" in bot,
+        "still gated on IMAP_USER",
+    )
+    check("_google_connected helper exists", "def _google_connected" in bot)
+
+
 if __name__ == "__main__":
     for fn in (
         test_daily_cap_enforced,
@@ -293,6 +318,7 @@ if __name__ == "__main__":
         test_webhook_auth_headers,
         test_channel_width,
         test_bot_health_table,
+        test_gmail_is_the_inbound_path,
     ):
         fn()
     print("\n" + "=" * 60)
