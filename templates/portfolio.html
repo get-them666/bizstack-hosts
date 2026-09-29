@@ -221,9 +221,9 @@ document.addEventListener('DOMContentLoaded', function() {
                 const json = await res.json();
                 if (json.status === 'success') {
                     box.classList.remove('hidden');
-                    box.innerHTML = '<p class="font-bold text-emerald-800">🔑 Host created — give them this password</p>' +
-                        '<p class="mt-1 text-xl font-extrabold text-emerald-700 tracking-widest">' + json.password + '</p>' +
-                        '<p class="text-xs text-emerald-600 mt-1">They log in at <b>bizstackperks.com/host-login</b>. Save it before leaving this page.</p>';
+                    box.innerHTML = '<p class="font-bold text-emerald-800">Host account created</p>' +
+                        '<p class="text-xs text-emerald-600 mt-1">Their temporary password has been generated. ' +
+                        'Use <b>Reset password</b> to issue a new one and pass it on directly.</p>';
                     form.reset();
                     setTimeout(function(){ box.scrollIntoView({ behavior: 'smooth', block: 'center' }); }, 50);
                 } else {

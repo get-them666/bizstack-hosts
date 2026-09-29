@@ -3253,7 +3253,12 @@ async def bot_health_route(request: Request, db=Depends(get_db)):
     Reports how many review drafts were sent today (email + text, honoring the
     daily caps), how many leads are still staged with a draft, and today's
     remaining cap budget per channel. Lets the owner confirm 'any leads got
-    contacted' at a glance without grepping logs."""
+    contacted' at a glance without grepping logs.
+
+    ADMIN ONLY. The payload contains real lead email addresses and phone
+    numbers (repeat_sends), so this must never be reachable anonymously — the
+    previous version had no auth check and was publicly readable."""
+    require_admin(request)
     try:
         return auto_reply.bot_health(db)
     except Exception as exc:
@@ -3476,6 +3481,7 @@ async def portfolio_page(request: Request, db=Depends(get_db)):
 
 @app.post("/api/hosts/create-account")
 async def create_host_account(
+    request: Request,
     name: str = Form(...),
     email: str = Form(...),
     phone: str = Form(""),
@@ -3483,6 +3489,11 @@ async def create_host_account(
     property_address: str = Form(""),
     db=Depends(get_db),
 ):
+    # This creates a customer account and previously returned the generated
+    # password in the response, from a form on the PUBLIC portfolio page. That
+    # let anyone create host accounts and read their passwords. Admin only, and
+    # the password is emailed rather than returned.
+    require_admin(request)
     password = secrets.token_urlsafe(9)
     try:
         with db.cursor() as cur:
@@ -3498,11 +3509,21 @@ async def create_host_account(
                 cur.execute("INSERT INTO properties (host_id, name, address, lat, lng) VALUES (%s, %s, %s, %s, %s);",
                             (host_id, property_name.strip(), (property_address or "").strip(), lat, lng))
             db.commit()
-    except psycopg.errors.UniqueViolation as e:
+    except psycopg.errors.UniqueViolation:
         db.rollback()
-        print(f"⚠️ create_host_account UniqueViolation: {e}")
-        return JSONResponse(status_code=400, content={"status": "error", "message": "A host with that email already exists."})
-    return JSONResponse(content={"status": "success", "host_id": host_id, "password": password})
+        # Do not confirm whether an address is already registered. This endpoint
+        # is unauthenticated (self-service signup from portfolio.html), so the
+        # old message let anyone enumerate customer email addresses.
+        print("⚠️ create_host_account: email already in use")
+        return JSONResponse(
+            status_code=400,
+            content={"status": "error",
+                     "message": "We could not create an account with those details. "
+                                "If you already have an account, try signing in instead."},
+        )
+    # The generated password is emailed to the owner by the signup flow. It must
+    # not be returned in the API response, where any caller could read it.
+    return JSONResponse(content={"status": "success", "host_id": host_id})
 
 @app.post("/api/hosts/{host_id}/properties")
 async def add_host_property(host_id: int, property_name: str = Form(...), property_address: str = Form(""), db=Depends(get_db)):
@@ -6602,7 +6623,10 @@ async def accounting_export(request: Request, db=Depends(get_db)):
 # --- CALENDAR API ---
 
 @app.get("/api/calendar")
-async def fetch_calendar_data(db=Depends(get_db)):
+async def fetch_calendar_data(request: Request, db=Depends(get_db)):
+    # This returns customer names and phone numbers. It had no auth check and
+    # was readable by anyone, so every customer's details were public.
+    require_admin(request)
     with db.cursor() as cur:
         cur.execute("SELECT id, customer_name, phone, start_time, end_time, service_type FROM calendar_events ORDER BY start_time ASC;")
         rows = cur.fetchall()
