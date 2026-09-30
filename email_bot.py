@@ -340,10 +340,19 @@ def email_outstanding_leads() -> int:
                     (company, "%@lead.local"),
                 )
                 rows = cur.fetchall()[:1000]
+            import auto_reply
+            blocked = 0
             for r in rows:
+                reason = auto_reply.blocked_reason(r.get("email") or "", r.get("source") or "")
+                if reason:
+                    blocked += 1
+                    print(f"📧[emailbot] lead {r['id']} skipped — {reason}", flush=True)
+                    continue
                 if r["email"] and _email_due(db, r["email"]) and _email_lead(db, company, r):
                     sent += 1
                     print(f"📧[emailbot] emailed lead {r['id']} ({company})", flush=True)
+            if blocked:
+                print(f"📧[emailbot] {company}: skipped {blocked} lead(s) excluded from automated email", flush=True)
     finally:
         db.close()
     return sent
@@ -545,7 +554,7 @@ def call_outstanding_leads() -> int:
         _ensure_bot_calls_table(db)
         with db.cursor() as cur:
             cur.execute(
-                "SELECT id, name, phone FROM leads "
+                "SELECT id, name, phone, email, source FROM leads "
                 "WHERE phone IS NOT NULL AND LOWER(phone) <> '' "
                 "ORDER BY id DESC LIMIT 500;"
             )
@@ -558,6 +567,10 @@ def call_outstanding_leads() -> int:
         for r in rows:
             if dialed >= CALLS_PER_PASS:
                 break
+            blocked = auto_reply.blocked_reason(r.get("email") or "", r.get("source") or "")
+            if blocked:
+                print(f"📞[emailbot] lead {r['id']} not called — {blocked}", flush=True)
+                continue
             digits = _phone_digits(r.get("phone"))
             if len(digits) < 10 or (own and digits[-10:] == own[-10:]):
                 continue

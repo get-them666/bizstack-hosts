@@ -231,7 +231,10 @@ def test_top_level():
 # --- 8. abuse controls on the public endpoint --------------------------------
 def test_throttle_and_cache():
     print("\n[8] endpoint abuse controls")
-    import main
+    try:
+        import construction_main as main
+    except ImportError:
+        import main
 
     main._vision_quote_calls.clear()
     ip = "203.0.113.9"
@@ -254,6 +257,44 @@ def test_throttle_and_cache():
           main.VISION_QUOTE_MAX_UPLOAD_BYTES < google_vision.MAX_ENCODED_BYTES * 8)
 
 
+# --- 9. who must never be auto-contacted ------------------------------------
+def test_send_exclusions():
+    print("\n[9] sam-gov and federal addresses excluded from automated send")
+    import auto_reply
+
+    for k in ("LEAD_SOURCE_EMAIL_BLOCK", "BLOCK_GOV_MIL_EMAIL"):
+        os.environ.pop(k, None)
+
+    check("sam-gov source blocked by default",
+          auto_reply.blocked_reason("buyer@example.com", "sam-gov") != "",
+          auto_reply.blocked_reason("buyer@example.com", "sam-gov"))
+    check("case-insensitive on source",
+          auto_reply.blocked_reason("b@x.com", "SAM-GOV") != "")
+    check("va.gov blocked", auto_reply.blocked_reason("a@va.gov", "") != "")
+    check("usace.army.mil blocked", auto_reply.blocked_reason("a@usace.army.mil", "") != "")
+    check("nps.gov blocked", auto_reply.blocked_reason("a@nps.gov", "") != "")
+    check("dla.mil blocked", auto_reply.blocked_reason("a@dla.mil", "") != "")
+    check("normal business lead allowed",
+          auto_reply.blocked_reason("owner@gmail.com", "website") == "",
+          auto_reply.blocked_reason("owner@gmail.com", "website"))
+    check("non-federal .com allowed",
+          auto_reply.blocked_reason("info@acme.com", "permit_finder") == "")
+
+    check("a lookalike domain is not blocked",
+          auto_reply.blocked_reason("x@govtrack.us", "") == "")
+    check("no-email lead is not falsely blocked",
+          auto_reply.blocked_reason("", "permit_finder") == "")
+
+    os.environ["BLOCK_GOV_MIL_EMAIL"] = "0"
+    check("federal block is reversible", auto_reply.blocked_reason("a@va.gov", "") == "")
+    os.environ["BLOCK_GOV_MIL_EMAIL"] = "1"
+
+    os.environ["LEAD_SOURCE_EMAIL_BLOCK"] = "sam-gov,backlog"
+    check("blocklist is configurable", auto_reply.blocked_reason("a@x.com", "backlog") != "")
+    check("unlisted source still allowed", auto_reply.blocked_reason("a@x.com", "reddit") == "")
+    os.environ.pop("LEAD_SOURCE_EMAIL_BLOCK")
+
+
 def main():
     for fn in (
         test_parsing,
@@ -264,6 +305,7 @@ def main():
         test_construction_quote,
         test_top_level,
         test_throttle_and_cache,
+        test_send_exclusions,
     ):
         fn()
     print(f"\n{'=' * 46}\n{PASSED} passed, {FAILED} failed")

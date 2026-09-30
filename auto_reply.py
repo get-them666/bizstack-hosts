@@ -350,6 +350,34 @@ def _suppression_days() -> int:
         return 30
 
 
+def _blocked_sources() -> set:
+    """Lead sources that must never enter the automated email cadence.
+
+    LEAD_SOURCE_AUTO_EMAIL only stops new ingestion from these sources; it does
+    nothing about rows already in the table. sam-gov rows kept being swept after
+    the source was switched off, so the exclusion is enforced here too.
+    """
+    raw = os.getenv("LEAD_SOURCE_EMAIL_BLOCK", "sam-gov") or ""
+    return {p.strip().lower() for p in raw.split(",") if p.strip()}
+
+
+def blocked_reason(email: str, source: str = "") -> str:
+    """Why this lead/address must not be auto-contacted, or "" if it may be.
+
+    Federal procurement contacts are excluded by default: a .gov/.mil buyer is
+    not a customer lead, and auto-emailing them is the same category of conduct
+    as the original runaway-send incident, at smaller scale.
+    """
+    if (source or "").strip().lower() in _blocked_sources():
+        return f"source '{source}' is blocked from automated email"
+    addr = (email or "").strip().lower()
+    domain = addr.rsplit("@", 1)[-1] if "@" in addr else ""
+    if (os.getenv("BLOCK_GOV_MIL_EMAIL", "1") or "1").lower() in ("1", "true", "yes", "on"):
+        if domain.endswith((".gov", ".mil")):
+            return "federal domain"
+    return ""
+
+
 def _phone_e164(phone):
     digits = re.sub(r"\D", "", str(phone or ""))
     if not digits:
@@ -587,6 +615,11 @@ def fire_lead_draft(db, company_key, lead_id, *, force=False):
         if not lead:
             result["why"] = "lead not found"
             return result
+        reason = blocked_reason(lead.get("email") or "", lead.get("source") or "")
+        if reason and not force:
+            result["why"] = reason
+            print(f"[auto-reply {company_key}] lead #{lead_id} withheld — {reason}", flush=True)
+            return result
         draft = (lead.get("draft_reply") or "").strip()
         if not draft:
             result["why"] = "no draft staged"
@@ -760,6 +793,10 @@ def auto_reply_to_lead(db, company_key, *, name="", phone="", email="", service=
     a reply was actually sent, otherwise None (callers treat None as 'not sent')."""
     if os.getenv("AUTO_REPLY_ENABLED", "1").lower() not in ("1", "true", "yes"):
         return None
+    blocked = blocked_reason(email, source)
+    if blocked:
+        print(f"[auto-reply {company_key}] withheld — {blocked}", flush=True)
+        return None
     out = ensure_lead_reply(
         db, company_key, name=name, phone=phone, email=email, service=service,
         address=address, budget=budget, timeline=timeline, message=message,
@@ -890,6 +927,10 @@ def send_bid_inquiry(db, company_key, *, title="", solicitation="", contact_name
     co_name = COMPANIES[company_key]["name"]
     email = (email or "").strip()
     if not email:
+        return False
+    blocked = blocked_reason(email, "sam-gov")
+    if blocked and not os.getenv("ALLOW_FEDERAL_BID_INQUIRY", "0").lower() in ("1", "true", "yes", "on"):
+        print(f"[bid-inquiry {company_key}] skipped {email} — {blocked}", flush=True)
         return False
     if db is not None:
         try:
