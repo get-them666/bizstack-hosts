@@ -74,7 +74,10 @@ def check_key_present():
 
 def check_geocode():
     try:
-        url = GEOCODE + "?" + urllib.parse.urlencode({"address": "1600 Amphitheatre Pkwy, Mountain View, CA"})
+        url = GEOCODE + "?" + urllib.parse.urlencode({
+            "address": "1600 Amphitheatre Pkwy, Mountain View, CA",
+            "key": gm.MAPS_API_KEY,
+        })
         data = _call(url)
         if data.get("status") == "OK" and data.get("results"):
             loc = data["results"][0]["geometry"]["location"]
@@ -129,13 +132,13 @@ def check_autocomplete():
 def check_routes():
     try:
         data = _call(ROUTES, {
-            "origins": [{"latLng": {"latitude": 39.7392, "longitude": -104.9903}}],
-            "destinations": [{"latLng": {"latitude": 39.7392, "longitude": -105.0000}}],
+            "origins": [{"waypoint": {"location": {"latLng": {"latitude": 39.7392, "longitude": -104.9903}}}}],
+            "destinations": [{"waypoint": {"location": {"latLng": {"latitude": 39.7392, "longitude": -105.0000}}}}],
             "travelMode": "DRIVE",
         }, "originIndex,destinationIndex,condition,duration")
         if isinstance(data, list) and data:
             el = data[0]
-            if el.get("condition") == "ROUTE_COMPLETE":
+            if el.get("condition") == "ROUTE_EXISTS":
                 return _result(OK, "Routes (computeRouteMatrix)", f"duration={el.get('duration')}")
             return _result(WARN, "Routes (computeRouteMatrix)", f"condition={el.get('condition')}")
         return _result(WARN, "Routes (computeRouteMatrix)", "no elements returned")

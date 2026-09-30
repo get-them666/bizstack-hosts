@@ -223,7 +223,7 @@ class EnrichLeadTests(unittest.TestCase):
 
 class TravelTimeTests(unittest.TestCase):
     def test_parses_duration_to_minutes(self):
-        route = [{"condition": "ROUTE_COMPLETE", "duration": "1500s", "distanceMeters": 12000}]
+        route = [{"condition": "ROUTE_EXISTS", "duration": "1500s", "distanceMeters": 12000}]
         with mock.patch.object(gm, "distance_matrix", return_value=route):
             self.assertEqual(gm.travel_time_minutes(39.7, -104.9, 39.8, -105.0), 25)
 
@@ -233,7 +233,7 @@ class TravelTimeTests(unittest.TestCase):
             self.assertIsNone(gm.travel_time_minutes(39.7, -104.9, 39.8, -105.0))
 
     def test_missing_duration_returns_none(self):
-        with mock.patch.object(gm, "distance_matrix", return_value=[{"condition": "ROUTE_COMPLETE"}]):
+        with mock.patch.object(gm, "distance_matrix", return_value=[{"condition": "ROUTE_EXISTS"}]):
             self.assertIsNone(gm.travel_time_minutes(39.7, -104.9, 39.8, -105.0))
 
     def test_empty_result_returns_none(self):
@@ -247,16 +247,17 @@ class DistanceMatrixPayloadTests(unittest.TestCase):
              mock.patch.object(gm, "_post_json", return_value=[]) as post:
             gm.distance_matrix(["39.7,-104.9"], ["39.8,-105.0"])
         payload = post.call_args[0][1]
-        origin = payload["origins"][0]
-        self.assertEqual(origin["location"]["latLng"]["latitude"], 39.7)
-        self.assertEqual(payload["destinations"][0]["location"]["latLng"]["longitude"], -105.0)
-        self.assertEqual(payload["travelMode"], "DRIVING")
+        origin = payload["origins"][0]["waypoint"]["location"]["latLng"]
+        self.assertEqual(origin["latitude"], 39.7)
+        dest = payload["destinations"][0]["waypoint"]["location"]["latLng"]
+        self.assertEqual(dest["longitude"], -105.0)
+        self.assertEqual(payload["travelMode"], "DRIVE")
 
     def test_addresses_pass_through_as_address(self):
         with mock.patch.object(gm, "MAPS_API_KEY", "k"), \
              mock.patch.object(gm, "_post_json", return_value=[]) as post:
             gm.distance_matrix(["Denver, CO"], ["Aurora, CO"])
-        self.assertEqual(post.call_args[0][1]["origins"][0]["address"], "Denver, CO")
+        self.assertEqual(post.call_args[0][1]["origins"][0]["waypoint"]["address"], "Denver, CO")
 
     def test_empty_entries_return_none(self):
         with mock.patch.object(gm, "MAPS_API_KEY", "k"), \
@@ -269,9 +270,9 @@ class DistanceMatrixPayloadTests(unittest.TestCase):
              mock.patch.object(gm, "_post_json", return_value=[]) as post:
             gm.distance_matrix(["Denver, CO"], ["Aurora, CO"])
         payload = post.call_args[0][1]
-        self.assertEqual(payload["origins"][0]["address"], "Denver, CO")
-        self.assertEqual(payload["destinations"][0]["address"], "Aurora, CO")
-        self.assertNotIn("latLng", payload["origins"][0])
+        self.assertEqual(payload["origins"][0]["waypoint"]["address"], "Denver, CO")
+        self.assertEqual(payload["destinations"][0]["waypoint"]["address"], "Aurora, CO")
+        self.assertNotIn("location", payload["origins"][0]["waypoint"])
 
     def test_dict_response_treated_as_failure(self):
         with mock.patch.object(gm, "MAPS_API_KEY", "k"), \
@@ -300,11 +301,17 @@ class GeocodeTests(unittest.TestCase):
         self.assertEqual(result["place_id"], "ChIJabc123")
         self.assertEqual(result["formatted_address"], "12 Main St, Denver, CO")
 
-    def test_key_is_sent_via_header_not_query(self):
+    def test_key_sent_in_query_for_legacy_geocoding(self):
         with mock.patch.object(gm, "MAPS_API_KEY", "secret-key"), \
              mock.patch.object(gm, "_get_json", return_value={"status": "ZERO_RESULTS"}) as g:
             gm.geocode_address("nowhere")
-        self.assertNotIn("secret-key", g.call_args[0][0])
+        self.assertIn("key=secret-key", g.call_args[0][0])
+
+    def test_routes_mode_mapping(self):
+        with mock.patch.object(gm, "MAPS_API_KEY", "k"), \
+             mock.patch.object(gm, "_post_json", return_value=[]) as post:
+            gm.distance_matrix(["39.7,-104.9"], ["39.8,-105.0"], mode="walking")
+        self.assertEqual(post.call_args[0][1]["travelMode"], "WALK")
 
     def test_zero_results_returns_none(self):
         with mock.patch.object(gm, "MAPS_API_KEY", "k"), \

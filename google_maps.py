@@ -14,8 +14,14 @@ GEOCODING_BASE = "https://maps.googleapis.com/maps/api/geocode/json"
 PLACES_BASE = "https://places.googleapis.com/v1"
 ROUTES_BASE = "https://routes.googleapis.com/distanceMatrix/v2:computeRouteMatrix"
 
-_PRICE_LEVELS = {
-    "PRICE_LEVEL_FREE": 0,
+_ROUTES_MODES = {
+    "driving": "DRIVE",
+    "walking": "WALK",
+    "bicycling": "BICYCLE",
+    "transit": "TRANSIT",
+}
+
+_PRICE_LEVELS = {    "PRICE_LEVEL_FREE": 0,
     "PRICE_LEVEL_INEXPENSIVE": 1,
     "PRICE_LEVEL_MODERATE": 2,
     "PRICE_LEVEL_EXPENSIVE": 3,
@@ -77,6 +83,7 @@ def geocode_address(address: str) -> Optional[Dict[str, Any]]:
         return None
     params = {
         "address": address,
+        "key": MAPS_API_KEY,
     }
     url = GEOCODING_BASE + "?" + urllib.parse.urlencode(params)
     data = _get_json(url)
@@ -99,6 +106,7 @@ def reverse_geocode(lat: float, lng: float) -> Optional[str]:
         return None
     params = {
         "latlng": f"{lat},{lng}",
+        "key": MAPS_API_KEY,
     }
     url = GEOCODING_BASE + "?" + urllib.parse.urlencode(params)
     data = _get_json(url)
@@ -265,10 +273,11 @@ def distance_matrix(
         parts = value.split(",")
         if len(parts) == 2:
             try:
-                return {"location": {"latLng": {"latitude": float(parts[0]), "longitude": float(parts[1])}}}
+                latlng = {"latitude": float(parts[0]), "longitude": float(parts[1])}
+                return {"waypoint": {"location": {"latLng": latlng}}}
             except ValueError:
                 pass
-        return {"address": value}
+        return {"waypoint": {"address": value}}
 
     origin_points = [p for p in (_to_location(v) for v in origins) if p]
     dest_points = [p for p in (_to_location(v) for v in destinations) if p]
@@ -278,7 +287,7 @@ def distance_matrix(
     payload = {
         "origins": origin_points,
         "destinations": dest_points,
-        "travelMode": (mode or "driving").upper(),
+        "travelMode": _ROUTES_MODES.get((mode or "driving").lower(), "DRIVE"),
     }
     if departure_time:
         payload["routingPreference"] = "TRAFFIC_AWARE"
@@ -301,7 +310,7 @@ def travel_time_minutes(origin_lat: float, origin_lng: float, dest_lat: float, d
     if not result:
         return None
     element = result[0]
-    if element.get("condition") != "ROUTE_COMPLETE":
+    if element.get("condition") not in ("ROUTE_EXISTS", "ROUTE_COMPLETE"):
         return None
     duration = element.get("duration")
     if not duration:
