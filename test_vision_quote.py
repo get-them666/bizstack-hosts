@@ -280,8 +280,14 @@ def test_send_exclusions():
     check("non-federal .com allowed",
           auto_reply.blocked_reason("info@acme.com", "permit_finder") == "")
 
-    check("a lookalike domain is not blocked",
+    check("a private domain containing 'gov' is not blocked (govtrack.us is a nonprofit)",
           auto_reply.blocked_reason("x@govtrack.us", "") == "")
+    check("a subdomain of a .gov domain is still blocked",
+          auto_reply.blocked_reason("x@mail.va.gov", "") != "")
+    check("a deep subdomain of .gov is still blocked",
+          auto_reply.blocked_reason("x@a.b.nps.gov", "") != "")
+    check("a private domain that merely contains 'gov' is not blocked",
+          auto_reply.blocked_reason("x@va.gov.evil.com", "") == "")
     check("no-email lead is not falsely blocked",
           auto_reply.blocked_reason("", "permit_finder") == "")
 
