@@ -687,6 +687,7 @@ def follow_up_new_lead(lead_id: int, *, skip_call: bool = False) -> None:
 
 
 def _worker_loop() -> None:
+    _research_last_run = 0.0
     print(f"📧[emailbot] worker started (poll every {POLL_SECONDS}s)")
     try:
         import enrichment
@@ -710,6 +711,28 @@ def _worker_loop() -> None:
                     print(f"📡[pdl] enriched {enriched} leads this pass", flush=True)
             except Exception as e:
                 print(f"📡[pdl] enrichment pass failure: {e}")
+            # Property records carry no contact details, so research them into
+            # one. Throttled: this is the only path that can turn a bare address
+            # into something the send pipeline can actually reach.
+            if (os.getenv("LEAD_RESEARCH_ENABLED", "1") or "1").lower() in ("1", "true", "yes", "on"):
+                try:
+                    import lead_research
+
+                    every = max(60, int(os.getenv("LEAD_RESEARCH_EVERY_SECONDS", "3600") or 3600))
+                    if time.time() - _research_last_run >= every:
+                        _research_last_run = time.time()
+                        research_db = psycopg.connect(os.environ["DATABASE_URL"], row_factory=dict_row)
+                        try:
+                            batch = max(1, int(os.getenv("LEAD_RESEARCH_BATCH", "10") or 10))
+                            for company_key in ("broom", "construction"):
+                                counts = lead_research.research_leads(research_db, company_key, limit=batch)
+                                if counts.get("enriched"):
+                                    print(f"📡[research] {company_key} enriched {counts['enriched']} lead(s) "
+                                          f"of {counts['examined']} examined", flush=True)
+                        finally:
+                            research_db.close()
+                except Exception as e:
+                    print(f"📡[research] pass failure: {e}", flush=True)
             # Gmail first — that is where mail lives now. The Zoho IMAP account
             # is disabled, so _poll_inbox is only a legacy fallback.
             for r in _poll_gmail_inbound():
