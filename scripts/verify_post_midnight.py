@@ -16,10 +16,13 @@ import psycopg2
 import psycopg2.extras
 from psycopg2.extras import RealDictCursor
 
-DSN = os.environ.get(
-    "DATABASE_URL",
-    "postgresql://postgres:YzIBUFnhRPTKWiuHYOHXLPTJHssvkCiN@roundhouse.proxy.rlwy.net:35421/railway",
-)
+DSN = os.environ.get("DATABASE_URL", "")
+if not DSN:
+    raise SystemExit(
+        "DATABASE_URL is not set. It is intentionally not defaulted here — a "
+        "hardcoded fallback put the production password in source and in every "
+        "built image. Export it from your secret store or `railway variables`."
+    )
 RESEND_KEY = os.environ.get("RESEND_API_KEY", "")
 
 OUT = []
