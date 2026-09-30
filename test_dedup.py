@@ -200,12 +200,12 @@ def test_sms_not_nested_in_email_branch():
         check("text suppression present", False, "may_text not found")
 
     check(
-        "text is gated by the two-touch policy, not a time window",
+        "text is gated by the contact policy",
         'contact_policy_allows(db, to, "text"' in body,
         "text path does not use contact_policy_allows",
     )
     check(
-        "email is gated by the two-touch policy too",
+        "email is gated by the contact policy too",
         'contact_policy_allows(db, email, "email"' in body,
         "email path does not use contact_policy_allows",
     )
@@ -369,40 +369,48 @@ class PolicyDb:
         return None
 
 
-def test_two_touch_policy():
-    print("\n[4] outreach policy: max 2 touches, 2nd needs a reply or 5 days")
+def test_contact_policy():
+    print("\n[4] outreach policy: contact once, follow up on reply or after 5d, then never again")
     from datetime import datetime, timedelta, timezone
 
     os.environ["LEAD_MAX_TOUCHES"] = "2"
     os.environ["LEAD_RETOUCH_DAYS"] = "5"
+    os.environ["LEAD_MAX_TOUCHES_REPLIED"] = "3"
     now = datetime.now(timezone.utc)
 
     ok, why = auto_reply.contact_policy_allows(PolicyDb(touches=0), "a@x.com", "email")
-    check("first touch always allowed", ok is True, why)
+    check("first contact always allowed", ok is True, why)
 
     ok, why = auto_reply.contact_policy_allows(PolicyDb(touches=1, last_at=now), "a@x.com", "email", 42)
-    check("second touch blocked before 5 days", ok is False, why)
+    check("follow-up blocked before 5 days", ok is False, why)
     check("  and explains the wait", "waits" in why, why)
 
     ok, why = auto_reply.contact_policy_allows(
         PolicyDb(touches=1, last_at=now - timedelta(days=6)), "a@x.com", "email", 42)
-    check("second touch allowed after 5 days", ok is True, why)
-
-    ok, why = auto_reply.contact_policy_allows(PolicyDb(touches=1, last_at=now), "a@x.com", "email")
-    check("no lead id cannot unlock a second touch", ok is False, why)
+    check("follow-up allowed after 5 days with no reply", ok is True, why)
 
     original = auto_reply._lead_replied
     auto_reply._lead_replied = lambda db, lid: True
     try:
-        ok, why = auto_reply.contact_policy_allows(PolicyDb(touches=1, last_at=now), "a@x.com", "email", 42)
-        check("a reply unlocks the second touch immediately", ok is True, why)
+        ok, why = auto_reply.contact_policy_allows(
+            PolicyDb(touches=1, last_at=now), "a@x.com", "email", 42)
+        check("a reply unlocks the follow-up immediately", ok is True, why)
+
+        ok, why = auto_reply.contact_policy_allows(
+            PolicyDb(touches=2, last_at=now - timedelta(days=3650)), "a@x.com", "email", 42)
+        check("a response reopens contact after the 5d follow-up", ok is True, why)
+
+        ok, why = auto_reply.contact_policy_allows(
+            PolicyDb(touches=3, last_at=now - timedelta(days=3650)), "a@x.com", "email", 42)
+        check("reply ceiling stops it becoming a cadence", ok is False, why)
     finally:
         auto_reply._lead_replied = original
 
     for n in (2, 3, 68000):
         ok, why = auto_reply.contact_policy_allows(
             PolicyDb(touches=n, last_at=now - timedelta(days=3650)), "a@x.com", "email", 42)
-        check(f"{n} prior touches is permanently closed", ok is False, why)
+        check(f"{n} touches and no reply is never contacted again", ok is False, why)
+        check(f"  {n}x names the reason", "no reply" in why, why)
 
     ok, why = auto_reply.contact_policy_allows(PolicyDb(boom=True), "a@x.com", "email")
     check("fails CLOSED when the count cannot be read", ok is False, why)
@@ -418,6 +426,7 @@ def test_two_touch_policy():
     check("LEAD_MAX_TOUCHES=0 disables all automated contact", ok is False, why)
     os.environ["LEAD_MAX_TOUCHES"] = "2"
     os.environ.pop("LEAD_RETOUCH_DAYS", None)
+    os.environ.pop("LEAD_MAX_TOUCHES_REPLIED", None)
 
 
 if __name__ == "__main__":
@@ -425,7 +434,7 @@ if __name__ == "__main__":
         test_daily_cap_enforced,
         test_recipient_suppression,
         test_reply_suppression,
-        test_two_touch_policy,
+        test_contact_policy,
         test_draft_cleared_regardless_of_status,
         test_sms_not_nested_in_email_branch,
         test_external_id_precedence,
