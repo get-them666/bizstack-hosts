@@ -11,5 +11,11 @@ verify_install.py
 !.env.example
 /bizstack-construction/
 
+# service-account key files — never commit these
+*-sa.json
+*service-account*.json
+*-key.json
+sa-*.json
+
 # contains a live admin password; keep local only
 SESSION_HANDOFF.md
