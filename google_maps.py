@@ -11,9 +11,60 @@ from typing import Optional, List, Dict, Any
 
 MAPS_API_KEY = os.getenv("GOOGLE_MAPS_API_KEY", "")
 GEOCODING_BASE = "https://maps.googleapis.com/maps/api/geocode/json"
-PLACES_BASE = "https://maps.googleapis.com/maps/api/place/autocomplete/json"
-PLACES_DETAILS_BASE = "https://maps.googleapis.com/maps/api/place/details/json"
-DISTANCE_BASE = "https://maps.googleapis.com/maps/api/distancematrix/json"
+PLACES_BASE = "https://places.googleapis.com/v1"
+ROUTES_BASE = "https://routes.googleapis.com/distanceMatrix/v2:computeRouteMatrix"
+
+_PRICE_LEVELS = {
+    "PRICE_LEVEL_FREE": 0,
+    "PRICE_LEVEL_INEXPENSIVE": 1,
+    "PRICE_LEVEL_MODERATE": 2,
+    "PRICE_LEVEL_EXPENSIVE": 3,
+    "PRICE_LEVEL_VERY_EXPENSIVE": 4,
+}
+
+_DETAILS_FIELDS = (
+    "id,displayName,formattedAddress,location,addressComponents,"
+    "nationalPhoneNumber,internationalPhoneNumber,websiteUri,googleMapsUri,"
+    "rating,userRatingCount,regularOpeningHours,businessStatus,types,"
+    "primaryType,priceLevel,editorialSummary"
+)
+
+
+def _headers(field_mask: str = "") -> Dict[str, str]:
+    headers = {"X-Goog-Api-Key": MAPS_API_KEY, "Content-Type": "application/json"}
+    if field_mask:
+        headers["X-Goog-FieldMask"] = field_mask
+    return headers
+
+
+def _get_json(url: str, field_mask: str = "") -> Optional[Any]:
+    try:
+        req = urllib.request.Request(url, headers=_headers(field_mask))
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            return json.loads(resp.read().decode())
+    except Exception:
+        return None
+
+
+def _post_json(url: str, payload: Dict[str, Any], field_mask: str = "") -> Optional[Any]:
+    try:
+        req = urllib.request.Request(
+            url,
+            data=json.dumps(payload).encode(),
+            headers=_headers(field_mask),
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            return json.loads(resp.read().decode())
+    except Exception:
+        return None
+
+
+def _bare_place_id(place_id: str) -> str:
+    """Places API (New) returns 'places/ChIJ...'; legacy stored 'ChIJ...'."""
+    if place_id.startswith("places/"):
+        return place_id[len("places/"):]
+    return place_id
 
 
 # ──────────────────────────────────────────────
@@ -26,12 +77,10 @@ def geocode_address(address: str) -> Optional[Dict[str, Any]]:
         return None
     params = {
         "address": address,
-        "key": MAPS_API_KEY,
     }
     url = GEOCODING_BASE + "?" + urllib.parse.urlencode(params)
-    with urllib.request.urlopen(url) as resp:
-        data = json.loads(resp.read().decode())
-    if data["status"] != "OK" or not data["results"]:
+    data = _get_json(url)
+    if not data or data.get("status") != "OK" or not data.get("results"):
         return None
     result = data["results"][0]
     loc = result["geometry"]["location"]
@@ -50,12 +99,10 @@ def reverse_geocode(lat: float, lng: float) -> Optional[str]:
         return None
     params = {
         "latlng": f"{lat},{lng}",
-        "key": MAPS_API_KEY,
     }
     url = GEOCODING_BASE + "?" + urllib.parse.urlencode(params)
-    with urllib.request.urlopen(url) as resp:
-        data = json.loads(resp.read().decode())
-    if data["status"] != "OK" or not data["results"]:
+    data = _get_json(url)
+    if not data or data.get("status") != "OK" or not data.get("results"):
         return None
     return data["results"][0]["formatted_address"]
 
@@ -68,81 +115,75 @@ def places_autocomplete(input_text: str, session_token: Optional[str] = None) ->
     """Get place predictions for autocomplete."""
     if not MAPS_API_KEY:
         return []
-    params = {
+    payload = {
         "input": input_text,
-        "key": MAPS_API_KEY,
-        "types": "address",
-        "components": "country:us",
+        "includedRegionCodes": ["us"],
     }
     if session_token:
-        params["sessiontoken"] = session_token
-    url = PLACES_BASE + "?" + urllib.parse.urlencode(params)
-    with urllib.request.urlopen(url) as resp:
-        data = json.loads(resp.read().decode())
-    if data["status"] != "OK":
+        payload["sessionToken"] = session_token
+    mask = (
+        "suggestions.placePrediction.place,"
+        "suggestions.placePrediction.text,"
+        "suggestions.placePrediction.structuredFormat"
+    )
+    data = _post_json(PLACES_BASE + "/places:autocomplete", payload, mask)
+    if not data:
         return []
-    return [
-        {
-            "place_id": p["place_id"],
-            "description": p["description"],
-            "structured_formatting": p.get("structured_formatting", {}),
-        }
-        for p in data["predictions"]
-    ]
+    results = []
+    for suggestion in data.get("suggestions", []):
+        pred = suggestion.get("placePrediction") or {}
+        if not pred.get("place"):
+            continue
+        results.append({
+            "place_id": _bare_place_id(pred["place"]),
+            "description": (pred.get("text") or {}).get("text", ""),
+            "structured_formatting": pred.get("structuredFormat") or {},
+        })
+    return results
 
+
+# ──────────────────────────────────────────────
+# Place Details
+# ──────────────────────────────────────────────
 
 def place_details(place_id: str, fields: Optional[str] = None) -> Optional[Dict[str, Any]]:
     """Get detailed place info including lat/lng and contact info.
-    
-    fields: Comma-separated list of fields to return. Default includes contact info.
-    See: https://developers.google.com/maps/documentation/places/web-service/place-details
+
+    Accepts legacy bare place ids ('ChIJ...') and Places API (New) resource
+    names ('places/ChIJ...').
     """
     if not MAPS_API_KEY:
         return None
-    if fields is None:
-        fields = (
-            "formatted_address,geometry,name,place_id,address_component,"
-            "formatted_phone_number,international_phone_number,website,"
-            "url,rating,user_ratings_total,opening_hours,business_status,"
-            "type,price_level,editorial_summary"
-        )
-    params = {
-        "place_id": place_id,
-        "key": MAPS_API_KEY,
-        "fields": fields,
-    }
-    url = PLACES_DETAILS_BASE + "?" + urllib.parse.urlencode(params)
-    with urllib.request.urlopen(url) as resp:
-        data = json.loads(resp.read().decode())
-    if data["status"] != "OK":
+    url = f"{PLACES_BASE}/places/{urllib.parse.quote(_bare_place_id(place_id))}"
+    data = _get_json(url, _DETAILS_FIELDS)
+    if not data:
         return None
-    result = data["result"]
-    loc = result.get("geometry", {}).get("location", {})
+    loc = data.get("location") or {}
     return {
-        "place_id": result["place_id"],
-        "name": result.get("name"),
-        "formatted_address": result.get("formatted_address"),
-        "lat": loc.get("lat"),
-        "lng": loc.get("lng"),
-        "address_components": result.get("address_components", []),
-        "phone": result.get("formatted_phone_number"),
-        "phone_international": result.get("international_phone_number"),
-        "website": result.get("website"),
-        "google_maps_url": result.get("url"),
-        "rating": result.get("rating"),
-        "reviews_count": result.get("user_ratings_total"),
-        "opening_hours": result.get("opening_hours"),
-        "business_status": result.get("business_status"),
-        "types": result.get("types", []),
-        "price_level": result.get("price_level"),
-        "description": result.get("editorial_summary", {}).get("overview"),
+        "place_id": _bare_place_id(data.get("id", "")),
+        "name": (data.get("displayName") or {}).get("text"),
+        "formatted_address": data.get("formattedAddress"),
+        "lat": loc.get("latitude"),
+        "lng": loc.get("longitude"),
+        "address_components": data.get("addressComponents", []),
+        "phone": data.get("nationalPhoneNumber"),
+        "phone_international": data.get("internationalPhoneNumber"),
+        "website": data.get("websiteUri"),
+        "google_maps_url": data.get("googleMapsUri"),
+        "rating": data.get("rating"),
+        "reviews_count": data.get("userRatingCount"),
+        "opening_hours": data.get("regularOpeningHours"),
+        "business_status": data.get("businessStatus"),
+        "types": data.get("types", []),
+        "price_level": _PRICE_LEVELS.get(data.get("priceLevel") or ""),
+        "description": (data.get("editorialSummary") or {}).get("overview"),
     }
 
 
 def find_place_by_name_and_address(name: str, address: str = "") -> Optional[Dict[str, Any]]:
     """Find a place by name and optional address, return full details with contact info.
-    
-    Uses Places Text Search (requires Places API enabled).
+
+    Uses Places Text Search (New) with a minimal field mask.
     Returns None gracefully if API not enabled or fails.
     """
     if not MAPS_API_KEY:
@@ -150,26 +191,18 @@ def find_place_by_name_and_address(name: str, address: str = "") -> Optional[Dic
     query = name
     if address:
         query += f" {address}"
-    params = {
-        "query": query,
-        "key": MAPS_API_KEY,
-        "fields": "place_id",
-    }
-    url = "https://maps.googleapis.com/maps/api/place/textsearch/json?" + urllib.parse.urlencode(params)
-    try:
-        with urllib.request.urlopen(url, timeout=10) as resp:
-            data = json.loads(resp.read().decode())
-    except Exception:
+    data = _post_json(PLACES_BASE + "/places:searchText", {"textQuery": query}, "places.id")
+    if not data or not data.get("places"):
         return None
-    if data.get("status") != "OK" or not data.get("results"):
+    found_id = data["places"][0].get("id")
+    if not found_id:
         return None
-    place_id = data["results"][0]["place_id"]
-    return place_details(place_id)
+    return place_details(found_id)
 
 
 def enrich_lead_contact_info(lead: Dict[str, Any]) -> Dict[str, Any]:
     """Enrich a lead dict with contact info from Google Places.
-    
+
     Expects lead dict with: name, address, phone (optional).
     Returns enriched dict with: phone, website, google_maps_url, rating, etc.
     Gracefully returns original lead if API unavailable.
@@ -178,12 +211,12 @@ def enrich_lead_contact_info(lead: Dict[str, Any]) -> Dict[str, Any]:
     address = lead.get("address") or lead.get("property_address") or ""
     if not name:
         return lead
-    
+
     # Try to find place by name + address
     place = find_place_by_name_and_address(name, address)
     if not place:
         return lead
-    
+
     # Merge contact info (don't overwrite existing)
     enriched = lead.copy()
     if place.get("phone") and not enriched.get("phone"):
@@ -204,7 +237,7 @@ def enrich_lead_contact_info(lead: Dict[str, Any]) -> Dict[str, Any]:
         enriched["place_types"] = place["types"]
     if place.get("business_status"):
         enriched["business_status"] = place["business_status"]
-    
+
     return enriched
 
 
@@ -217,24 +250,43 @@ def distance_matrix(
     destinations: List[str],
     mode: str = "driving",
     departure_time: Optional[int] = None,
-) -> Optional[Dict[str, Any]]:
+) -> Optional[List[Dict[str, Any]]]:
     """Get travel distance/time between origins and destinations.
     origins/destinations: list of "lat,lng" or addresses.
+    Returns a list of route-matrix elements (Routes API shape).
     """
     if not MAPS_API_KEY:
         return None
-    params = {
-        "origins": "|".join(origins),
-        "destinations": "|".join(destinations),
-        "mode": mode,
-        "key": MAPS_API_KEY,
+
+    def _to_location(value: str) -> Optional[Dict[str, Any]]:
+        value = (value or "").strip()
+        if not value:
+            return None
+        parts = value.split(",")
+        if len(parts) == 2:
+            try:
+                return {"latLng": {"latitude": float(parts[0]), "longitude": float(parts[1])}}
+            except ValueError:
+                pass
+        return {"address": value}
+
+    origin_points = [p for p in (_to_location(v) for v in origins) if p]
+    dest_points = [p for p in (_to_location(v) for v in destinations) if p]
+    if not origin_points or not dest_points:
+        return None
+
+    payload = {
+        "origins": origin_points,
+        "destinations": dest_points,
+        "travelMode": (mode or "driving").upper(),
     }
     if departure_time:
-        params["departure_time"] = departure_time
-    url = DISTANCE_BASE + "?" + urllib.parse.urlencode(params)
-    with urllib.request.urlopen(url) as resp:
-        data = json.loads(resp.read().decode())
-    if data["status"] != "OK":
+        payload["routingPreference"] = "TRAFFIC_AWARE"
+        payload["departureTime"] = departure_time
+
+    mask = "originIndex,destinationIndex,condition,distanceMeters,duration"
+    data = _post_json(ROUTES_BASE, payload, mask)
+    if not data or not isinstance(data, list):
         return None
     return data
 
@@ -246,12 +298,18 @@ def travel_time_minutes(origin_lat: float, origin_lng: float, dest_lat: float, d
         [f"{dest_lat},{dest_lng}"],
         mode="driving",
     )
-    if not result or not result["rows"]:
+    if not result:
         return None
-    element = result["rows"][0]["elements"][0]
-    if element["status"] != "OK":
+    element = result[0]
+    if element.get("condition") != "ROUTE_COMPLETE":
         return None
-    return int(element["duration"]["value"] / 60)
+    duration = element.get("duration")
+    if not duration:
+        return None
+    try:
+        return int(float(str(duration).rstrip("s")) / 60)
+    except ValueError:
+        return None
 
 
 # ──────────────────────────────────────────────
@@ -259,7 +317,11 @@ def travel_time_minutes(origin_lat: float, origin_lng: float, dest_lat: float, d
 # ──────────────────────────────────────────────
 
 def maps_embed_url(lat: float, lng: float, zoom: int = 16) -> str:
-    """Generate Google Maps embed URL."""
+    """Generate Google Maps embed URL.
+
+    Browser-side only. Requires a separate key restricted by HTTP referrer to
+    this app's hostnames; it cannot use the server-side key or OAuth.
+    """
     return f"https://www.google.com/maps/embed/v1/place?key={MAPS_API_KEY}&q={lat},{lng}&zoom={str(zoom)}"
 
 
