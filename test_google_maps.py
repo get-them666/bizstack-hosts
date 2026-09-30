@@ -247,8 +247,9 @@ class DistanceMatrixPayloadTests(unittest.TestCase):
              mock.patch.object(gm, "_post_json", return_value=[]) as post:
             gm.distance_matrix(["39.7,-104.9"], ["39.8,-105.0"])
         payload = post.call_args[0][1]
-        self.assertEqual(payload["origins"][0]["latLng"]["latitude"], 39.7)
-        self.assertEqual(payload["destinations"][0]["latLng"]["longitude"], -105.0)
+        origin = payload["origins"][0]
+        self.assertEqual(origin["location"]["latLng"]["latitude"], 39.7)
+        self.assertEqual(payload["destinations"][0]["location"]["latLng"]["longitude"], -105.0)
         self.assertEqual(payload["travelMode"], "DRIVING")
 
     def test_addresses_pass_through_as_address(self):

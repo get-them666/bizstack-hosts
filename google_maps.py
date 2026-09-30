@@ -265,7 +265,7 @@ def distance_matrix(
         parts = value.split(",")
         if len(parts) == 2:
             try:
-                return {"latLng": {"latitude": float(parts[0]), "longitude": float(parts[1])}}
+                return {"location": {"latLng": {"latitude": float(parts[0]), "longitude": float(parts[1])}}}
             except ValueError:
                 pass
         return {"address": value}
