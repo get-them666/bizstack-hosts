@@ -3009,6 +3009,68 @@ async def read_dashboard(request: Request, db=Depends(get_db)):
 
 # --- HOSTS MANAGEMENT ---
 
+@app.get("/leads", response_class=HTMLResponse)
+async def leads_page(request: Request, db=Depends(get_db)):
+    """Prospects only. A lead that converts flips to status='host' and
+    disappears from here, so this page stays a to-do list rather than a
+    customer roster."""
+    is_authed, user_email = require_auth(request)
+    if not is_authed:
+        return RedirectResponse(url="/login", status_code=status.HTTP_303_SEE_OTHER)
+
+    source_filter = (request.query_params.get("source") or "").strip().lower()
+
+    with db.cursor() as cur:
+        if source_filter:
+            cur.execute(
+                "SELECT * FROM leads WHERE status IS DISTINCT FROM 'host' "
+                "AND LOWER(COALESCE(source, 'website')) = %s ORDER BY created_at DESC LIMIT 200",
+                (source_filter,),
+            )
+        else:
+            cur.execute(
+                "SELECT * FROM leads WHERE status IS DISTINCT FROM 'host' "
+                "ORDER BY created_at DESC LIMIT 200"
+            )
+        leads = cur.fetchall()
+        cur.execute(
+            "SELECT COALESCE(NULLIF(source, ''), 'website') AS channel, COUNT(*)::int AS cnt "
+            "FROM leads WHERE status IS DISTINCT FROM 'host' GROUP BY channel ORDER BY cnt DESC;"
+        )
+        channel_stats = cur.fetchall()
+        cur.execute("SELECT COUNT(*)::int AS c FROM leads WHERE status IS DISTINCT FROM 'host';")
+        open_total = cur.fetchone()["c"]
+        cur.execute("SELECT COUNT(*)::int AS total, COUNT(*) FILTER (WHERE status = 'host')::int AS converted FROM leads;")
+        lead_totals = cur.fetchone()
+        cur.execute("SELECT COUNT(*)::int AS c FROM leads WHERE draft_reply IS NOT NULL AND LOWER(COALESCE(draft_reply, '')) <> '';")
+        draft_count = cur.fetchone()["c"]
+        cur.execute("SELECT * FROM referral_codes ORDER BY created_at DESC;")
+        referral_codes = cur.fetchall()
+        cur.execute("SELECT * FROM partners ORDER BY created_at DESC;")
+        partners = cur.fetchall()
+        # The lead form can tag a new lead to an existing host or partner, so
+        # both rosters have to be present on the /leads page.
+        cur.execute("SELECT id, name FROM hosts ORDER BY created_at DESC;")
+        host_accounts = cur.fetchall()
+
+    return templates.TemplateResponse(
+        request=request,
+        name="leads.html",
+        context={
+            "user": {"email": user_email},
+            "leads": leads,
+            "channel_stats": channel_stats,
+            "open_total": open_total,
+            "lead_totals": lead_totals,
+            "draft_count": draft_count,
+            "referral_codes": referral_codes,
+            "partners": partners,
+            "active_source": source_filter,
+            "form_error": request.query_params.get("error"),
+        },
+    )
+
+
 @app.get("/hosts", response_class=HTMLResponse)
 async def hosts_page(request: Request, db=Depends(get_db)):
     is_authed, user_email = require_auth(request)
@@ -3018,14 +3080,9 @@ async def hosts_page(request: Request, db=Depends(get_db)):
     source_filter = (request.query_params.get("source") or "").strip().lower()
 
     with db.cursor() as cur:
-        if source_filter:
-            cur.execute("SELECT * FROM leads WHERE LOWER(COALESCE(source, 'website')) = %s ORDER BY created_at DESC LIMIT 100", (source_filter,))
-        else:
-            cur.execute("SELECT * FROM leads ORDER BY created_at DESC LIMIT 100")
+        # Converted leads only - the prospects live on /leads.
+        cur.execute("SELECT * FROM leads WHERE status = 'host' ORDER BY created_at DESC LIMIT 200")
         leads = cur.fetchall()
-
-        cur.execute("SELECT COALESCE(NULLIF(source, ''), 'website') AS channel, COUNT(*)::int AS cnt, COUNT(*) FILTER (WHERE status = 'host')::int AS converted FROM leads GROUP BY channel ORDER BY cnt DESC;")
-        channel_stats = cur.fetchall()
         cur.execute("SELECT COUNT(*)::int AS total, COUNT(*) FILTER (WHERE status = 'host')::int AS converted FROM leads;")
         lead_totals = cur.fetchone()
         cur.execute("SELECT COUNT(*)::int AS c FROM leads WHERE draft_reply IS NOT NULL AND LOWER(COALESCE(draft_reply, '')) <> '';")
@@ -3061,7 +3118,7 @@ async def hosts_page(request: Request, db=Depends(get_db)):
             "leads": leads,
             "host_accounts": host_accounts,
             "unlinked_events": unlinked_events,
-            "channel_stats": channel_stats,
+            "channel_stats": [],
             "lead_totals": lead_totals,
             "draft_count": draft_count,
             "referral_codes": referral_codes,
