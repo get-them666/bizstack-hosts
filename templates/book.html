@@ -40,7 +40,7 @@
         </div>
         {% endif %}
 
-        <form method="post" action="/book" class="mt-8 bg-white rounded-2xl border border-slate-200 p-6 space-y-5">
+        <form id="book-form" method="post" action="/book" class="mt-8 bg-white rounded-2xl border border-slate-200 p-6 space-y-5">
             <div>
                 <label class="block text-xs font-semibold text-slate-700 uppercase tracking-wider mb-1">Full name</label>
                 <input name="customer_name" required placeholder="Your name" class="w-full rounded-xl border-slate-300 text-sm focus:ring-indigo-500 focus:border-indigo-500" value="{{ customer_name or '' }}">
@@ -81,7 +81,117 @@
             <button type="submit" class="w-full px-5 py-3 text-sm font-bold text-white bg-indigo-600 hover:bg-indigo-700 rounded-xl">Book & Get Payment Link</button>
             <p class="text-xs text-slate-400 text-center">Need help? Call or text our AI assistant anytime: <a href="tel:+17579087121" class="text-indigo-600 font-semibold">(757) 908-7121</a></p>
         </form>
+
+        {% if vision_quote_on %}
+        <section id="pq" class="mt-8 bg-white rounded-2xl border border-slate-200 p-6">
+            <h2 class="text-lg font-extrabold tracking-tight text-slate-900">Not ready to book? Get a ballpark from a photo</h2>
+            <p class="mt-1 text-sm text-slate-600">Upload a photo of the room and we'll estimate the time or price range instantly. Takes about a second.</p>
+
+            <div class="mt-4 flex flex-col gap-4 sm:flex-row sm:items-start">
+                <div class="flex-1">
+                    <input id="pq-file" type="file" accept="image/*"
+                           class="w-full text-sm text-slate-600 file:mr-3 file:rounded-lg file:border-0 file:bg-slate-100 file:px-3 file:py-2 file:text-sm file:font-semibold file:text-slate-700 hover:file:bg-slate-200">
+                    <div class="mt-3">
+                        <label class="block text-xs font-semibold text-slate-700 uppercase tracking-wider mb-1">Approx. square feet <span class="font-normal normal-case text-slate-400">(optional, improves accuracy)</span></label>
+                        <input id="pq-sqft" type="number" min="0" step="50" placeholder="e.g. 1200"
+                               class="w-32 rounded-xl border-slate-300 text-sm focus:ring-indigo-500 focus:border-indigo-500">
+                    </div>
+                </div>
+                <img id="pq-preview" alt="" class="hidden w-32 h-32 object-cover rounded-xl border border-slate-200">
+            </div>
+
+            <button id="pq-go" type="button"
+                    class="mt-4 px-5 py-3 text-sm font-bold text-white bg-indigo-600 hover:bg-indigo-700 rounded-xl disabled:opacity-50 disabled:cursor-not-allowed">
+                Get my ballpark
+            </button>
+
+            <div id="pq-out" class="mt-4 text-sm"></div>
+        </section>
+        {% endif %}
     </main>
+<script>
+(function () {
+  var root = document.getElementById('pq');
+  if (!root) return;
+  var file = root.querySelector('#pq-file'), sqft = root.querySelector('#pq-sqft'),
+      go = root.querySelector('#pq-go'), out = root.querySelector('#pq-out'),
+      prev = root.querySelector('#pq-preview');
+  var COMPANY = {{ (company or 'broom') | tojson }};
+
+  var busy = false;
+
+  function say(html, cls) {
+    out.className = 'mt-4 text-sm ' + (cls || '');
+    out.innerHTML = html;
+  }
+
+  file.addEventListener('change', function () {
+    var f = file.files && file.files[0];
+    if (!f) { prev.classList.add('hidden'); return; }
+    if (!/^image\//.test(f.type)) { say('That file is not an image. Please choose a photo.', 'text-amber-700'); return; }
+    if (f.size > 12 * 1024 * 1024) { say('That photo is over 12 MB. Try a smaller one.', 'text-amber-700'); return; }
+    prev.src = URL.createObjectURL(f);
+    prev.classList.remove('hidden');
+  });
+
+  go.addEventListener('click', function () {
+    var f = file.files && file.files[0];
+    if (!f) { say('Choose a photo first.', 'text-amber-700'); return; }
+    if (busy) return;
+    busy = true;
+    go.disabled = true;
+    go.textContent = 'Looking…';
+    say('Analyzing your photo…', 'text-slate-500');
+
+    var fd = new FormData();
+    fd.append('photo', f);
+    fd.append('company', COMPANY);
+    if (sqft.value) fd.append('sqft', sqft.value);
+
+    fetch('/api/vision/quote', { method: 'POST', body: fd, headers: { 'Accept': 'application/json' } })
+      .then(function (r) { return r.json().then(function (j) { return { status: r.status, body: j }; }); })
+      .then(function (res) {
+        if (res.status === 429) { say('Too many attempts from this connection. Try again in a few minutes.', 'text-amber-700'); return; }
+        var d = res.body || {};
+        if (!d.available) {
+          say('We couldn’t read that one clearly — try a brighter, wider shot of the whole room, or <a href="tel:+17579087121" class="font-semibold text-indigo-600">call us</a> and we’ll quote it by phone.', 'text-slate-600');
+          return;
+        }
+        var q = d.quote || {}, sc = d.scope || {}, html = '';
+
+        if (q.hours) {
+          html += '<p class="font-bold text-slate-900">Looks like a ' + esc(sc.room) + ' — about ' +
+                  q.hours.low + '–' + q.hours.high + ' hours on site.</p>';
+        } else if (q.estimate) {
+          var e = q.estimate;
+          html += '<p class="font-bold text-slate-900">Looks like a ' + esc(sc.room) + ' — ' +
+                  e.label + ', roughly $' + money(e.low_est) + '–$' + money(e.high_est) + '.</p>';
+          if (e.assumed_sqft) html += '<p class="mt-1 text-xs text-amber-700">Based on a typical home size. Add square feet above for a tighter range.</p>';
+          if (e.notes && e.notes.length) html += '<p class="mt-1 text-xs text-slate-500">' + e.notes.map(esc).join(' · ') + '</p>';
+        } else {
+          say('We spotted ' + esc(sc.room) + ' but couldn’t price it from one photo. <a href="tel:+17579087121" class="font-semibold text-indigo-600">Call us</a> for a quote.', 'text-slate-600');
+          return;
+        }
+
+        var found = (sc.items || []).slice(0, 6).map(function (i) { return esc(i.name); });
+        if (found.length) html += '<p class="mt-2 text-slate-500">Spotted: ' + found.join(', ') + '</p>';
+
+        html += '<p class="mt-3 text-xs text-slate-400">' + esc(d.disclaimer || '') + '</p>' +
+                '<a href="#top" onclick="document.getElementById(\'book-form\')?.scrollIntoView({behavior:\'smooth\'});return false;" class="mt-3 inline-block text-sm font-semibold text-indigo-600">Ready to book it? ↑</a>';
+        say(html, '');
+      })
+      .catch(function () { say('Something went wrong. Try again, or call us at <a href="tel:+17579087121" class="font-semibold text-indigo-600">(757) 908-7121</a>.', 'text-amber-700'); })
+      .finally(function () { busy = false; go.disabled = false; go.textContent = 'Get my ballpark'; });
+  });
+
+  function esc(s) {
+    return String(s == null ? '' : s).replace(/[&<>"']/g, function (c) {
+      return ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c];
+    });
+  }
+  function money(n) { return Number(n || 0).toLocaleString('en-US', { maximumFractionDigits: 0 }); }
+})();
+</script>
 {{ site_theme_state().decor | safe }}
 <div aria-hidden="true" style="position:fixed;right:18px;bottom:14px;font-size:2rem;opacity:.35;pointer-events:none;z-index:40;transform:rotate(-8deg);">{{ site_theme_state().emoji }}</div>
 </body>

@@ -44,6 +44,7 @@ import training_service
 import auto_reply
 import materials_service
 import estimating_service
+import vision_quote
 import property_service
 import google_oauth
 import google_calendar
@@ -2452,6 +2453,8 @@ async def public_book_page(request: Request):
             "date": "",
             "time": "",
             "job_address": "",
+            "company": resolve_company(request),
+            "vision_quote_on": vision_quote.is_enabled(),
         },
     )
 
