@@ -40,3 +40,8 @@ calendar-sa.json
 token.json
 credentials.json
 service-account*.json
+
+# superseded handoff notes that carry credentials in plaintext. They are
+# untracked, which does NOT protect them: COPY . . ships the working tree.
+HANDOFF*.md
+GOOGLE_SETUP_CHECKLIST.md
