@@ -319,8 +319,16 @@ def email_outstanding_leads() -> int:
         _ensure_table(db)
         for company in ("construction", "broom"):
             with db.cursor() as cur:
+                # DISTINCT ON (LOWER(email)) returns one row per address. The
+                # leads table held 248 duplicate addresses, and a sweep that
+                # returned all of them would attempt the same person once per
+                # duplicate row — six identical emails to one VA.gov contact in
+                # four seconds. Per-recipient suppression normally catches the
+                # repeats, but the duplicates are the condition that produces
+                # them, so the sweep no longer feeds it duplicates.
                 cur.execute(
-                    "SELECT id, name, phone, email, project_type, address, budget, timeline, description, status, source, analysis_json "
+                    "SELECT DISTINCT ON (LOWER(COALESCE(email, ''))) "
+                    "id, name, phone, email, project_type, address, budget, timeline, description, status, source, analysis_json "
                     "FROM leads WHERE company = %s "
                     "AND email IS NOT NULL AND LOWER(email) <> '' AND LOWER(email) NOT LIKE %s "
                     "AND draft_reply IS NULL "
@@ -328,10 +336,10 @@ def email_outstanding_leads() -> int:
                     # owner resumes contact manually. last_reply_at used to be
                     # written by the inbound path and read by nothing.
                     "AND last_reply_at IS NULL "
-                    "ORDER BY id DESC LIMIT 1000;",
+                    "ORDER BY LOWER(COALESCE(email, '')), id DESC;",
                     (company, "%@lead.local"),
                 )
-                rows = cur.fetchall()
+                rows = cur.fetchall()[:1000]
             for r in rows:
                 if r["email"] and _email_due(db, r["email"]) and _email_lead(db, company, r):
                     sent += 1
