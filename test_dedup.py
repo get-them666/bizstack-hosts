@@ -188,7 +188,7 @@ def test_sms_not_nested_in_email_branch():
     # The text block must be dedented to the function body level (4 spaces),
     # i.e. NOT nested inside `if email and _smoke_recipient_email(email):`
     for line in body.splitlines():
-        if "already_texted" in line and "=" in line and not line.strip().startswith("#"):
+        if "may_text" in line and "=" in line and not line.strip().startswith("#"):
             indent = len(line) - len(line.lstrip())
             check(
                 "text suppression runs at function level",
@@ -197,7 +197,18 @@ def test_sms_not_nested_in_email_branch():
             )
             break
     else:
-        check("text suppression present", False, "already_texted not found")
+        check("text suppression present", False, "may_text not found")
+
+    check(
+        "text is gated by the two-touch policy, not a time window",
+        'contact_policy_allows(db, to, "text"' in body,
+        "text path does not use contact_policy_allows",
+    )
+    check(
+        "email is gated by the two-touch policy too",
+        'contact_policy_allows(db, email, "email"' in body,
+        "email path does not use contact_policy_allows",
+    )
 
     # A lead with a phone but no email must still be reachable.
     check(
@@ -291,6 +302,11 @@ def test_gmail_is_the_inbound_path():
     body = body[:body.index("\ndef poll_inbox")]
     check("reuses _ingest so dedup applies", "_ingest(" in body)
     check("does not require IMAP creds", "INBOUND_IMAP" not in body)
+    check(
+        "hands messages to loan_outreach before lead ingest",
+        "loan_outreach.handle_inbound(msgs)" in body and body.index("handle_inbound") < body.index("_ingest(db"),
+        "lender replies would be dropped as unmatched leads",
+    )
 
     bot = open("email_bot.py").read()
     check("worker loop polls Gmail", "_poll_gmail_inbound()" in bot)
@@ -306,11 +322,110 @@ def test_gmail_is_the_inbound_path():
     check("_google_connected helper exists", "def _google_connected" in bot)
 
 
+class PolicyCur:
+    def __init__(self, db):
+        self.db = db
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        return False
+
+    def execute(self, sql, params=None):
+        self.db.sql = " ".join(sql.split())
+        return self
+
+    def fetchone(self):
+        return self.db.answer(self.db.sql)
+
+    def fetchall(self):
+        return []
+
+
+class PolicyDb:
+    """Answers the touch-count and lead-reply lookups without a real database."""
+
+    def __init__(self, touches=0, last_at=None, replied=False, boom=False):
+        self.touches, self.last_at, self.replied, self.boom = touches, last_at, replied, boom
+        self.sql = ""
+
+    def cursor(self):
+        return PolicyCur(self)
+
+    def commit(self):
+        pass
+
+    def close(self):
+        pass
+
+    def answer(self, sql):
+        if self.boom:
+            raise RuntimeError("db down")
+        if "FROM comms_logs" in sql:
+            return {"n": self.touches, "last_at": self.last_at}
+        if "FROM leads" in sql:
+            return {"last_reply_at": "2026-09-30" if self.replied else None}
+        return None
+
+
+def test_two_touch_policy():
+    print("\n[4] outreach policy: max 2 touches, 2nd needs a reply or 5 days")
+    from datetime import datetime, timedelta, timezone
+
+    os.environ["LEAD_MAX_TOUCHES"] = "2"
+    os.environ["LEAD_RETOUCH_DAYS"] = "5"
+    now = datetime.now(timezone.utc)
+
+    ok, why = auto_reply.contact_policy_allows(PolicyDb(touches=0), "a@x.com", "email")
+    check("first touch always allowed", ok is True, why)
+
+    ok, why = auto_reply.contact_policy_allows(PolicyDb(touches=1, last_at=now), "a@x.com", "email", 42)
+    check("second touch blocked before 5 days", ok is False, why)
+    check("  and explains the wait", "waits" in why, why)
+
+    ok, why = auto_reply.contact_policy_allows(
+        PolicyDb(touches=1, last_at=now - timedelta(days=6)), "a@x.com", "email", 42)
+    check("second touch allowed after 5 days", ok is True, why)
+
+    ok, why = auto_reply.contact_policy_allows(PolicyDb(touches=1, last_at=now), "a@x.com", "email")
+    check("no lead id cannot unlock a second touch", ok is False, why)
+
+    original = auto_reply._lead_replied
+    auto_reply._lead_replied = lambda db, lid: True
+    try:
+        ok, why = auto_reply.contact_policy_allows(PolicyDb(touches=1, last_at=now), "a@x.com", "email", 42)
+        check("a reply unlocks the second touch immediately", ok is True, why)
+    finally:
+        auto_reply._lead_replied = original
+
+    for n in (2, 3, 68000):
+        ok, why = auto_reply.contact_policy_allows(
+            PolicyDb(touches=n, last_at=now - timedelta(days=3650)), "a@x.com", "email", 42)
+        check(f"{n} prior touches is permanently closed", ok is False, why)
+
+    ok, why = auto_reply.contact_policy_allows(PolicyDb(boom=True), "a@x.com", "email")
+    check("fails CLOSED when the count cannot be read", ok is False, why)
+
+    ok, why = auto_reply.contact_policy_allows(PolicyDb(touches=0), "", "email")
+    check("no recipient is not sendable", ok is False, why)
+
+    ok, why = auto_reply.contact_policy_allows(PolicyDb(touches=0), "+15551234567", "text", 42)
+    check("policy is per-channel: text starts fresh", ok is True, why)
+
+    os.environ["LEAD_MAX_TOUCHES"] = "0"
+    ok, why = auto_reply.contact_policy_allows(PolicyDb(touches=0), "a@x.com", "email")
+    check("LEAD_MAX_TOUCHES=0 disables all automated contact", ok is False, why)
+    os.environ["LEAD_MAX_TOUCHES"] = "2"
+    os.environ.pop("LEAD_RETOUCH_DAYS", None)
+
+
 if __name__ == "__main__":
     for fn in (
         test_daily_cap_enforced,
         test_recipient_suppression,
         test_reply_suppression,
+        test_two_touch_policy,
         test_draft_cleared_regardless_of_status,
         test_sms_not_nested_in_email_branch,
         test_external_id_precedence,

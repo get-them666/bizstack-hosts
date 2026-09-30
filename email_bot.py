@@ -242,25 +242,18 @@ def _mark_seen(M, num) -> None:
         pass
 
 
-def _email_due(conn, email_addr: str) -> bool:
-    """True if a lead address should be emailed now: never contacted, or last outbound contact was
-    more than EMAIL_FOLLOWUP_DAYS ago. This emails EVERY lead (first touch) and re-engages
-    unconverted leads on a cadence, WITHOUT re-emailing every poll pass (which would be spam).
+def _email_due(conn, email_addr: str, lead_id=None) -> bool:
+    """True if this address is still inside the outreach policy.
 
-    Fail-CLOSED: if the lookup errors we return False. Returning True on error (the old
-    behaviour) meant a transient DB blip turned every poll pass into a full re-blast."""
-    days = EMAIL_FOLLOWUP_DAYS
-    try:
-        with conn.cursor() as cur:
-            cur.execute(
-                "SELECT 1 FROM comms_logs WHERE channel = 'email' AND direction = 'outbound' "
-                "AND LOWER(recipient) = %s AND created_at > now() - make_interval(days => %s) LIMIT 1;",
-                (email_addr, days),
-            )
-            return cur.fetchone() is None
-    except Exception as e:
-        print(f"📧[emailbot] due-check failed for {email_addr}; treating as NOT due: {e}", flush=True)
-        return False
+    At most two touches ever: the first always goes out, a second only if the
+    lead replied or LEAD_RETOUCH_DAYS have passed. This replaced a pure
+    EMAIL_FOLLOWUP_DAYS window, which either re-opened contact forever or
+    blocked it entirely, and could express neither rule.
+    """
+    import auto_reply
+
+    allowed, _why = auto_reply.contact_policy_allows(conn, email_addr, "email", lead_id)
+    return allowed
 
 
 def _email_lead(conn, company: str, row: dict) -> bool:
@@ -346,9 +339,10 @@ def email_outstanding_leads() -> int:
                 reason = auto_reply.blocked_reason(r.get("email") or "", r.get("source") or "")
                 if reason:
                     blocked += 1
+                    auto_reply.note_withheld(db, r["id"], reason)
                     print(f"📧[emailbot] lead {r['id']} skipped — {reason}", flush=True)
                     continue
-                if r["email"] and _email_due(db, r["email"]) and _email_lead(db, company, r):
+                if r["email"] and _email_due(db, r["email"], r["id"]) and _email_lead(db, company, r):
                     sent += 1
                     print(f"📧[emailbot] emailed lead {r['id']} ({company})", flush=True)
             if blocked:
@@ -569,6 +563,7 @@ def call_outstanding_leads() -> int:
                 break
             blocked = auto_reply.blocked_reason(r.get("email") or "", r.get("source") or "")
             if blocked:
+                auto_reply.note_withheld(db, r["id"], f"call {blocked}")
                 print(f"📞[emailbot] lead {r['id']} not called — {blocked}", flush=True)
                 continue
             digits = _phone_digits(r.get("phone"))

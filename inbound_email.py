@@ -320,6 +320,21 @@ def poll_gmail_inbox(db, service: str, company_key: str, mailbox_from: str,
     if not msgs:
         return {"matched": 0, "inserted": 0, "deduped": 0, "skipped": 0,
                 "unmatched": 0, "checked": 0}
+    # Lender replies must be claimed before lead ingest. `_ingest` only matches
+    # senders that already exist in `leads`, so SBA/SBDC answers to the outreach
+    # campaign were being discarded as unmatched and the bot never replied.
+    # This used to be reachable only from the Resend webhook, which no longer
+    # carries mail now that the mailbox is on Google.
+    try:
+        import asyncio
+
+        import loan_outreach
+
+        handled = asyncio.run(loan_outreach.handle_inbound(msgs))
+        if handled:
+            print(f"[gmail-inbound] loan outreach handled {len(handled)} lender message(s)", flush=True)
+    except Exception as exc:
+        print(f"[gmail-inbound] loan outreach handoff failed: {exc}", flush=True)
     result = _ingest(db, company_key, msgs, mailbox_from)
     result["checked"] = len(msgs)
     return result
