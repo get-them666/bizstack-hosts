@@ -298,14 +298,43 @@ def _outbound_sent_today(db, channel: str) -> int:
 
 
 def _channel_allowed(db, channel: str) -> tuple:
-    """Return (ok, reason_or_empty). Enforces the daily outbound caps."""
-    cap = _outbound_cap(channel)
+    """Return (ok, reason_or_empty). Enforces the daily outbound caps.
+
+    Clamped by _hard_daily_ceiling so a bad env value cannot become unlimited."""
+    cap = _hard_daily_ceiling(channel)
     if cap <= 0:
         return True, ""
     used = _outbound_sent_today(db, channel)
     if used >= cap:
         return False, f"{channel} daily cap ({cap}) reached — {used} sent today"
     return True, ""
+
+
+def _recent_send_guard(db, recipient: str, channel: str, days: int = 1) -> tuple:
+    """Hard per-recipient cooldown. Returns (ok, reason).
+
+    Same defect as the construction copy: the daily cap is a whole-list budget
+    and cannot stop one number being reprocessed on every pass. One phone took
+    39,222 outbound texts over six days at ~0.25s intervals with
+    TEXT_DAILY_CAP=50 set the entire time. _recipient_recently_sent existed and
+    was never called.
+    """
+    if not recipient or db is None:
+        return False, "no recipient"
+    if _recipient_recently_sent(db, recipient, channel, days):
+        return False, f"already {channel} to {recipient} in the last {days}d"
+    return True, ""
+
+
+def _hard_daily_ceiling(channel: str) -> int:
+    """Clamp the configured cap so a bad env value cannot uncap a channel."""
+    env = {"email": "EMAIL_DAILY_CAP", "text": "TEXT_DAILY_CAP", "sms": "TEXT_DAILY_CAP"}.get(channel, "")
+    configured = os.getenv(env, "") if env else ""
+    if not (configured or "").strip():
+        return _outbound_cap(channel, default=30)
+    raw = _outbound_cap(channel, default=30)
+    ceiling = 50 if channel == "email" else 20
+    return 0 if raw <= 0 else min(raw, ceiling)
 
 
 def _recipient_recently_sent(db, recipient: str, channel: str, days: int) -> bool:
@@ -396,14 +425,44 @@ def contact_policy_allows(db, recipient: str, channel: str, lead_id=None) -> tup
         return False, "no recipient"
     try:
         with db.cursor() as cur:
-            cur.execute(
-                "SELECT COUNT(*) AS n, MAX(created_at) AS last_at FROM comms_logs "
-                "WHERE direction = 'outbound' AND channel = %s AND LOWER(recipient) = LOWER(%s);",
-                (channel, recipient),
-            )
-            row = cur.fetchone() or {}
-        touches = int(row.get("n") or 0)
-        last_at = row.get("last_at")
+            # When the lead is known, count EVERY outbound touch to that lead
+            # across all channels, because the policy is per lead, not per
+            # address: a letter mailed to a lead who has no email must consume
+            # the same single touch an email would, or the lead gets two letters
+            # plus two emails. Older rows have lead_id NULL, so fall back to the
+            # original per-(channel, recipient) count for those and take the
+            # larger of the two -- under-counting here would re-contact a lead
+            # who already ignored us.
+            if lead_id:
+                cur.execute(
+                    "SELECT COUNT(*) AS n, MAX(created_at) AS last_at FROM comms_logs "
+                    "WHERE direction = 'outbound' AND ("
+                    "  lead_id = %s OR (channel = %s AND LOWER(recipient) = LOWER(%s))"
+                    ");",
+                    (lead_id, channel, recipient),
+                )
+                row = cur.fetchone() or {}
+                touches = int(row.get("n") or 0)
+                last_at = row.get("last_at")
+                cur.execute(
+                    "SELECT COUNT(*) AS n, MAX(created_at) AS last_at FROM comms_logs "
+                    "WHERE direction = 'outbound' AND lead_id = %s;",
+                    (lead_id,),
+                )
+                by_lead = cur.fetchone() or {}
+                lead_touches = int(by_lead.get("n") or 0)
+                lead_last = by_lead.get("last_at")
+                if lead_touches > touches:
+                    touches, last_at = lead_touches, lead_last
+            else:
+                cur.execute(
+                    "SELECT COUNT(*) AS n, MAX(created_at) AS last_at FROM comms_logs "
+                    "WHERE direction = 'outbound' AND channel = %s AND LOWER(recipient) = LOWER(%s);",
+                    (channel, recipient),
+                )
+                row = cur.fetchone() or {}
+                touches = int(row.get("n") or 0)
+                last_at = row.get("last_at")
     except Exception as exc:
         print(f"[auto-reply] touch count failed for {recipient} ({channel}); withholding: {exc}", flush=True)
         return False, "touch count unavailable"
@@ -648,7 +707,8 @@ def ensure_lead_reply(db, company_key, *, name="", phone="", email="", service="
                 except Exception:
                     has_smtp = False
                 if auto and has_smtp:
-                    ok, why = _channel_allowed(db, "email")
+                    cool, cool_why = _recent_send_guard(db, email, "email", 1)
+                    ok, why = _channel_allowed(db, "email") if cool else (False, cool_why)
                     if ok:
                         try:
                             first_name = _person_first(name)
@@ -684,7 +744,8 @@ def ensure_lead_reply(db, company_key, *, name="", phone="", email="", service="
             sw = None
             has_sw = False
         if auto and has_sw:
-            ok, why = _channel_allowed(db, "text")
+            cool, cool_why = _recent_send_guard(db, to, "text", 1)
+            ok, why = _channel_allowed(db, "text") if cool else (False, cool_why)
             if ok:
                 try:
                     if sw.send_sms(to, msg):
