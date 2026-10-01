@@ -291,12 +291,18 @@ def research_leads(db, company_key: str, limit: int = 50) -> dict:
     the attempt in leads.notes so unresolved leads are auditable instead of
     looking untouched.
     """
-    counts = {"examined": 0, "enriched": 0, "unresolved": 0, "errors": 0}
+    counts = {"examined": 0, "enriched": 0, "unresolved": 0, "skipped_contactable": 0, "errors": 0}
     with db.cursor() as cur:
         cur.execute(
-            "SELECT id, name, address, phone, listing_url, status FROM leads "
+            # email is selected and tested below: a lead that already has a real
+            # addressable email is reachable, and researching it produced a
+            # pointless "unresolved: no business or owner found" note on leads
+            # that were never missing a contact. The note said nothing true
+            # about the lead -- the email bot had simply not run yet.
+            "SELECT id, name, address, phone, email, listing_url, status FROM leads "
             "WHERE company = %s AND status = 'new' "
             "AND (phone IS NULL OR phone = '' OR phone = '—') "
+            "AND (email IS NULL OR BTRIM(email) = '' OR LOWER(email) LIKE '%%@lead.local') "
             "AND (name LIKE 'Permit · %%' OR address IS NOT NULL AND address <> '') "
             "ORDER BY id DESC LIMIT %s;",
             (company_key, limit),
@@ -338,10 +344,29 @@ def research_leads(db, company_key: str, limit: int = 50) -> dict:
             counts["enriched"] += 1
             print(f"[lead-research] lead {row['id']} enriched: {list(updates)}", flush=True)
         else:
+            # Record an unresolved attempt once, then never again. This used to
+            # append on every pass, so a lead that cannot be resolved grew a new
+            # "unresolved" line every 45 seconds: 526 leads re-examined forever,
+            # notes thousands of lines long, and the audit trail buried the
+            # handful of leads research actually enriched. An address that
+            # yielded nothing will yield nothing next time, so the absence of a
+            # new line is the marker, not a missing feature.
+            marker = "[lead-research] unresolved"
+            already = False
+            try:
+                with db.cursor() as cur:
+                    cur.execute("SELECT COALESCE(notes, '') AS n FROM leads WHERE id = %s;", (row["id"],))
+                    got = cur.fetchone() or {}
+                    already = marker in (got.get("n") or "")
+            except Exception:
+                already = False
+            if already:
+                counts["skipped_contactable"] += 1
+                continue
             with db.cursor() as cur:
                 cur.execute(
                     "UPDATE leads SET notes = COALESCE(notes,'') || %s WHERE id = %s;",
-                    (f"\n[lead-research] {stamp} unresolved: {found.get('why', 'no contact')} ({address})", row["id"]),
+                    (f"\n{marker} {stamp}: {found.get('why', 'no contact')} ({address})", row["id"]),
                 )
             db.commit()
             counts["unresolved"] += 1
