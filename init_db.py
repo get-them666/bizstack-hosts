@@ -34,6 +34,15 @@ def init_tables():
                     created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
                 );
                 """)
+                # Must match main.py's comms_logs ALTER: CREATE TABLE IF NOT
+                # EXISTS will not add this to a table that already exists, so a
+                # fresh init needs the same statement the running app issues.
+                cur.execute("ALTER TABLE comms_logs ADD COLUMN IF NOT EXISTS lead_id INTEGER;")
+                cur.execute("""
+                    CREATE INDEX IF NOT EXISTS idx_comms_logs_lead
+                    ON comms_logs (lead_id, direction, created_at)
+                    WHERE lead_id IS NOT NULL;
+                """)
                 cur.execute("""
                 CREATE TABLE IF NOT EXISTS users (
                     id SERIAL PRIMARY KEY,

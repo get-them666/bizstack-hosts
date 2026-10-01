@@ -1098,6 +1098,20 @@ async def lifecycle(app: FastAPI):
                     created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
                 );
                 """)
+                # Attribute each outbound touch to the lead it was made for, not
+                # just the address it was sent to. Without this the contact policy
+                # can only count per (channel, recipient), so a lead mailed a
+                # letter on channel 'mail' starts that channel's counter at zero
+                # and could be mailed twice AND emailed twice - four contacts
+                # against a once-then-5-days rule. Nullable on purpose: historical
+                # rows stay NULL and the policy falls back to recipient counting
+                # for them, so this backfills forward instead of resetting.
+                cur.execute("ALTER TABLE comms_logs ADD COLUMN IF NOT EXISTS lead_id INTEGER;")
+                cur.execute("""
+                    CREATE INDEX IF NOT EXISTS idx_comms_logs_lead
+                    ON comms_logs (lead_id, direction, created_at)
+                    WHERE lead_id IS NOT NULL;
+                """)
                 inbound_email._ensure_schema(cur)
                 cur.execute("""
                 CREATE TABLE IF NOT EXISTS users (
