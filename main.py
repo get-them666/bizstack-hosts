@@ -117,8 +117,37 @@ def parse_booking_time(raw: str) -> datetime:
     return parsed.astimezone(APP_TZ)
 
 
+def _copilot_tool_handlers(db, stripe_svc):
+    """Tool handlers for the Copilot, with send_email_message removed.
+
+    Same reason and same remedy as construction's 76d6a01. On 2026-10-02 the
+    construction Copilot sent three identical emails within ~30 seconds to
+    real@norfolk.gov and real.estate@norfolk.gov, asking a public office for the
+    ownership records of specific homeowners. Nothing rate-limited it, deduped
+    it, or stopped the recipient being a government office.
+
+    That fix was applied to construction and never here, so this site's Copilot
+    has been the one ungated send path in the business since. The handler itself
+    is untouched in build_tool_handlers, because the lead paths still use it and
+    those do enforce contact_policy_allows.
+
+    Restoring it is one line, but it should not return without a cooldown, a
+    dedupe check, and a recipient allowlist.
+    """
+    handlers = build_tool_handlers(db, stripe_svc)
+    handlers.pop("send_email_message", None)
+    return handlers
+
+
 def build_tool_handlers(db, stripe_svc):
-    """DB/Stripe tool handlers that let the AI agent run the business end-to-end."""
+    """DB/Stripe tool handlers that let the AI agent run the business end-to-end.
+
+    NOTE: this includes send_email_message, which is an UNRESTRICTED send path --
+    no cooldown, no per-recipient dedupe, no allowlist, no confirmation. It is
+    fine for the paths that go through contact_policy_allows and wrong for a
+    model. Copilot callers must use _copilot_tool_handlers instead, which drops
+    it. See 76d6a01 on the construction side for the incident that motivated it.
+    """
 
     def check_booking_availability(start_time: str):
         try:
@@ -3393,6 +3422,82 @@ async def property_skiptrace(property_id: int, request: Request, db=Depends(get_
         skiptrace_service.audit(cur, user_email, key, result, cached=False)
     db.commit()
     return JSONResponse(content=result)
+
+
+@app.post("/api/owners/save")
+async def save_owner_contact(request: Request, name: str = Form(""), email: str = Form(""),
+                             phone: str = Form(""), property_id: int = Form(0),
+                             db=Depends(get_db)):
+    """Save a researched owner contact as a lead. Admin-only. Sends nothing.
+
+    An owner of record for one of your properties is a real person who may need
+    work, so this is how the lookup becomes something actionable instead of a
+    name that evaporates. Mirrors the construction site.
+
+    leads.email is NOT NULL on this schema, so an email is required here rather
+    than the contact being recorded name-only. Phone is stored but never
+    dialled: these are residential numbers and a cold call is TCPA territory.
+    The owner decides whether and how to reach them.
+
+    Upserts on email so re-saving the same person enriches the existing row
+    rather than creating a duplicate to email twice.
+    """
+    require_admin(request)
+    _, user_email = require_auth(request)
+
+    name = (name or "").strip()
+    email = (email or "").strip().lower()
+    phone = (phone or "").strip()
+    if not email or "@" not in email:
+        raise HTTPException(status_code=400, detail="An email address is required to save a contact")
+
+    with db.cursor() as cur:
+        cur.execute("SELECT id, name, phone FROM leads WHERE LOWER(email) = %s;", (email,))
+        existing = cur.fetchone()
+        if existing:
+            cur.execute(
+                "UPDATE leads SET "
+                "  name  = CASE WHEN %s <> '' THEN %s ELSE name END, "
+                "  phone = CASE WHEN %s <> '' AND BTRIM(COALESCE(phone,'')) = '' THEN %s ELSE phone END "
+                "WHERE id = %s RETURNING id;",
+                (name, name, phone, phone, existing["id"]),
+            )
+            lead_id = cur.fetchone()["id"]
+            action = "updated"
+        else:
+            cur.execute(
+                "INSERT INTO leads (name, email, phone, status, source, company) "
+                "VALUES (%s, %s, %s, 'new', 'owner_lookup', 'broom') RETURNING id;",
+                (name or "Property owner", email, phone),
+            )
+            lead_id = cur.fetchone()["id"]
+            action = "created"
+
+        if property_id:
+            # Remember which property produced this contact, so the two are not
+            # independent rows with no link between them.
+            cur.execute(
+                "UPDATE leads SET analysis_json = CASE WHEN analysis_json IS NULL THEN %s::jsonb "
+                "  ELSE analysis_json::jsonb || %s::jsonb END WHERE id = %s;",
+                (json.dumps({"owner_lookup_property_id": property_id}),
+                 json.dumps({"owner_lookup_property_id": property_id}), lead_id),
+            )
+        db.commit()
+
+    return JSONResponse(content={
+        "ok": True, "action": action, "lead_id": lead_id, "name": name,
+        "email": email, "phone": phone,
+        "note": "Saved as a lead. Nothing was sent -- review it on the leads page and send from there.",
+    })
+
+
+@app.get("/skiptrace", response_class=HTMLResponse)
+async def skiptrace_page(request: Request):
+    """Standalone owner-of-record lookup, matching the construction site."""
+    is_authed, _ = require_auth(request)
+    if not is_authed:
+        return RedirectResponse(url="/login", status_code=303)
+    return templates.TemplateResponse(request=request, name="skiptrace.html", context={})
 
 
 @app.post("/api/skiptrace")
@@ -8543,7 +8648,12 @@ async def copilot_chat(request: Request, message: str = Form(...), db=Depends(ge
     if not os.getenv("OPENAI_API_KEY"):
         return JSONResponse({"reply": "OPENAI_API_KEY is not configured yet, so I can't respond."})
     try:
-        agent = BusinessAIAgent(tool_handlers=build_tool_handlers(db, stripe_svc), subset="copilot")
+        agent = BusinessAIAgent(tool_handlers=_copilot_tool_handlers(db, stripe_svc),
+                                subset="copilot")
+        # Copilot tools are built without an unrestricted send path. Kept as a
+        # distinct helper so the Copilot can never be wired to the raw handlers
+        # by accident, which is what left this site exposed while construction
+        # had been protected since 2026-10-02.
         reply = agent.process_inbound_text(msg)
     except Exception as e:
         print(f"⚠️ Copilot error: {e}")
