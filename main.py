@@ -3323,6 +3323,8 @@ async def property_skiptrace(property_id: int, request: Request, db=Depends(get_
     if not parsed["ok"]:
         raise HTTPException(status_code=400,
                             detail=f"Cannot read that address ({parsed['why']}). Fix it on the property first.")
+    # An empty zipcode is fine -- the provider resolves street+city+state on its
+    # own, and the response flags it as low confidence.
 
     key = skiptrace_service.normalize_address(parsed["street"], parsed["city"],
                                               parsed["state"], parsed["zipcode"])
