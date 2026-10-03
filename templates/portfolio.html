@@ -134,6 +134,7 @@
                             <th class="px-6 py-4">Property</th>
                             <th class="px-6 py-4">Address</th>
                             <th class="px-6 py-4">Host</th>
+                            <th class="px-6 py-4">Owner of record</th>
                         </tr>
                     </thead>
                     <tbody>
@@ -143,11 +144,23 @@
                                 <td class="px-6 py-4 font-semibold text-slate-800">🏡 {{ p['name'] }}</td>
                                 <td class="px-6 py-4 text-slate-600">{{ p['address'] or '—' }}</td>
                                 <td class="px-6 py-4 text-slate-600">{{ p['host_name'] or '—' }}</td>
+                                <td class="px-6 py-4">
+                                    {# Public assessor lookup. Cached per address, so
+                                       re-checking costs nothing. Read-only: this
+                                       never writes to the property. #}
+                                    <button type="button"
+                                            class="skiptrace-btn text-xs font-semibold px-3 py-1.5 rounded-lg border border-slate-200 bg-white text-slate-700 hover:bg-slate-100 transition-colors disabled:opacity-50"
+                                            data-property-id="{{ p['id'] }}"
+                                            {% if not (p['address'] or '') %}disabled title="No address on this property"{% endif %}>
+                                        Look up
+                                    </button>
+                                    <div class="skiptrace-out hidden mt-2 text-xs" data-property-id="{{ p['id'] }}"></div>
+                                </td>
                             </tr>
                             {% endfor %}
                         {% else %}
                             <tr>
-                                <td colspan="3" class="px-6 py-12 text-center text-slate-400">
+                                <td colspan="4" class="px-6 py-12 text-center text-slate-400">
                                     <p class="text-sm">No properties yet. Add one below.</p>
                                 </td>
                             </tr>
@@ -210,6 +223,72 @@
 {% block scripts %}
 <script>
 document.addEventListener('DOMContentLoaded', function() {
+    function escapeHtml(s) {
+        // Owner names come from a third-party assessor record and are
+        // attacker-influenceable. This builds markup, so escape everything.
+        return String(s == null ? '' : s)
+            .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+            .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+    }
+
+    function renderSkiptrace(d) {
+        if (d.detail) {
+            return '<span class="text-amber-700">' + escapeHtml(d.detail) + '</span>';
+        }
+        if (!d.found) {
+            return '<span class="text-slate-500">No owner of record in the assessor data. ' +
+                   'RentCast covers most but not all of Virginia — try the county assessor directly.</span>';
+        }
+        const p = d.property || {};
+        let html = '<div class="space-y-1">';
+        html += '<p class="font-bold text-slate-900">' + escapeHtml(d.owner_of_record) + ' ';
+        html += d.owner_is_entity
+            ? '<span class="text-[10px] font-bold uppercase px-1 py-0.5 rounded bg-violet-100 text-violet-700">Business</span>'
+            : '<span class="text-[10px] font-bold uppercase px-1 py-0.5 rounded bg-sky-100 text-sky-700">Homeowner</span>';
+        html += '</p>';
+        if (d.registered_agent) {
+            html += '<p class="text-slate-600">Registered agent: ' + escapeHtml(d.registered_agent) + '</p>';
+        }
+        if (p.assessed_value != null) {
+            html += '<p class="text-slate-500">Assessed $' + Number(p.assessed_value).toLocaleString() +
+                    (p.year_built ? ' · built ' + escapeHtml(p.year_built) : '') + '</p>';
+        }
+        if (d._cached) {
+            html += '<p class="text-slate-400">cached — no lookup spent</p>';
+        }
+        html += '</div>';
+        return html;
+    }
+
+    document.querySelectorAll('.skiptrace-btn').forEach(function(btn) {
+        btn.addEventListener('click', async function() {
+            const id = btn.dataset.propertyId;
+            const out = document.querySelector('.skiptrace-out[data-property-id="' + id + '"]');
+            if (!out) return;
+            btn.disabled = true;
+            out.classList.remove('hidden');
+            out.innerHTML = '<span class="text-slate-500">Looking up…</span>';
+            try {
+                const res = await fetch('/api/properties/' + id + '/skiptrace', { method: 'POST' });
+                const text = await res.text();
+                let json;
+                try { json = JSON.parse(text); }
+                catch (e) {
+                    // A non-JSON body means something failed before our handler,
+                    // which is a different problem from "no owner found".
+                    out.innerHTML = '<span class="text-rose-700">Server error — check the logs.</span>';
+                    btn.disabled = false;
+                    return;
+                }
+                out.innerHTML = renderSkiptrace(json);
+                btn.disabled = false;
+            } catch (e) {
+                out.innerHTML = '<span class="text-rose-700">Network error.</span>';
+                btn.disabled = false;
+            }
+        });
+    });
+
     // Create host account (JSON) -> show generated password once
     document.querySelectorAll('[data-create-host]').forEach(function(form) {
         form.addEventListener('submit', async function(e) {

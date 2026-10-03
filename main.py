@@ -40,6 +40,7 @@ import channel_sync
 import legal_forms
 import documents_service
 import auth_service
+import skiptrace_service
 import training_service
 import auto_reply
 import materials_service
@@ -3296,6 +3297,99 @@ async def link_host_booking(host_id: int, event_id: int = Form(...), db=Depends(
         cur.execute("UPDATE calendar_events SET host_id = %s WHERE id = %s;", (host_id, event_id))
         db.commit()
     return RedirectResponse(url="/hosts", status_code=303)
+
+@app.post("/api/properties/{property_id}/skiptrace")
+async def property_skiptrace(property_id: int, request: Request, db=Depends(get_db)):
+    """Look up the owner of record for a property address. Admin-only, cache-first.
+
+    The address is read from the property row, never posted by the browser.
+    Does not write anything back: knowing who owns the house is not the same as
+    having a relationship with them, and auto-filling a host record from an
+    assessor lookup would put an unverified name in front of the crew.
+    """
+    require_admin(request)
+    _, user_email = require_auth(request)
+
+    with db.cursor() as cur:
+        cur.execute("SELECT address FROM properties WHERE id = %s;", (property_id,))
+        row = cur.fetchone()
+    if not row:
+        raise HTTPException(status_code=404, detail="No such property")
+    raw = (row["address"] or "").strip()
+    if not raw:
+        raise HTTPException(status_code=400, detail="This property has no address to look up")
+
+    parsed = skiptrace_service.parse_address(raw)
+    if not parsed["ok"]:
+        raise HTTPException(status_code=400,
+                            detail=f"Cannot read that address ({parsed['why']}). Fix it on the property first.")
+
+    key = skiptrace_service.normalize_address(parsed["street"], parsed["city"],
+                                              parsed["state"], parsed["zipcode"])
+    with db.cursor() as cur:
+        skiptrace_service.ensure_schema(cur)
+        cached = skiptrace_service.cache_get(cur, key)
+    if cached is not None:
+        cached["found"] = bool(cached.get("found"))
+        with db.cursor() as cur:
+            skiptrace_service.audit(cur, user_email, key, cached, cached=True)
+        db.commit()
+        return JSONResponse(content=cached)
+
+    try:
+        result = await asyncio.to_thread(
+            skiptrace_service.trace_address,
+            parsed["street"], parsed["city"], parsed["state"], parsed["zipcode"])
+    except skiptrace_service.ProviderError as exc:
+        db.rollback()
+        return JSONResponse(status_code=exc.status, content={"detail": exc.message})
+
+    with db.cursor() as cur:
+        skiptrace_service.cache_put(cur, key, result)
+        skiptrace_service.audit(cur, user_email, key, result, cached=False)
+    db.commit()
+    return JSONResponse(content=result)
+
+
+@app.post("/api/skiptrace")
+async def api_skiptrace(request: Request, street: str = Form(""), city: str = Form(""),
+                       state: str = Form(""), zip_code: str = Form(""),
+                       db=Depends(get_db)):
+    """Free-form address lookup for a property that has no row yet.
+
+    Cache-first for the same reason as the property route: RentCast's free plan
+    is 50 calls per MONTH, so repeats must not reach the provider.
+    """
+    require_admin(request)
+    _, user_email = require_auth(request)
+
+    key = skiptrace_service.normalize_address(street, city, state, zip_code)
+    if not key:
+        raise HTTPException(status_code=400, detail="street and city are required")
+
+    with db.cursor() as cur:
+        skiptrace_service.ensure_schema(cur)
+        cached = skiptrace_service.cache_get(cur, key)
+    if cached is not None:
+        cached["found"] = bool(cached.get("found"))
+        with db.cursor() as cur:
+            skiptrace_service.audit(cur, user_email, key, cached, cached=True)
+        db.commit()
+        return JSONResponse(content=cached)
+
+    try:
+        result = await asyncio.to_thread(
+            skiptrace_service.trace_address, street, city, state, zip_code)
+    except skiptrace_service.ProviderError as exc:
+        db.rollback()
+        return JSONResponse(status_code=exc.status, content={"detail": exc.message})
+
+    with db.cursor() as cur:
+        skiptrace_service.cache_put(cur, key, result)
+        skiptrace_service.audit(cur, user_email, key, result, cached=False)
+    db.commit()
+    return JSONResponse(content=result)
+
 
 @app.post("/api/leads/{lead_id}/delete")
 async def delete_lead(lead_id: int, request: Request, db=Depends(get_db)):
