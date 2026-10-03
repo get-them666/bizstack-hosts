@@ -3298,6 +3298,28 @@ async def link_host_booking(host_id: int, event_id: int = Form(...), db=Depends(
         db.commit()
     return RedirectResponse(url="/hosts", status_code=303)
 
+@app.post("/api/properties/{property_id}/address")
+async def set_property_address(property_id: int, request: Request, address: str = Form(""),
+                               db=Depends(get_db)):
+    """Correct a property's address.
+
+    Added alongside the owner lookup because the lookup is useless without one:
+    the stored value for the first property was "122 Old Ironsides Road Newport",
+    with no state and no ZIP, which cannot be parsed and so could never be
+    traced. It should have read "Old Ironsides Rd, Williamsburg, VA".
+    """
+    require_admin(request)
+    cleaned = _re.sub(r"\s+", " ", (address or "")).strip()
+    with db.cursor() as cur:
+        cur.execute("UPDATE properties SET address = %s WHERE id = %s RETURNING id;",
+                    (cleaned or None, property_id))
+        row = cur.fetchone()
+        db.commit()
+    if not row:
+        raise HTTPException(status_code=404, detail="No such property")
+    return RedirectResponse(url="/portfolio", status_code=303)
+
+
 @app.post("/api/properties/{property_id}/skiptrace")
 async def property_skiptrace(property_id: int, request: Request, db=Depends(get_db)):
     """Look up the owner of record for a property address. Admin-only, cache-first.
