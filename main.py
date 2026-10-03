@@ -3320,6 +3320,26 @@ async def set_property_address(property_id: int, request: Request, address: str 
     return RedirectResponse(url="/portfolio", status_code=303)
 
 
+@app.get("/photo-quote", response_class=HTMLResponse)
+async def photo_quote_page(request: Request):
+    """Photo -> scope -> ballpark, priced as cleaning. Behind login.
+
+    /api/vision/quote has existed since it was written but nothing in the
+    templates referenced it, so it was reachable only by curl. The endpoint is
+    left public on purpose -- its original design was a public upload, and
+    gating it would remove a capability rather than add one.
+
+    This side defaults to company=broom, which is the cleaning path: hours from
+    a task list plus per-item adders, times a condition multiplier. No square
+    footage is needed, because a bathroom is roughly the same job whatever its
+    dimensions.
+    """
+    is_authed, _ = require_auth(request)
+    if not is_authed:
+        return RedirectResponse(url="/login", status_code=303)
+    return templates.TemplateResponse(request=request, name="photo_quote.html", context={})
+
+
 @app.post("/api/properties/{property_id}/skiptrace")
 async def property_skiptrace(property_id: int, request: Request, db=Depends(get_db)):
     """Look up the owner of record for a property address. Admin-only, cache-first.
