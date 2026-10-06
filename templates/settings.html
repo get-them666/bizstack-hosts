@@ -359,6 +359,110 @@
                 </div>
             </div>
 
+            <!-- Owner Contact & REsimpli -->
+            <div id="resimply" class="bg-white rounded-3xl border border-slate-200 shadow-xl shadow-slate-100 p-8 lg:col-span-2">
+                <div class="flex items-center gap-3 mb-6">
+                    <div class="w-10 h-10 rounded-xl bg-fuchsia-50 flex items-center justify-center text-fuchsia-600 font-bold">📇</div>
+                    <div>
+                        <h2 class="text-lg font-bold text-slate-900">Owner Contact &amp; REsimpli</h2>
+                        <p class="text-xs text-slate-500">Find a homeowner's phone and email from an address, and push the lead to the investor CRM</p>
+                    </div>
+                    {% if skip_sherpa_configured %}
+                    <span class="ml-auto px-2 py-1 bg-emerald-50 text-emerald-700 text-[10px] font-semibold rounded-full">Skip Sherpa configured</span>
+                    {% else %}
+                    <span class="ml-auto px-2 py-1 bg-amber-50 text-amber-700 text-[10px] font-semibold rounded-full">Skip Sherpa not set</span>
+                    {% endif %}
+                </div>
+
+                <div class="rounded-2xl border border-slate-200 p-5 mb-6">
+                    <p class="text-sm font-bold text-slate-800">Owner phone &amp; email lookup</p>
+                    <p class="text-xs text-slate-500 mt-1">
+                        The assessor record behind /skiptrace gives an owner name and no contact details.
+                        Skip Sherpa supplies the phone and email, one billable lookup per address, triggered
+                        by a button on that page — never in a batch.
+                        {% if not skip_sherpa_configured %}
+                        Set <code class="text-[11px] bg-slate-100 px-1 rounded">SKIP_SHERPA_API_KEY</code> in the environment to enable it.
+                        {% endif %}
+                    </p>
+                </div>
+
+                <form method="post" action="/api/settings/resimply" class="space-y-6">
+                    <div class="flex items-center gap-3">
+                        <div class="w-10 h-10 rounded-xl bg-violet-50 flex items-center justify-center text-violet-600 font-bold">🔗</div>
+                        <div>
+                            <p class="text-base font-bold text-slate-900">REsimpli</p>
+                            <p class="text-xs text-slate-500">Optional. A lead pushed here is also visible to the deal team</p>
+                        </div>
+                        {% if not resimply_configured %}
+                        <span class="ml-auto px-2 py-1 bg-amber-50 text-amber-700 text-[10px] font-semibold rounded-full">Token not set</span>
+                        {% elif resimply_status and resimply_status.get('ok') %}
+                        <span class="ml-auto px-2 py-1 bg-emerald-50 text-emerald-700 text-[10px] font-semibold rounded-full">Connected{% if resimply_status.get('first_name') %} · {{ resimply_status.get('first_name') }}{% endif %}</span>
+                        {% else %}
+                        <span class="ml-auto px-2 py-1 bg-red-50 text-red-700 text-[10px] font-semibold rounded-full">Key rejected</span>
+                        {% endif %}
+                    </div>
+
+                    {% if resimply_configured and resimply_status and not resimply_status.get('ok') %}
+                    <div class="rounded-2xl bg-red-50 border border-red-200 p-4 text-sm text-red-700">
+                        {{ resimply_status.get('error') }}
+                    </div>
+                    {% endif %}
+
+                    {% if resimply_missing %}
+                    <div class="rounded-2xl bg-amber-50 border border-amber-200 p-4 text-sm text-amber-800">
+                        <p class="font-bold">lead/add is missing required values</p>
+                        <p class="mt-1 text-xs">These are ObjectIds that exist only inside your REsimpli account, so they
+                        cannot be guessed. Read them from this account, then paste them below. Until they are set,
+                        the push refuses rather than creating a malformed record.</p>
+                        <p class="mt-2 text-xs font-mono">{{ resimply_missing | join(', ') }}</p>
+                    </div>
+                    {% endif %}
+
+                    <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
+                        <div class="md:col-span-2">
+                            <label class="block text-xs font-semibold text-slate-700 uppercase tracking-wider mb-1">Open API Token</label>
+                            <input type="password" name="resimply_api_token" autocomplete="off" placeholder="Leave blank to keep current"
+                                class="w-full px-4 py-3 rounded-xl bg-slate-50 border border-slate-200 text-sm focus:outline-none focus:ring-2 focus:ring-violet-500">
+                            <p class="text-xs text-slate-400 mt-1">
+                                {% if resimply_configured %}Token is set.{% endif %}
+                                REsimpli → Settings → Webhook &amp; API Token → <strong>Open API Token</strong>, not the Zapier one.
+                            </p>
+                        </div>
+                        <div>
+                            <label class="block text-xs font-semibold text-slate-700 uppercase tracking-wider mb-1">Marketing Campaign ID</label>
+                            <input type="text" name="resimply_campaign_id" autocomplete="off" placeholder="Leave blank to keep current"
+                                class="w-full px-4 py-3 rounded-xl bg-slate-50 border border-slate-200 text-sm focus:outline-none focus:ring-2 focus:ring-violet-500">
+                            <p class="text-xs text-slate-400 mt-1">From <code class="text-[11px]">marketingCampaignList</code>.</p>
+                        </div>
+                        <div>
+                            <label class="block text-xs font-semibold text-slate-700 uppercase tracking-wider mb-1">Market ID</label>
+                            <input type="text" name="resimply_market_id" autocomplete="off" placeholder="Leave blank to keep current"
+                                class="w-full px-4 py-3 rounded-xl bg-slate-50 border border-slate-200 text-sm focus:outline-none focus:ring-2 focus:ring-violet-500">
+                            <p class="text-xs text-slate-400 mt-1">From <code class="text-[11px]">marketList</code>.</p>
+                        </div>
+                        <div>
+                            <label class="block text-xs font-semibold text-slate-700 uppercase tracking-wider mb-1">Pipeline ID</label>
+                            <input type="text" name="resimply_pipeline_id" autocomplete="off" placeholder="Leave blank to keep current"
+                                class="w-full px-4 py-3 rounded-xl bg-slate-50 border border-slate-200 text-sm focus:outline-none focus:ring-2 focus:ring-violet-500">
+                            <p class="text-xs text-slate-400 mt-1">From <code class="text-[11px]">getPipelineList</code>.</p>
+                        </div>
+                        <div>
+                            <label class="block text-xs font-semibold text-slate-700 uppercase tracking-wider mb-1">Main Status ID</label>
+                            <input type="text" name="resimply_status_id" autocomplete="off" placeholder="Leave blank to keep current"
+                                class="w-full px-4 py-3 rounded-xl bg-slate-50 border border-slate-200 text-sm focus:outline-none focus:ring-2 focus:ring-violet-500">
+                            <p class="text-xs text-slate-400 mt-1">The "new lead" status this lands in.</p>
+                        </div>
+                    </div>
+
+                    <label class="flex items-center gap-2 text-xs text-slate-500 cursor-pointer">
+                        <input type="checkbox" name="clear_resimply" value="1" class="rounded border-slate-300 text-violet-600 focus:ring-violet-500">
+                        Clear stored REsimpli credentials
+                    </label>
+
+                    <button type="submit" class="px-6 py-3 text-sm font-bold text-white bg-violet-600 hover:bg-violet-700 rounded-xl transition-all">💾 Save REsimpli Settings</button>
+                </form>
+            </div>
+
             <!-- Sign-in Verification & Auto-Dispatch -->
             <div class="bg-white rounded-3xl border border-slate-200 shadow-xl shadow-slate-100 p-8 lg:col-span-2">
                 <div class="flex items-center gap-3 mb-6">

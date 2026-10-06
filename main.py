@@ -41,6 +41,8 @@ import legal_forms
 import documents_service
 import auth_service
 import skiptrace_service
+import skip_sherpa_service
+import resimply_service
 import training_service
 import auto_reply
 import materials_service
@@ -3540,6 +3542,257 @@ async def api_skiptrace(request: Request, street: str = Form(""), city: str = Fo
     return JSONResponse(content=result)
 
 
+# --- Owner contact: skip trace -> contact -> staged draft --------------------
+#
+# Same three-step flow as the construction site, minus the permit picker, which
+# only exists there. /api/skiptrace above answers "who owns this house" from
+# the assessor record, which is a NAME and nothing else -- its own docstring
+# says so. Everything downstream (a reachable host, a draft email, a record in
+# REsimpli) needs a phone and an email, and no route on this app produced one.
+#
+# Split into two steps on purpose:
+#
+#   1. POST /api/skiptrace/contact  -- look up the owner contact (one credit)
+#   2. POST /api/skiptrace/save     -- save it and stage a draft
+#
+# Step 1 is billable per address, so it is a separate click from the free cached
+# assessor lookup. A credit is spent only after someone has read the assessor
+# result and decided the door is worth it.
+#
+# Nothing here sends anything. Step 2 stages a draft via auto_reply._stage_draft
+# and the owner fires it from the leads page. A cold residential homeowner is
+# TCPA/CAN-SPAM territory, and this app's auto_reply defaults to review mode for
+# exactly that reason.
+
+
+_OWNER_SAVE_SQL = (
+    "UPDATE leads SET "
+    "  name  = CASE WHEN BTRIM(COALESCE(name,'')) = '' "
+    "                OR LOWER(COALESCE(name,'')) LIKE 'permit %%' "
+    "            THEN %s ELSE name END, "
+    "  email = CASE WHEN %s <> '' AND (BTRIM(COALESCE(email,'')) = '' "
+    "                OR LOWER(COALESCE(email,'')) LIKE '%%@lead.local') "
+    "            THEN %s ELSE email END, "
+    "  phone = CASE WHEN %s <> '' AND BTRIM(COALESCE(phone,'')) = '' "
+    "            THEN %s ELSE phone END, "
+    "  address = COALESCE(NULLIF(BTRIM(COALESCE(address,'')), ''), %s), "
+    "  analysis_json = COALESCE(NULLIF(analysis_json,'')::jsonb, '{}'::jsonb) "
+    "                 || %s::jsonb "
+    "WHERE id = %s RETURNING id, name, email, phone, status, address;"
+)
+
+
+def _owner_draft_body(owner: str, address: str, property: dict) -> str:
+    """A first-contact draft for a homeowner, written for review not for sending.
+
+    Short, and deliberately not a quote. It opens on the one thing a skip-traced
+    owner reacts to -- that we know who owns the house -- and asks a question. It
+    makes no claim about services or pricing, because at this point we know only
+    that someone owns a property at an address. Every fact comes from the public
+    assessor record, which can be wrong, so nothing is asserted as certain.
+
+    CAN-SPAM requires a physical address and an opt-out in commercial email.
+    The address is here; the opt-out is added by the send path.
+    """
+    name = (owner or "").strip()
+    first = name.split()[0] if name.split() else "there"
+    lines = [
+        f"Hi {first},",
+        "",
+        f"I'm reaching out about the property at {address} — our public records show "
+        f"it is owned by {name or 'you'}. If that is right, I work with homeowners in "
+        "the area and wanted to introduce myself rather than wait for you to need "
+        "something.",
+        "",
+    ]
+    detail = []
+    if property.get("year_built"):
+        detail.append(f"built in {property['year_built']}")
+    if property.get("square_footage"):
+        detail.append(f"{int(property['square_footage']):,} sq ft")
+    if property.get("property_type"):
+        detail.append(str(property["property_type"]))
+    if detail:
+        # Rendered as a sentence, and attributed to the assessor record rather
+        # than asserted -- an earlier version emitted a bare fragment line
+        # (" (built 1998), 2,100 sq ft, Single Family") that read like a
+        # template error in front of a homeowner.
+        lines += ["The assessor record lists it as " + ", ".join(detail) + ".", ""]
+    lines += [
+        "If that is useful, reply with a good time and I'll call. If not, tell me and "
+        "I won't contact you again.",
+        "",
+        "Thanks,",
+        "Broom Service",
+    ]
+    return "\n".join(lines)
+
+
+@app.post("/api/skiptrace/contact")
+async def skiptrace_contact(request: Request, street: str = Form(""),
+                            city: str = Form(""), state: str = Form(""),
+                            zip_code: str = Form(""), db=Depends(get_db)):
+    """Look up an owner PHONE and EMAIL for an address. Admin-only. Costs a credit.
+
+    Separate from /api/skiptrace on purpose: that one is free and cached, this
+    one bills Skip Sherpa per address. Keeping them apart means a credit is
+    only spent after someone has read the assessor result.
+
+    Phones come back with their DNC and last_seen flags intact rather than
+    pre-filtered. Measured on a real Chesapeake owner, 7 of 9 numbers returned
+    were DNC-flagged; silently dropping them here would hide that decision from
+    the person making it.
+    """
+    require_admin(request)
+
+    if not skip_sherpa_service.configured():
+        return JSONResponse(status_code=400, content={
+            "detail": "Skip Sherpa is not configured. Set SKIP_SHERPA_API_KEY to enable "
+                      "owner contact lookup. No credit was spent.",
+        })
+
+    if not (street or "").strip() or not (city or "").strip():
+        raise HTTPException(status_code=400, detail="street and city are required")
+    # Skip Sherpa keys on the full address, so refuse rather than send a lookup
+    # that may match a different door and still bill for it.
+    if not (zip_code or "").strip():
+        return JSONResponse(status_code=400, content={
+            "detail": "This address has no ZIP, and Skip Sherpa needs the full address — "
+                      "without one it can match a different property and still bill a credit.",
+        })
+
+    try:
+        result = await asyncio.to_thread(
+            skip_sherpa_service.trace,
+            street.strip(), city.strip(), state.strip().upper(), zip_code.strip(),
+        )
+    except skip_sherpa_service.ProviderError as exc:
+        db.rollback()
+        return JSONResponse(status_code=exc.status, content={
+            "detail": exc.message,
+            "credit_spent": exc.spendable,
+        })
+    return JSONResponse(content=result)
+
+
+@app.post("/api/skiptrace/save")
+async def skiptrace_save(request: Request, owner_name: str = Form(""),
+                         email: str = Form(""), phone: str = Form(""),
+                         street: str = Form(""), city: str = Form(""),
+                         state: str = Form(""), zip_code: str = Form(""),
+                         property_json: str = Form(""), push_resimply: str = Form(""),
+                         db=Depends(get_db)):
+    """Save an owner contact onto the lead, stage a review draft, optionally push.
+
+    Admin-only. Sends nothing. Stages a draft via auto_reply._stage_draft and
+    the owner fires it from the leads page. Status stays 'new' until a draft is
+    actually fired -- _fire_sent_effect is what moves it to 'contacted' -- so
+    the pipeline never claims contact that has not happened.
+
+    `push_resimply` is opt-in and defaults off. It also cannot succeed until a
+    working REsimpli Open API key is configured; see resimply_service's module
+    docstring for what the current token does.
+    """
+    require_admin(request)
+
+    owner = (owner_name or "").strip()
+    email = (email or "").strip()
+    phone = (phone or "").strip()
+    if not owner:
+        return JSONResponse(status_code=400, content={"detail": "No owner name to save."})
+
+    try:
+        prop = json.loads(property_json) if property_json else {}
+    except Exception:
+        prop = {}
+    if not isinstance(prop, dict):
+        prop = {}
+
+    address = ", ".join(p for p in [
+        (street or "").strip(), (city or "").strip(),
+        " ".join(x for x in [(state or "").strip(), (zip_code or "").strip()] if x),
+    ] if p)
+
+    lead_id = None
+    if address:
+        with db.cursor() as cur:
+            cur.execute(
+                "SELECT id FROM leads WHERE company = 'broom' "
+                "AND LOWER(BTRIM(COALESCE(address,''))) = LOWER(BTRIM(%s)) "
+                "AND status <> 'archive' ORDER BY id LIMIT 1;",
+                (address,),
+            )
+            row = cur.fetchone()
+        lead_id = row["id"] if row else None
+
+    if not lead_id:
+        return JSONResponse(status_code=404, content={
+            "detail": "No lead exists at this address yet, so there is nothing to save onto. "
+                      "Create the lead first, then come back.",
+        })
+
+    body = _owner_draft_body(owner, address, prop)
+
+    with db.cursor() as cur:
+        cur.execute(
+            _OWNER_SAVE_SQL,
+            (owner, email, email, phone, phone, address,
+             json.dumps({"skip_traced": True,
+                         "skip_sherpa_at": time.strftime("%Y-%m-%d %H:%M"),
+                         "skip_sherpa_owner": owner}),
+             lead_id),
+        )
+        lead = cur.fetchone()
+    db.commit()
+
+    staged = False
+    stage_why = ""
+    if email:
+        staged = auto_reply._stage_draft(db, lead_id, "broom", "email", email, body)
+        if not staged:
+            stage_why = "The contact was saved but the draft could not be staged — see the logs."
+
+    pushed = None
+    if push_resimply:
+        try:
+            pushed = resimply_service.push_lead(
+                name=owner,
+                email=lead.get("email") or email,
+                phone=lead.get("phone") or phone,
+                address=lead.get("address") or address,
+                comment=f"Skip Sherpa skip trace for {address} · traced {time.strftime('%Y-%m-%d %H:%M')}",
+                get_setting=lambda k: _get_setting(db, k),
+            )
+        except resimply_service.ResimplyError as exc:
+            pushed = {"ok": False, "error": exc.message, "auth": exc.auth}
+        # Stamped either way. A failed push is a state worth remembering, and
+        # this is what stops a retry from silently double-creating.
+        with db.cursor() as cur:
+            cur.execute(
+                "UPDATE leads SET analysis_json = COALESCE(NULLIF(analysis_json,'')::jsonb, '{}'::jsonb) "
+                "|| %s::jsonb WHERE id = %s;",
+                (json.dumps({"resimply_pushed": bool(pushed and pushed.get("ok")),
+                             "resimply_error": (pushed or {}).get("error", "")}), lead_id),
+            )
+        db.commit()
+
+    return JSONResponse(content={
+        "ok": True,
+        "lead_id": lead_id,
+        "saved": {"name": lead.get("name"), "email": lead.get("email"),
+                  "phone": lead.get("phone"), "address": lead.get("address")},
+        # The lead is NOT 'contacted' yet and does not claim to be.
+        "status": lead.get("status"),
+        "draft_staged": staged,
+        "draft_body": body,
+        "note": ("Saved and staged for review. Nothing was sent — open the leads page "
+                 "and send it when you have read it."
+                 if staged else
+                 "Saved the contact. No draft staged" + (f" — {stage_why}" if stage_why else ".")),
+        "resimply": pushed,
+    })
+
+
 @app.post("/api/leads/{lead_id}/delete")
 async def delete_lead(lead_id: int, request: Request, db=Depends(get_db)):
     require_admin(request)
@@ -5980,6 +6233,17 @@ async def settings_page(request: Request, db=Depends(get_db)):
 
     webhook_url = str(request.base_url).rstrip("/") + "/api/channels/hospitable/webhook"
     turno_webhook_url = str(request.base_url).rstrip("/") + "/api/channels/turno/webhook"
+
+    # REsimpli. verify() is a live API call, so it runs only when a token is
+    # actually stored -- an unconfigured card should render instantly rather than
+    # wait on a 401 round trip on every settings page load.
+    resimply_configured = resimply_service.configured(lambda k: _get_setting(db, k))
+    resimply_missing = resimply_service.missing_ids(lambda k: _get_setting(db, k))
+    resimply_status = None
+    if resimply_configured:
+        resimply_status = await asyncio.to_thread(
+            resimply_service.verify, lambda k: _get_setting(db, k))
+
     return templates.TemplateResponse(
         request=request,
         name="settings.html",
@@ -5999,6 +6263,10 @@ async def settings_page(request: Request, db=Depends(get_db)):
             "turno_props": turno_props,
             "turno_linked_count": turno_applied,
             "turno_webhook_url": turno_webhook_url,
+            "skip_sherpa_configured": skip_sherpa_service.configured(),
+            "resimply_configured": resimply_configured,
+            "resimply_status": resimply_status,
+            "resimply_missing": resimply_missing,
             "saved": request.query_params.get("saved"),
             "otp_global": _otp_global(db),
             "otp_roles": {r: _otp_role_enabled(db, r) for r in ("admin", "worker", "host")},
@@ -6008,6 +6276,38 @@ async def settings_page(request: Request, db=Depends(get_db)):
             "crews": crews,
         },
     )
+
+
+@app.post("/api/settings/resimply")
+async def save_resimply_settings(request: Request, db=Depends(get_db)):
+    """Store the REsimpli Open API token and the four account ObjectIds.
+
+    Follows the Turno card's conventions exactly: a blank field means KEEP the
+    stored value, and clearing is an explicit checkbox. Otherwise saving the
+    page would silently wipe a token the owner cannot read back.
+    """
+    is_authed, _ = require_auth(request)
+    if not is_authed:
+        return JSONResponse({"status": "error", "message": "Not authorized"}, status_code=401)
+    form = await request.form()
+
+    fields = {
+        "resimply_api_token": resimply_service.TOKEN_SETTING,
+        "resimply_campaign_id": "resimply_campaign_id",
+        "resimply_market_id": "resimply_market_id",
+        "resimply_pipeline_id": "resimply_pipeline_id",
+        "resimply_status_id": "resimply_status_id",
+    }
+    for field, key in fields.items():
+        value = (form.get(field) or "").strip()
+        if value:
+            _set_setting(db, key, value)
+
+    if form.get("clear_resimply"):
+        for key in fields.values():
+            _del_setting(db, key)
+
+    return RedirectResponse(url="/settings#resimply", status_code=status.HTTP_303_SEE_OTHER)
 
 
 @app.get("/appearance", response_class=HTMLResponse)
