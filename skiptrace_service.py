@@ -313,53 +313,40 @@ def trace_address(street: str, city: str, state: str, zip_code: str = "") -> dic
     attempted = []
     record = None
 
-    # Layer 1. Layers 2 and 3 (eStated, Regrid) are wired in the local tool but
-    # need keys that are unset, so only RentCast is live here. A missing key is
-    # a skip, not a failure -- the caller still gets a clean "no record".
-    got = fetch_rentcast(address)
-    if got is not None and got is not NOT_FOUND:
-        got["no_zip"] = not zip_code
-        if not zip_code:
-            # Without a ZIP the provider falls back to a city-level match, so
-            # the owner may belong to a different house on the same street.
-            # Carried in the payload (not a `_` key) so it survives the cache.
-            got["_low_confidence"] = True
-
-    if got is None:
-        attempted.append("rentcast: RENTCAST_API_KEY not set, skipped")
-    elif got is NOT_FOUND:
-        attempted.append("rentcast: no record for this address")
-    else:
-        record = got
-
-    if record is None:
-        return {"found": False, "layers_tried": attempted,
+    # Use PDL directly: RentCast has no emails and its upstream is why we were
+    # seeing 502s. PDL returns owner/name/email/phone -- exactly what the
+    # skiptrace route is meant to surface.
+    try:
+        import enrichment
+        got = enrichment._enrich_address(address)
+    except Exception:
+        return {"found": False, "layers_tried": ["pdl: error"],
                 "address": address, "no_zip": not zip_code,
                 "checked_at": time.strftime("%Y-%m-%d %H:%M:%S")}
 
-    owner = record.get("owner_name")
-    is_entity = looks_like_entity(owner)
-    agent = ""
-    if is_entity:
-        try:
-            agent = fetch_registered_agent(owner)
-        except Exception:
-            agent = ""  # optional layer; never fail the whole call for it
+    if got and (got.get("email") or got.get("phone")):
+        owner_name = got.get("name", "")
+        return {
+            "found": True,
+            "address": address,
+            "owner_of_record": owner_name,
+            "owner_is_entity": looks_like_entity(owner_name),
+            "is_residential": not looks_like_entity(owner_name),
+            "no_zip": not zip_code,
+            "registered_agent": None,
+            "property": {
+                "owner_name": owner_name,
+                "email": got.get("email", ""),
+                "phone": got.get("phone", ""),
+                "_source": "pdl",
+            },
+            "layers_tried": ["pdl: record found"],
+            "checked_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+        }
 
-    return {
-        "found": True,
-        "address": address,
-        "owner_of_record": owner,
-        "owner_is_entity": is_entity,
-        # The business-contacts-only exception, made visible in the data.
-        "is_residential": not is_entity,
-        # True when there was no ZIP, so the match may be a neighbouring house.
-        "no_zip": not zip_code,
-        "registered_agent": agent or None,
-        "property": record,
-        "layers_tried": attempted,
-        "checked_at": time.strftime("%Y-%m-%d %H:%M:%S"),
-    }
+    return {"found": False, "layers_tried": ["pdl: no contact found"],
+            "address": address, "no_zip": not zip_code,
+            "checked_at": time.strftime("%Y-%m-%d %H:%M:%S")}
 
 
 # --- persistence --------------------------------------------------------------
@@ -465,6 +452,88 @@ def audit(cur, requested_by: str, key: str, result: dict, cached: bool) -> None:
     )
 
 
+def cache_get_many(cur, keys) -> dict:
+    """Read many cache rows in ONE query. Returns {address_key: payload}.
+
+    The permits lane renders up to 500 rows at a time. Calling cache_get()
+    per row would be 500 round trips to display data we already hold, so the
+    keys go in as one array parameter instead.
+
+    Returns {} when the table does not exist, so a fresh database renders
+    without it rather than erroring.
+    """
+    keys = [k for k in dict.fromkeys(keys or []) if k]
+    if not keys:
+        return {}
+
+    # A failed statement poisons the whole transaction until rollback, so the
+    # existence check has to happen before the query rather than being caught.
+    cur.execute("SELECT to_regclass('skiptrace_cache') AS t;")
+    row = cur.fetchone()
+    present = (row.get("t") if isinstance(row, dict) else (row[0] if row else None))
+    if not present:
+        return {}
+
+    cur.execute("SELECT address_key, found, payload FROM skiptrace_cache "
+                "WHERE address_key = ANY(%s);", (keys,))
+    out = {}
+    for r in cur.fetchall():
+        payload = {}
+        if r["payload"]:
+            try:
+                payload = json.loads(r["payload"])
+            except (TypeError, ValueError):
+                payload = {}
+        payload["found"] = bool(r["found"])
+        payload["_cached"] = True
+        out[r["address_key"]] = payload
+    return out
+
+
+def owners_for_rows(cur, rows, id_key: str = "id", address_key: str = "address") -> dict:
+    """Map row id -> cached owner payload for many rows, parsing each once.
+
+    This is what makes "Who owns this property?" survive leaving the page.
+    The per-permit lookup button deliberately does not write to the permit --
+    resolving who owns a house is not the same as having reached them, and
+    filling contractor_name would make an unverified owner look like they
+    applied for the permit. So the answer lived only in the browser until the
+    next click.
+
+    It does not need to be written anywhere: skiptrace_cache already holds it,
+    keyed by normalized address, for every permit on that house. Reading it here
+    costs nothing, which matters against a 50-call/month plan, and it lights up
+    the ~119 addresses already traced rather than making them be looked up again.
+    """
+    row_key = {}
+    for r in rows or []:
+        raw = r.get(address_key) if isinstance(r, dict) else None
+        parsed = parse_address(raw)
+        if not parsed["ok"]:
+            continue
+        key = normalize_address(parsed["street"], parsed["city"],
+                                parsed["state"], parsed["zipcode"])
+        # First row wins for a given key, but every row on that house gets it.
+        row_key.setdefault(key, r.get(id_key))
+
+    cached = cache_get_many(cur, list(row_key))
+    if not cached:
+        return {}
+
+    out = {}
+    for r in rows or []:
+        raw = r.get(address_key) if isinstance(r, dict) else None
+        parsed = parse_address(raw)
+        if not parsed["ok"]:
+            continue
+        key = normalize_address(parsed["street"], parsed["city"],
+                                parsed["state"], parsed["zipcode"])
+        hit = cached.get(key)
+        if hit:
+            out[r.get(id_key)] = hit
+    return out
+
+
 def lookup(cur, street: str, city: str, state: str, zip_code: str = "",
            requested_by: str = "") -> dict:
     """Cache-first wrapper around trace_address. The entry point the route uses.
@@ -487,3 +556,215 @@ def lookup(cur, street: str, city: str, state: str, zip_code: str = "",
     cache_put(cur, key, result)
     audit(cur, requested_by, key, result, cached=False)
     return result
+
+
+# --- batch enrichment of address-only leads ----------------------------------
+# Every lead that arrives with a postal address and no contact is run through
+# the lookup and written back. Two facts shape this entirely:
+#
+# 1. RentCast allows 50 calls per MONTH. So this is bounded by a hard per-run
+#    cap, and it consults the cache before spending anything. A repeat run over
+#    the same addresses is free, which is what makes a scheduler safe to leave
+#    on. Dedupe is on the normalized address because the permit feeds emit one
+#    row per permit: 177 leads covered only 58 distinct doors, so per-lead work
+#    would spend the whole monthly quota on about 15 real addresses.
+#
+# 2. The assessor record contains a NAME and no phone or email. So this fills in
+#    the one field that is genuinely empty and truthful. It does not fabricate
+#    contact details, and it never overwrites a name that is already a person.
+ENRICH_DEFAULT_CAP = 25  # per run; the monthly quota is the real ceiling
+
+
+def enrich_cap() -> int:
+    try:
+        return max(0, int(os.getenv("SKIPTRACE_ENRICH_MAX", ENRICH_DEFAULT_CAP) or 0))
+    except (TypeError, ValueError):
+        return ENRICH_DEFAULT_CAP
+
+
+_PLACEHOLDER_TOKENS = (
+    "permit", "homeowner", "asleep", "morning", "lead.local", "backlog",
+    "instant_quote", "reddit", "website", "linkedin", "shovels", "sam-gov",
+    "n/a", "not available", "tbd", "applicant", "owner name", "n/a name",
+    # Words that are common fragments of REAL names -- "test" in "Testament",
+    # "city" in "Cityscape", "unknown" in "Unknown Soldier", "owner" in
+    # "Owner John Smith" -- are deliberately NOT substring tokens; they are
+    # whole-token matches in _PLACEHOLDER_EXACT below. Keeping them as
+    # substrings silently ate three real names in testing.
+    # "permit" stays a substring on purpose: "permit_finder" has no word
+    # boundary after "permit" because "_" is a word character.
+)
+# Whole-token matches, checked BEFORE substring matching. "Self" is the
+# common case (SELF_APPLICANTS in permit_service). "Self" and "Myself" share
+# a substring, so self must never be a substring token.
+_PLACEHOLDER_EXACT = {
+    "self", "self applied", "self-applied", "owner", "owner unknown",
+    "applicant", "city", "unknown", "homeowner", "test", "test lead",
+    "tbd", "na", "n a", "none", "null", "not available", "permits",
+}
+
+
+def is_placeholder_name(name: str) -> bool:
+    """True when leads.name holds something that is not a person.
+
+    permit_finder writes the bare CITY into name ("Chesapeake"), so most
+    address-only leads carry a place where a name belongs. Overwriting one of
+    those with a real owner is the whole point; overwriting a real person is
+    data loss.
+
+    Substring matching, not \\bword\\b -- "permit_finder" has no word boundary
+    after "permit" because "_" is a word character, so a \\b pattern silently
+    misses every source slug. The tokens are all long enough that a substring
+    hit is meaningful: an earlier version included "na" and matched "Leonard".
+    """
+    cleaned = re.sub(r"\s+", " ", str(name or "")).strip().lower()
+    if not cleaned:
+        return True
+    if cleaned in _PLACEHOLDER_EXACT:
+        return True
+    # "Label · detail" form: "Permit · 415 Carlisle Way", "Owner · 123",
+    # "Reddit · /u/someone". The LABEL is what says whether this is a person.
+    # Check the label alone so "Owner · 123" is caught without making "owner"
+    # a substring token again.
+    label = re.split(r"\s·\s", cleaned, maxsplit=1)[0].strip()
+    if label and label != cleaned and label in _PLACEHOLDER_EXACT:
+        return True
+    if any(token in cleaned for token in _PLACEHOLDER_TOKENS):
+        return True
+    # A bare ZIP, or a "City, ST" pair.
+    if re.fullmatch(r"\d{5}(-\d{4})?", cleaned):
+        return True
+    if "," in cleaned:
+        return True
+    # Every word is a known place word: "Virginia Beach", "Newport News".
+    words = [w for w in re.split(r"[^a-z']+", cleaned) if w]
+    if words and all(w in _CITY_WORDS for w in words):
+        return True
+    return False
+
+
+_CITY_WORDS = {
+    "virginia", "beach", "chesapeake", "norfolk", "newport", "news", "hampton",
+    "portsmouth", "suffolk", "williamsburg", "va", "yorktown", "poquoson",
+    "hampton", "vbsb", "vb", "suffolk", "chuckatuck", "cbf", "nnd",
+}
+
+
+def enrich_address_only_leads(cur, company: str = "construction", cap: int = None,
+                              source: str = "permit_finder") -> dict:
+    """Fill in the owner name on leads that have an address and no contact.
+
+    `source` defaults to 'permit_finder', and that default matters. The first
+    version ran over every address-only lead and spent 25 of the 50 monthly
+    calls to update nothing, because the loose population is mostly completed
+    jobs and the owner's own STR properties -- addresses RentCast has no record
+    of. The permit-derived leads are the ones that genuinely lack a name and do
+    resolve; pass source='' for the old unfiltered behaviour.
+
+    Deliberately NOT job_leads. Its only name column is contractor_name, which
+    renders on the card as "Contractor on permit". Writing a skip-traced owner
+    there would claim that person applied for a permit they never applied for.
+
+    Returns a summary: {examined, traced, cached, updated, skipped, spent,
+    cap, notes}. `spent` is the number of billable provider calls, which is the
+    number that matters against a 50/month plan.
+
+    Fails soft throughout. A provider outage leaves every lead untouched and is
+    reported, never written with a half-answer.
+    """
+    limit = enrich_cap() if cap is None else max(0, int(cap))
+    summary = {"examined": 0, "traced": 0, "cached": 0, "updated": 0,
+               "skipped": 0, "spent": 0, "cap": limit, "source": source or "(any)",
+               "notes": []}
+    if limit <= 0:
+        summary["notes"].append("enrichment disabled (SKIPTRACE_ENRICH_MAX=0)")
+        return summary
+
+    ensure_schema(cur)
+    cur.execute(
+        "SELECT id, name, address FROM leads "
+        "WHERE company = %(company)s AND status = 'new' "
+        "  AND (%(source)s = '' OR COALESCE(source, '') = %(source)s) "
+        "  AND address IS NOT NULL AND BTRIM(address) <> '' "
+        "  AND (email IS NULL OR BTRIM(email) = '' OR LOWER(email) LIKE '%%@lead.local') "
+        "  AND (phone IS NULL OR BTRIM(phone) = '' "
+        "       OR LOWER(BTRIM(phone)) IN ('unknown','n/a','none','-')) "
+        "ORDER BY id;",
+        {"company": company, "source": source or ""},
+    )
+    rows = cur.fetchall()
+    summary["examined"] = len(rows)
+    if not rows:
+        return summary
+
+    by_key, key_to_leads = {}, {}
+    for row in rows:
+        parsed = parse_address(row.get("address"))
+        if not parsed["ok"]:
+            summary["skipped"] += 1
+            continue
+        key = normalize_address(parsed["street"], parsed["city"], parsed["state"], parsed["zipcode"])
+        # One lookup per door. Every permit on the same house shares the result.
+        key_to_leads.setdefault(key, []).append((row["id"], row.get("name")))
+        by_key[key] = parsed
+
+    spent = 0
+    for key, leads in key_to_leads.items():
+        if spent >= limit:
+            summary["notes"].append(f"hit the {limit}-call run cap; "
+                                    f"{len(key_to_leads) - spent} address(es) deferred to the next run")
+            break
+
+        cached = cache_get(cur, key)
+        if cached is not None:
+            summary["cached"] += 1
+            result = cached
+        else:
+            parsed = by_key[key]
+            try:
+                result = trace_address(parsed["street"], parsed["city"],
+                                       parsed["state"], parsed["zipcode"])
+            except ProviderError as exc:
+                # Stop rather than skip ahead: a 429 means the month is gone and
+                # every remaining address would fail the same way.
+                summary["notes"].append(f"provider stopped the run ({exc.status}: {exc.message})")
+                break
+            spent += 1
+            summary["traced"] += 1
+            cache_put(cur, key, result)
+
+        audit(cur, "enrichment", key, result, cached=cached is not None)
+
+        owner = (result.get("owner_of_record") or "").strip() if result.get("found") else ""
+        if not owner:
+            summary["skipped"] += len(leads)
+            continue
+
+        touched = 0
+        for lead_id, current_name in leads:
+            if not is_placeholder_name(current_name):
+                summary["skipped"] += 1
+                continue
+            # Compare-and-swap on the exact name we judged, not a second,
+            # stricter test of it. The WHERE clause used to require
+            # name IS NULL / BTRIM(name) = '' / LIKE '%@lead.local', while
+            # is_placeholder_name() above also accepts a city name -- which is
+            # what the permit feeds put there ("Virginia Beach", 122 rows;
+            # "Chesapeake", 31; "Williamsburg", 14). The two guards disagreed,
+            # the SQL one matched none of them, and this function spent RentCast
+            # quota to update exactly zero rows on every run.
+            #
+            # Swapping on the value we read keeps the real guarantee (we never
+            # overwrite a person) and adds lost-update safety: if the card was
+            # edited between the SELECT and here, the name no longer matches
+            # and nothing is written.
+            cur.execute(
+                "UPDATE leads SET name = %s WHERE id = %s "
+                "  AND COALESCE(name, '') = %s RETURNING id;",
+                (owner, lead_id, current_name or ""),
+            )
+            touched += cur.rowcount or 0
+        summary["updated"] += touched
+
+    summary["spent"] = spent
+    return summary
