@@ -22,6 +22,11 @@ def pdl_enabled() -> bool:
     return bool(os.getenv("PDL_API_KEY"))
 
 
+# Populated by enrich_pending_leads(dry_run=True) so a route can return the
+# hit list and the projected spend instead of a bare integer.
+LAST_RUN: dict = {}
+
+
 def _digits(v) -> str:
     if not v:
         return ""
@@ -84,8 +89,9 @@ def _enrich_address(address: str) -> dict:
         print("[pdl] peopledatalabs package not installed", flush=True)
         return {}
     sql = (
-        f'datasets="person" AND location.address="{address}" AND '
-        f'(location.location_type="Residence" OR residential="true")'
+        'SELECT * FROM person '
+        f"WHERE location_street_address LIKE '%{address}%' "
+        'AND emails IS NOT NULL'
     )
     try:
         client = PDLPY(api_key=os.getenv("PDL_API_KEY", ""))
@@ -233,8 +239,13 @@ def enrich_str_leads(limit: int = 15) -> int:
     return updated
 
 
-def enrich_pending_leads(limit: int = 15) -> int:
-    """Backfill contact info for address-only leads (permit_finder, etc.)."""
+def enrich_pending_leads(limit: int = 15, dry_run: bool = False) -> int:
+    """Backfill contact info for address-only leads (permit_finder, etc.).
+
+    Set dry_run=True to spend nothing and see what WOULD be found. Each lookup
+    is a billable PDL record, so the hit/miss ratio and the per-address cost
+    should be measured on a small batch before committing to a full pass.
+    """
     if not pdl_enabled():
         return 0
     try:
@@ -243,11 +254,14 @@ def enrich_pending_leads(limit: int = 15) -> int:
         print(f"📡[pdl] db failure: {e}")
         return 0
     updated = 0
+    hits: list = []
+    misses: list = []
     try:
         with db.cursor() as cur:
             cur.execute(
                 "SELECT id, name, email, phone, address, analysis_json FROM leads "
-                "WHERE source = 'permit_finder' "
+                "WHERE company = 'construction' "
+                "AND source = 'permit_finder' "
                 "AND COALESCE(phone, '') = '' "
                 "AND (email IS NULL OR LOWER(email) LIKE '%@lead.local') "
                 "AND (analysis_json::text NOT LIKE '%\"enriched\"%') "
@@ -261,6 +275,21 @@ def enrich_pending_leads(limit: int = 15) -> int:
                 continue
             found = _enrich_address(address)
             if not found:
+                misses.append({"lead_id": r["id"], "address": address})
+                continue
+            if dry_run:
+                # Report without writing. The UPDATE below is skipped entirely
+                # so a dry run cannot be mistaken for a real enrichment.
+                hits.append({
+                    "lead_id": r["id"], "address": address,
+                    "name": found.get("name") or "",
+                    "email": found.get("email") or "",
+                    "phone": found.get("phone") or "",
+                })
+                print(f"🔎[pdl:dry] lead {r['id']} {address!r} -> "
+                      f"{found.get('email') or 'no-email'} / {found.get('phone') or 'no-phone'}",
+                      flush=True)
+                time.sleep(0.2)
                 continue
             with db.cursor() as cur:
                 cur.execute(
@@ -288,4 +317,22 @@ def enrich_pending_leads(limit: int = 15) -> int:
             time.sleep(0.2)
     finally:
         db.close()
+
+    if dry_run:
+        # Deliberately NOT returning `updated`: a caller checking
+        # `if enrich_pending_leads(...)` would read "0 enriched" when the truth
+        # is "0 written because this was a dry run". Conflating those is how a
+        # dry run gets mistaken for a real, silently-empty result.
+        LAST_RUN.clear()
+        LAST_RUN.update({
+            "dry_run": True,
+            "examined": len(hits) + len(misses),
+            "hits": len(hits),
+            "misses": len(misses),
+            "found": hits,
+            "no_match": misses,
+            # PDL Person Search bills per record returned.
+            "cost_usd": round((len(hits) + len(misses)) * 0.20, 2),
+        })
+        return 0
     return updated
