@@ -233,7 +233,12 @@ def state(force=False):
                 return cached
             return {"skin": "default", "css": "", "emoji": "", "decor": "", "promo_on": False, "auto": True, "auto_season": ""}
         try:
-            settings = _read_settings(conn)
+            try:
+                settings = _read_settings(conn)
+            except Exception:
+                # Table missing (fresh deploy before DDL runs) or a permission
+                # issue must never take the whole site down.
+                settings = {}
             theme = {}
             try:
                 theme = json.loads(settings.get("theme") or "{}")

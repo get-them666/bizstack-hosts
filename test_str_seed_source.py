@@ -245,7 +245,10 @@ class ProcessSeedsTests(unittest.TestCase):
 
 class CommitRowsTests(unittest.TestCase):
     def test_refuses_without_database_url(self):
-        result = src.commit_rows([{"listing_id": 1, "qualified": True}], db_url="")
+        import os
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("DATABASE_URL", None)
+            result = src.commit_rows([{"listing_id": 1, "qualified": True}], db_url="")
         self.assertFalse(result["ok"])
         self.assertIn("DATABASE_URL", result["error"])
 

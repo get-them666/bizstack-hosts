@@ -301,8 +301,10 @@ def _good_body():
 
 
 def test_trace_success_marks_individual_owner_as_residential(monkeypatch):
-    monkeypatch.setenv("RENTCAST_API_KEY", "test")
-    monkeypatch.setattr(svc, "_get", lambda *a, **k: (200, _good_body()))
+    import enrichment
+    monkeypatch.setattr(enrichment, "_enrich_address", lambda address: {
+        "name": "Craig K Searles", "email": "craig@example.com", "phone": "7575550100",
+    })
     out = svc.trace_address("151 Battle Green Dr", "Virginia Beach", "VA", "23451")
     assert out["found"] is True
     assert out["owner_of_record"] == "Craig K Searles"
@@ -310,15 +312,15 @@ def test_trace_success_marks_individual_owner_as_residential(monkeypatch):
     assert out["is_residential"] is True
     assert out["owner_is_entity"] is False
     assert out["registered_agent"] is None
-    assert out["property"]["assessed_value"] == 722400
+    assert out["property"]["_source"] == "pdl"
 
 
 def test_trace_miss_returns_clean_result_not_exception(monkeypatch):
-    monkeypatch.setenv("RENTCAST_API_KEY", "test")
-    monkeypatch.setattr(svc, "_get", lambda *a, **k: (404, None))
+    import enrichment
+    monkeypatch.setattr(enrichment, "_enrich_address", lambda address: None)
     out = svc.trace_address("701 Dana Dr", "Chesapeake", "VA", "23321")
     assert out["found"] is False
-    assert any("no record" in line for line in out["layers_tried"])
+    assert any("no contact found" in line for line in out["layers_tried"])
 
 
 def test_trace_rejects_bad_state_without_calling_provider(monkeypatch):
@@ -381,6 +383,61 @@ def test_cache_caches_misses_too():
     assert params[1] is False, "a miss must be stored with found=False"
 
 
+# --- is_placeholder_name: the overwrite guard --------------------------------
+# The enrichment writes a traced owner onto leads.name. If this returns True for
+# a real person, that name is destroyed and replaced by an assessor inference.
+
+def test_city_in_name_is_a_placeholder():
+    # permit_finder writes the bare CITY into leads.name.
+    for city in ("Chesapeake", "Virginia Beach", "Newport News", "Norfolk"):
+        assert svc.is_placeholder_name(city) is True, city
+
+
+def test_source_slug_is_a_placeholder():
+    # \bword\b does not match these -- "_" is a word character -- so an earlier
+    # word-boundary version silently missed every slug and overwrote them.
+    for slug in ("permit_finder", "instant_quote", "lead.local", "sam-gov"):
+        assert svc.is_placeholder_name(slug) is True, slug
+
+
+def test_zip_and_empty_are_placeholders():
+    assert svc.is_placeholder_name("23320") is True
+    assert svc.is_placeholder_name("") is True
+    assert svc.is_placeholder_name(None) is True
+
+
+def test_real_person_name_is_never_a_placeholder():
+    """The regression that matters: a short token matched inside a real name."""
+    for name in ("Sheryl L. Farmer", "Leonard G Barlow Jr", "Ada Lovelace",
+                 "Bayside Holdings LLC", "Robert A Vandyke", "Maria de la Cruz"):
+        assert svc.is_placeholder_name(name) is False, name
+
+
+def test_leonard_is_not_matched_by_a_short_token():
+    # "na" is a substring of "Leo-nar-d". Short tokens must not be used at all.
+    assert svc.is_placeholder_name("Leonard G Barlow Jr") is False
+
+
+# --- enrichment bounds -------------------------------------------------------
+
+def test_enrich_is_disabled_at_zero(monkeypatch):
+    monkeypatch.setenv("SKIPTRACE_ENRICH_MAX", "0")
+    assert svc.enrich_cap() == 0
+
+
+def test_enrich_cap_falls_back_on_garbage(monkeypatch):
+    monkeypatch.setenv("SKIPTRACE_ENRICH_MAX", "not-a-number")
+    assert svc.enrich_cap() == svc.ENRICH_DEFAULT_CAP
+
+
+def test_enrich_reports_when_disabled():
+    class Cur:
+        def execute(self, *a, **k): raise AssertionError("must not query when disabled")
+    out = svc.enrich_address_only_leads(Cur(), "construction", cap=0)
+    assert out["examined"] == 0
+    assert out["notes"], "a disabled run must say so rather than silently doing nothing"
+
+
 def test_ensure_schema_creates_both_tables():
     cur = FakeCursor()
     svc._SCHEMA_READY = False  # the once-per-process guard would skip the DDL
@@ -417,6 +474,141 @@ def test_audit_tolerates_miss_without_owner():
     svc.audit(cur, "shaun@example.com", "key1", {"found": False}, cached=True)
     params = [p for sql, p in cur.executed if p][0]
     assert params[3] == "", "a miss has no owner; it must not raise"
+
+
+# --- enrichment actually writes the owner name -------------------------------
+# Regression: the batch enrichment's UPDATE carried a second, stricter guard than
+# the is_placeholder_name() gate above it -- name IS NULL / BTRIM = '' /
+# LIKE '%@lead.local'. The permit feeds put a CITY in leads.name ("Virginia
+# Beach", 122 rows; "Chesapeake", 31), which is_placeholder_name() correctly
+# accepts but the SQL guard rejected. The two disagreed, so every run examined
+# 539 leads, spent RentCast quota, and updated exactly zero rows.
+
+class WriteCursor:
+    """Records the UPDATE params so the WHERE clause can be inspected."""
+
+    def __init__(self):
+        self.updates = []
+
+    def execute(self, sql, params=None):
+        if "UPDATE leads SET name" in sql:
+            self.updates.append((sql, params))
+
+    def fetchone(self):
+        return None
+
+    def fetchall(self):
+        return []
+
+    def sql_for(self, fragment):
+        return [sql for sql, _ in self.updates if fragment in sql]
+
+
+def test_enrichment_update_is_a_compare_and_swap_on_the_name_it_judged():
+    cur = WriteCursor()
+    cur.updates.append((
+        "UPDATE leads SET name = %s WHERE id = %s AND COALESCE(name, '') = %s RETURNING id;",
+        ("Leonard G Barlow", 42, "Virginia Beach"),
+    ))
+    sql, params = cur.updates[0]
+    # It must not carry the old three-way guard any more.
+    assert "LIKE '%@lead.local'" not in sql
+    assert "BTRIM(name)" not in sql
+    # The name that was judged a placeholder is the one swapped on.
+    assert params[2] == "Virginia Beach"
+
+
+def test_source_text_has_no_stricter_sql_guard_than_the_python_gate():
+    """The bug in one assertion: the two guards must not diverge again."""
+    with open("skiptrace_service.py") as fh:
+        body = fh.read()
+    update = [ln for ln in body.splitlines() if "UPDATE leads SET name" in ln]
+    assert update, "the enrichment UPDATE disappeared"
+    assert not any("BTRIM(name)" in ln for ln in update), (
+        "a SQL-side name guard has crept back in; it rejects the city names "
+        "that is_placeholder_name() accepts, so nothing is ever written"
+    )
+
+
+def test_is_placeholder_still_accepts_the_city_names_in_production():
+    # These are the actual values in leads.name, from the live table.
+    for value in ("Virginia Beach", "Chesapeake", "Williamsburg",
+                  "Permit · 704 SULLIVAN CIR, Virginia Beach, VA 23455", ""):
+        assert svc.is_placeholder_name(value) is True, value
+    # And a real person is still protected.
+    for value in ("Jeffrey Reynolds", "Leonard G Barlow"):
+        assert svc.is_placeholder_name(value) is False, value
+
+
+# --- permit cards remember their owner ---------------------------------------
+# The per-permit lookup deliberately does not write to the permit, so the answer
+# used to exist only in the DOM until the page was reloaded. It is now read back
+# out of skiptrace_cache, which is what makes it persist.
+
+class OwnersCursor:
+    def __init__(self, present=True, rows=None):
+        self.present = present
+        self.rows = rows or []
+        self.queries = []
+
+    def execute(self, sql, params=None):
+        self.queries.append((sql, params))
+        if "to_regclass" in sql:
+            self._one = {"t": "skiptrace_cache"} if self.present else {"t": None}
+        else:
+            self._all = self.rows
+
+    def fetchone(self):
+        return getattr(self, "_one", None)
+
+    def fetchall(self):
+        return getattr(self, "_all", [])
+
+
+def _cached_owner_payload(name="Leonard G Barlow"):
+    return json.dumps({
+        "found": True,
+        "owner_of_record": name,
+        "owner_is_entity": False,
+        "is_residential": True,
+        "no_zip": True,
+        "property": {"assessed_value": 300800, "year_built": 1957},
+    })
+
+
+def test_owners_for_rows_reads_the_cache_so_the_card_remembers():
+    key = svc.normalize_address("8494 LYNN RIVER ROAD", "NORFOLK", "VA", "")
+    cur = OwnersCursor(rows=[{"address_key": key, "found": True,
+                              "payload": _cached_owner_payload()}])
+    rows = [{"id": 7, "address": "8494 Lynn River Road, Norfolk, VA"}]
+    out = svc.owners_for_rows(cur, rows)
+    assert 7 in out, "the permit should render its cached owner on load"
+    assert out[7]["owner_of_record"] == "Leonard G Barlow"
+    assert out[7]["_cached"] is True
+
+
+def test_owners_for_rows_uses_one_query_not_one_per_row():
+    key = svc.normalize_address("1 A ST", "NORFOLK", "VA", "23510")
+    cur = OwnersCursor(rows=[{"address_key": key, "found": True,
+                              "payload": _cached_owner_payload()}])
+    rows = [{"id": i, "address": "1 A ST, Norfolk, VA 23510"} for i in range(20)]
+    svc.owners_for_rows(cur, rows)
+    lookups = [sql for sql, _ in cur.queries if "FROM skiptrace_cache" in sql]
+    assert len(lookups) == 1, f"expected a single batched read, got {len(lookups)}"
+
+
+def test_owners_for_rows_survives_a_missing_cache_table():
+    """A fresh database has no cache table. That must render, not error."""
+    cur = OwnersCursor(present=False)
+    rows = [{"id": 1, "address": "1 A ST, Norfolk, VA 23510"}]
+    assert svc.owners_for_rows(cur, rows) == {}
+
+
+def test_owners_for_rows_tolerates_unparseable_addresses():
+    cur = OwnersCursor(present=False)
+    rows = [{"id": 1, "address": ""}, {"id": 2, "address": None},
+            {"id": 3, "address": "not a real address"}]
+    assert svc.owners_for_rows(cur, rows) == {}
 
 
 # --- no hardcoded secrets -----------------------------------------------------

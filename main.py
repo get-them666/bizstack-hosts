@@ -1658,21 +1658,21 @@ async def lifecycle(app: FastAPI):
     except Exception as e:
         print(f"❌ Structural database connection failure: {e}")
 
-    if not os.getenv("DISABLE_LOAN_OUTREACH"):
+    if not _disabled("DISABLE_LOAN_OUTREACH"):
         try:
             from loan_outreach import start_outreach_tasks
             app.state.outreach_tasks = start_outreach_tasks()
         except Exception as e:
             print(f"⚠️ Loan outreach startup skipped: {e}")
 
-    if not os.getenv("DISABLE_EMAIL_BOT"):
+    if not _disabled("DISABLE_EMAIL_BOT"):
         try:
             from email_bot import start_email_bot
             start_email_bot()
         except Exception as e:
             print(f"⚠️ Email bot startup skipped: {e}")
 
-    if not os.getenv("DISABLE_LEAD_SCAN"):
+    if not _disabled("DISABLE_LEAD_SCAN"):
         try:
             _start_lead_source_scheduler()
         except Exception as e:
@@ -2266,7 +2266,7 @@ async def google_oauth_callback(request: Request, code: str = None, error: str =
         return _finish_login(actor_dict, request)
     except Exception as e:
         print(f"[GOOGLE OAUTH] Callback error: {e}")
-        return RedirectResponse(url=f"/login?error=Google+sign-in+failed", status_code=status.HTTP_303_SEE_OTHER)
+        return RedirectResponse(url="/login?error=Google+sign-in+failed", status_code=status.HTTP_303_SEE_OTHER)
 
 
 @app.post("/api/google/revoke")
@@ -2430,7 +2430,7 @@ async def finance_apply(
     try:
         cfg = documents_service.smtp_config_from_env()
         if documents_service.smtp_configured(cfg):
-            documents_service.send_email(cfg, _company_config("broom")["email"],
+            await documents_service.send_email(cfg, _company_config("broom")["email"],
                 f"New financing application #{lead_id}", summary)
     except Exception as e:
         print(f"⚠️ finance owner email failed: {e}", flush=True)
@@ -3187,8 +3187,10 @@ async def create_host(
     email: str = Form(""),
     phone: str = Form(""),
     password: str = Form(""),
+    request: Request = None,
     db=Depends(get_db),
 ):
+    require_admin(request)
     generated = ""
     if email.strip() and not password.strip():
         generated = _generate_password()
@@ -3213,7 +3215,8 @@ async def create_host(
     return RedirectResponse(url=f"/hosts{query}", status_code=303)
 
 @app.post("/api/hosts/{host_id}/set-login")
-async def set_host_login(host_id: int, email: str = Form(...), password: str = Form(""), db=Depends(get_db)):
+async def set_host_login(host_id: int, email: str = Form(...), password: str = Form(""), request: Request = None, db=Depends(get_db)):
+    require_admin(request)
     generated = ""
     if not password.strip():
         generated = _generate_password()
@@ -3228,7 +3231,8 @@ async def set_host_login(host_id: int, email: str = Form(...), password: str = F
     return RedirectResponse(url=f"/hosts{query}", status_code=303)
 
 @app.post("/api/hosts/from-lead/{lead_id}")
-async def lead_to_host(lead_id: int, db=Depends(get_db)):
+async def lead_to_host(lead_id: int, request: Request = None, db=Depends(get_db)):
+    require_admin(request)
     with db.cursor() as cur:
         cur.execute("SELECT * FROM leads WHERE id = %s;", (lead_id,))
         lead = cur.fetchone()
@@ -3324,7 +3328,8 @@ async def inventory_update(
 
 
 @app.post("/api/hosts/{host_id}/link-booking")
-async def link_host_booking(host_id: int, event_id: int = Form(...), db=Depends(get_db)):
+async def link_host_booking(host_id: int, event_id: int = Form(...), request: Request = None, db=Depends(get_db)):
+    require_admin(request)
     with db.cursor() as cur:
         cur.execute("UPDATE calendar_events SET host_id = %s WHERE id = %s;", (host_id, event_id))
         db.commit()
@@ -3896,7 +3901,8 @@ async def fire_all_drafts_route(request: Request, db=Depends(get_db)):
     return RedirectResponse(url=request.headers.get("referer") or "/hosts", status_code=303)
 
 @app.post("/api/customers")
-async def create_customer(name: str = Form(...), email: str = Form(""), phone: str = Form(""), source: str = Form("manual"), db=Depends(get_db)):
+async def create_customer(name: str = Form(...), email: str = Form(""), phone: str = Form(""), source: str = Form("manual"), request: Request = None, db=Depends(get_db)):
+    require_admin(request)
     with db.cursor() as cur:
         cur.execute("INSERT INTO customers (name, email, phone, source) VALUES (%s, %s, %s, %s) RETURNING id", (name, email, phone, source.strip() or "manual"))
         customer_id = cur.fetchone()["id"]
@@ -4137,7 +4143,8 @@ async def create_host_account(
     return JSONResponse(content={"status": "success", "host_id": host_id})
 
 @app.post("/api/hosts/{host_id}/properties")
-async def add_host_property(host_id: int, property_name: str = Form(...), property_address: str = Form(""), db=Depends(get_db)):
+async def add_host_property(host_id: int, property_name: str = Form(...), property_address: str = Form(""), request: Request = None, db=Depends(get_db)):
+    require_admin(request)
     lat, lng = None, None
     if (property_address or "").strip():
         coords = _geocode(property_address)
@@ -4150,15 +4157,18 @@ async def add_host_property(host_id: int, property_name: str = Form(...), proper
     return RedirectResponse(url="/portfolio", status_code=303)
 
 @app.post("/api/hosts/{host_id}/reset-password")
-async def reset_host_password(host_id: int, db=Depends(get_db)):
+async def reset_host_password(host_id: int, request: Request = None, db=Depends(get_db)):
+    require_admin(request)
     password = secrets.token_urlsafe(9)
     with db.cursor() as cur:
         cur.execute("UPDATE hosts SET password_hash = %s, login_token = NULL WHERE id = %s;", (_hash_password(password), host_id))
         db.commit()
-    return JSONResponse(content={"status": "success", "host_id": host_id, "password": password})
+    # Never return the plaintext password in an API response
+    return JSONResponse(content={"status": "success", "host_id": host_id})
 
 @app.post("/api/hosts/{host_id}/deactivate")
-async def deactivate_host(host_id: int, db=Depends(get_db)):
+async def deactivate_host(host_id: int, request: Request = None, db=Depends(get_db)):
+    require_admin(request)
     with db.cursor() as cur:
         cur.execute("UPDATE hosts SET status = 'inactive', login_token = NULL WHERE id = %s;", (host_id,))
         db.commit()
@@ -4176,7 +4186,8 @@ async def delete_host(host_id: int, request: Request, db=Depends(get_db)):
     return RedirectResponse(url="/hosts", status_code=303)
 
 @app.post("/api/events/{event_id}/link-property")
-async def link_event_property(event_id: int, property_id: int = Form(...), db=Depends(get_db)):
+async def link_event_property(event_id: int, property_id: int = Form(...), request: Request = None, db=Depends(get_db)):
+    require_admin(request)
     with db.cursor() as cur:
         cur.execute("SELECT host_id FROM properties WHERE id = %s;", (property_id,))
         prop = cur.fetchone()
@@ -4561,7 +4572,8 @@ async def create_worker(
     return JSONResponse(content={"status": "success", "worker_id": worker_id, "pin": pin})
 
 @app.post("/api/workers/{worker_id}/rate")
-async def set_worker_rate(worker_id: int, pay_rate: float = Form(...), db=Depends(get_db)):
+async def set_worker_rate(worker_id: int, pay_rate: float = Form(...), request: Request = None, db=Depends(get_db)):
+    require_admin(request)
     if pay_rate < 0:
         raise HTTPException(status_code=400, detail="Pay rate cannot be negative")
     with db.cursor() as cur:
@@ -4570,15 +4582,18 @@ async def set_worker_rate(worker_id: int, pay_rate: float = Form(...), db=Depend
     return JSONResponse(content={"status": "success", "pay_rate_cents": int(round(pay_rate * 100))})
 
 @app.post("/api/workers/{worker_id}/reset-pin")
-async def reset_worker_pin(worker_id: int, db=Depends(get_db)):
+async def reset_worker_pin(worker_id: int, request: Request = None, db=Depends(get_db)):
+    require_admin(request)
     pin = f"{secrets.randbelow(10000):04d}"
     with db.cursor() as cur:
         cur.execute("UPDATE workers SET pin_hash = %s WHERE id = %s;", (_hash_pin(pin), worker_id))
         db.commit()
-    return JSONResponse(content={"status": "success", "pin": pin})
+    # Never return the plaintext PIN in an API response
+    return JSONResponse(content={"status": "success", "worker_id": worker_id})
 
 @app.post("/api/workers/{worker_id}/deactivate")
-async def deactivate_worker(worker_id: int, db=Depends(get_db)):
+async def deactivate_worker(worker_id: int, request: Request = None, db=Depends(get_db)):
+    require_admin(request)
     with db.cursor() as cur:
         cur.execute("UPDATE workers SET is_active = FALSE, worker_token = NULL WHERE id = %s;", (worker_id,))
         db.commit()
@@ -6122,6 +6137,17 @@ async def comms_page(request: Request, db=Depends(get_db)):
 
 # --- SETTINGS ---
 
+def _disabled(var: str) -> bool:
+    """True only when `var` is genuinely switched on.
+
+    A bare `if os.getenv(var)` is wrong here: Railway stores unset flags as the
+    STRING "false" on some services, which is truthy in Python, so the guard
+    silently disabled the scheduler while the log still read "started". That
+    cost weeks of a dead loan campaign. Only an explicit on-value disables.
+    """
+    return (os.getenv(var, "") or "").strip().lower() in ("1", "true", "yes", "on")
+
+
 def _get_setting(db, key, default=""):
     with db.cursor() as cur:
         cur.execute("SELECT value FROM app_settings WHERE key = %s;", (key,))
@@ -6911,7 +6937,7 @@ async def docs_generate(request: Request, db=Depends(get_db)):
 
     values = {k[2:]: v for k, v in data.items() if k.startswith("f_")}
     raw = documents_service.render_document(doc, values, fmt)
-    slug = re.sub(r"[^a-z0-9]+", "-", title.lower()).strip("-")[:60] or "document"
+    slug = _re.sub(r"[^a-z0-9]+", "-", title.lower()).strip("-")[:60] or "document"
     file_name = f"{slug}.{fmt}"
 
     with db.cursor() as cur:
@@ -8615,10 +8641,10 @@ def _swaig_tool_response_text(name: str, result) -> str:
         bookings = result.get("bookings") or []
         if not bookings:
             return f"No bookings found for {result.get('phone', 'that number')}."
-        lines = [f"{b.get('service_type')} on {b.get('start_time')} — {b.get('payment_status') or 'unpaid'}"]
+        lines = [f"{b.get('service_type')} on {b.get('start_time')} — {b.get('payment_status') or 'unpaid'}" for b in bookings]
         return "Bookings: " + "; ".join(lines)
     if name == "register_customer":
-        return f"New customer profile saved."
+        return "New customer profile saved."
     if name == "register_construction_lead":
         return f"Thanks {result.get('name', '')} — your construction lead is saved and our estimator will follow up."
     if name == "send_sms_message":
@@ -9115,23 +9141,7 @@ async def training_quiz_submit(request: Request, worker_name: str = Form(...), e
         db.commit()
     return JSONResponse({"ok": True, **grade, "result_id": result_id})
 
-# --- Narrated deck presentations (bot presents the PowerPoint) ---
-
-@app.get("/present/{kind}", response_class=HTMLResponse)
-async def present_deck(request: Request, kind: str):
-    slides = training_service.deck_slides(kind)
-    if not slides:
-        return RedirectResponse(url="/training", status_code=status.HTTP_303_SEE_OTHER)
-    label = "Worker Orientation" if kind == "worker" else "Host & Lead Onboarding"
-    return templates.TemplateResponse(request=request, name="narrated_deck.html", context={
-        "kind": kind,
-        "label": label,
-        "slides": slides,
-        "decks_json": json.dumps([
-            {"title": s["title"], "bullets": s["bullets"], "caption": s.get("caption", "")}
-            for s in slides
-        ]),
-    })
+# --- Narrated deck reset (audio cache) ---
 
 @app.post("/api/present/{kind}/reset")
 async def present_reset_audio(kind: str):
@@ -9140,45 +9150,6 @@ async def present_reset_audio(kind: str):
     if cache_dir.exists():
         shutil.rmtree(cache_dir)
     return JSONResponse({"ok": True})
-
-@app.get("/present/{kind}/audio/{idx}.mp3")
-async def present_slide_audio(kind: str, idx: int):
-    slides = training_service.deck_slides(kind)
-    if idx < 0 or idx >= len(slides):
-        raise HTTPException(status_code=404, detail="Slide not found")
-    cache_dir = Path("static/present") / kind
-    cache_dir.mkdir(parents=True, exist_ok=True)
-    path = cache_dir / f"{idx}.mp3"
-    if not path.exists():
-        from openai import OpenAI
-        api_key = os.getenv("OPENAI_API_KEY")
-        if not api_key:
-            raise HTTPException(status_code=503, detail="OPENAI_API_KEY not configured")
-        slide = slides[idx]
-        title = slide["title"]
-        bullets = slide["bullets"]
-        bullets_txt = " ".join(f"{i}. {b}" for i, b in enumerate(bullets, 1)) if bullets else ""
-        script = (
-            f"Alright, here is slide {idx + 1} of {len(slides)}: {title}. "
-            + (f"{bullets_txt}. " if bullets_txt else " ")
-            + ("That's it for this slide. " if idx < len(slides) - 1 else "That's the whole deck, great job!")
-        )
-        client = OpenAI(api_key=api_key)
-        try:
-            resp = client.audio.speech.create(
-                model="gpt-4o-mini-tts",
-                voice="onyx",
-                input=script,
-                instructions="Speak like a warm, friendly training presenter for cleaners: clear, upbeat, unhurried. Read bullet points naturally, don't read numbers robotically.",
-            )
-            path.write_bytes(resp.content)
-        except Exception as e:
-            raise HTTPException(status_code=502, detail=f"TTS failed: {e}")
-    return Response(
-        content=path.read_bytes(),
-        media_type="audio/mpeg",
-        headers={"Cache-Control": "public, max-age=86400"},
-    )
 
 # --- Bank / funding partners ---
 

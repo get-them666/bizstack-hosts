@@ -103,7 +103,7 @@ CON_GOOGLE_REDIRECT_URI=https://construction.bizstackperks.com/auth/google/callb
 GOOGLE_MAPS_API_KEY=AIzaSyCMr--woroUaleRaMz5DWrJyS3g
 
 # Email
-RESEND_API_KEY=re_xvQJ1kz6_EuMqGmpiupwe1dKsuLFh
+RESEND_API_KEY=re_REDACTED
 INBOUND_EMAIL_SECRET=290a6602d795218a6f69e48e36a6cdea
 SMTP_FROM=hello@bizstackperks.com
 
