@@ -1,11 +1,11 @@
 # BizStack Hosts
 
-Multi-brand host platform serving two businesses from a single FastAPI + PostgreSQL app on Railway:
+Multi-brand host platform serving two businesses from a single FastAPI + PostgreSQL app. The current Railway deployment is retained only as a migration source and rollback option; Google Cloud Run with Cloud SQL is the target hosting platform.
 
 - **Broom Service** — short-term rental turnover cleaning & co-hosting management
 - **Buildstack Construction** — residential construction, remodeling & instant quoting
 
-One Railway service, one database (company-tagged rows). A host dispatcher routes construction domains to the mounted construction sub-app; shared capabilities (unified chat, phone bot, Stripe webhooks, static assets, finance) always resolve to the Broom app. See `main.py` → `_RoutingApp`.
+The app uses one database with company-tagged rows. A host dispatcher routes construction domains to the mounted construction sub-app; shared capabilities (unified chat, phone bot, Stripe webhooks, static assets, finance) always resolve to the Broom app. See `main.py` → `_RoutingApp`.
 
 ---
 
@@ -60,11 +60,13 @@ One Railway service, one database (company-tagged rows). A host dispatcher route
 
 ---
 
-## Current Railway variables (migration source)
+## Existing Railway variables (migration reference)
+
+These are the existing deployment settings to inventory during migration, not the long-term hosting configuration. Configure the equivalent application variables on Cloud Run and store sensitive values in Secret Manager. Railway remains available only for migration and rollback.
 
 Core:
 
-- `DATABASE_URL` — Railway Postgres reference, e.g. `${{Postgres.DATABASE_URL}}`
+- `DATABASE_URL` — current Railway Postgres reference, e.g. `${{Postgres.DATABASE_URL}}`; the Cloud Run target uses the Cloud SQL connection URL provided from Secret Manager (see [Cloud Run deployment](DEPLOYMENT_CLOUD_RUN.md))
 - `ADMIN_EMAIL`, `ADMIN_PASSWORD`, `APP_SECRET`, `COOKIE_SECURE=true`
 - `APP_BASE_URL=https://bizstackperks.com`
 - `OPENAI_API_KEY` (optional), `OPENAI_MODEL=gpt-4o-mini`, `APP_TIMEZONE=America/New_York`, `BOOKING_HOURS=1`
@@ -97,7 +99,7 @@ Permit radar (Buildstack):
 - `PERMIT_NOTIFY_DELAY` (0.4) — seconds between lead notifications
 - `DISABLE_PERMIT_IMPORT` — set to skip the auto-import scheduler (also `DISABLE_LOAN_OUTREACH`, `DISABLE_EMAIL_BOT`)
 
-The app creates its required tables automatically at startup and exposes `/health` for health checks.
+The app creates its required tables automatically at startup and exposes `/health` for deployment smoke tests.
 
 ## Google Cloud deployment
 
@@ -112,6 +114,8 @@ Configure these **repository variables** before enabling the workflow:
 - `CLOUD_RUN_SECRETS` — comma-separated Cloud Run environment-to-Secret-Manager bindings, such as `DATABASE_URL=database-url:latest,APP_SECRET=app-secret:latest`. Store secret values only in Secret Manager; include the other credentials required by this app.
 
 Provision the Cloud Run service account with Cloud SQL Client and Secret Manager Secret Accessor access. Configure GitHub's federated deploy identity with the least-privilege permissions required to build and deploy Cloud Run from source. The Cloud SQL database user must be allowed to apply the app's startup schema changes.
+
+See [DEPLOYMENT_CLOUD_RUN.md](DEPLOYMENT_CLOUD_RUN.md) for the full one-time setup and deployment prerequisites.
 
 ### Database and DNS cutover
 
@@ -129,7 +133,7 @@ The apps start background schedulers in their FastAPI lifespan. Cloud Run can st
 3. In **Phone Numbers → your number → HTTP & Webhooks**, point:
    - **Messaging → Message URL** to `https://<domain>/comms/sms-webhook` (POST)
    - **Voice → Voice URL** to `https://<domain>/comms/voice-webhook` (POST)
-4. Set the SignalWire env vars in Railway.
+4. Set the SignalWire env vars on the active Cloud Run service (or Railway only while it is retained for migration/rollback).
 5. Outbound SMS via `SignalWireService` in `signalwire_service.py`.
 
 ## Stripe setup
