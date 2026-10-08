@@ -1,10 +1,13 @@
 name: Deploy hosts to Google Cloud Run
 
 on:
-  push:
-    branches:
-      - main
   workflow_dispatch:
+    inputs:
+      database_migration_verified:
+        description: Confirm Cloud SQL is ready, DATABASE_URL is set, and restored data checks passed
+        type: boolean
+        required: true
+        default: false
 
 permissions:
   contents: read
@@ -23,6 +26,7 @@ jobs:
 
       - name: Validate deployment settings
         env:
+          DATABASE_MIGRATION_VERIFIED: ${{ inputs.database_migration_verified }}
           GCP_PROJECT_ID: ${{ vars.GCP_PROJECT_ID }}
           GCP_REGION: ${{ vars.GCP_REGION }}
           GCP_WIF_PROVIDER: ${{ vars.GCP_WIF_PROVIDER }}
@@ -31,6 +35,10 @@ jobs:
           CLOUD_RUN_SECRETS: ${{ vars.CLOUD_RUN_SECRETS }}
         run: |
           set -euo pipefail
+          if [[ "$DATABASE_MIGRATION_VERIFIED" != "true" ]]; then
+            echo "Refusing to deploy until Cloud SQL and the restored database are verified."
+            exit 1
+          fi
           : "${GCP_PROJECT_ID:?Set repository variable GCP_PROJECT_ID}"
           : "${GCP_REGION:?Set repository variable GCP_REGION}"
           : "${GCP_WIF_PROVIDER:?Set repository variable GCP_WIF_PROVIDER}"

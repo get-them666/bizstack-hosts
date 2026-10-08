@@ -1,6 +1,6 @@
 # Cloud Run deployment
 
-`.github/workflows/deploy-cloud-run.yml` deploys the existing FastAPI app from `main` to the `bizstack-hosts` Cloud Run service on pushes and manual dispatches. The workflow builds from the repository (using its Dockerfile), authenticates with GitHub OIDC and Google Workload Identity Federation, and never uses a service-account key. Google Cloud Run with Cloud SQL is the target. Railway is retained only as a migration source and rollback option.
+`.github/workflows/deploy-cloud-run.yml` deploys the existing FastAPI app from `main` to the `bizstack-hosts` Cloud Run service only when manually dispatched with the database-readiness confirmation enabled. Pushes and merges do not deploy. Before dispatching, verify that Cloud SQL is ready, the `DATABASE_URL` Secret Manager secret points to it, the Railway schema/data restore is complete, and table counts and representative records match. The workflow builds from the repository (using its Dockerfile), authenticates with GitHub OIDC and Google Workload Identity Federation, and never uses a service-account key. Google Cloud Run with Cloud SQL is the target. Railway is retained only as a migration source and rollback option.
 
 ## One-time Google Cloud setup
 
@@ -23,7 +23,7 @@
 
 ## Cloud SQL and service configuration
 
-Create and populate the Cloud SQL for PostgreSQL instance, then configure its connection name in `CLOUD_SQL_CONNECTION_NAME`. The deployment attaches this Cloud SQL instance to the service. For the standard Unix socket connection, set the `DATABASE_URL` secret value to a psycopg PostgreSQL URI using `/cloudsql/PROJECT_ID:REGION:INSTANCE_ID`; URL-encode reserved characters in credentials. Ensure the database user can perform the schema changes the app runs at startup.
+Create and populate the Cloud SQL for PostgreSQL instance, then configure its connection name in `CLOUD_SQL_CONNECTION_NAME`. Compare restored table counts and representative records against the Railway source before deployment. Set the `DATABASE_URL` Secret Manager value to Cloud SQL and ensure it is accessible to the Cloud Run runtime identity. For the standard Unix socket connection, use a psycopg PostgreSQL URI with `/cloudsql/PROJECT_ID:REGION:INSTANCE_ID`; URL-encode reserved characters in credentials. Ensure the database user can perform the schema changes the app runs at startup.
 
 The workflow merges environment variables and Secret Manager bindings rather than replacing existing values. It sets `APP_BASE_URL=https://bizstackperks.com` and `COOKIE_SECURE=true`, retains existing env/secret entries, attaches the configured Cloud SQL instance, and allows unauthenticated access for the public application. Configure the remaining application variables and secrets on Cloud Run before the first deployment. Cloud Run can start multiple instances, so keep the service at one instance until singleton background schedulers are moved to a managed scheduler or otherwise made safe against duplicate execution.
 
