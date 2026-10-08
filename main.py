@@ -2914,6 +2914,31 @@ async def email_inbound_webhook(request: Request):
         return JSONResponse(content={"ok": False, "error": str(exc)[:300]}, status_code=500)
 
 
+@app.get("/loan-outreach", response_class=HTMLResponse)
+async def loan_outreach_review_page(request: Request):
+    require_admin(request)
+    return templates.TemplateResponse(
+        request=request,
+        name="loan_outreach_review.html",
+        context={},
+    )
+
+
+@app.get("/api/loan-outreach/drafts")
+async def loan_outreach_review_drafts(request: Request):
+    require_admin(request)
+    import loan_outreach
+
+    try:
+        return JSONResponse(content={"drafts": loan_outreach.review_drafts()})
+    except Exception as exc:
+        print(f"[loan-outreach] failed to load review drafts: {exc}", flush=True)
+        return JSONResponse(
+            content={"error": "Unable to load loan reply drafts."},
+            status_code=500,
+        )
+
+
 @app.post("/lead-sources/scan")
 async def lead_sources_scan(request: Request):
     require_admin(request)
