@@ -1,0 +1,20 @@
+# Only `public/` is published. The rest of the repo (Python source, docs,
+# .env.example) stays private; the landing page's brand assets are copied in at
+# build time so the Railway app can keep using `static/` unchanged.
+[build]
+  publish = "public"
+  command = "mkdir -p public/static && cp -r static/brand static/og.png public/static/"
+
+[functions]
+  directory = "netlify/functions"
+
+# Buildstack Construction is not ported yet; send visitors to the live site.
+[[redirects]]
+  from = "/construction"
+  to = "https://construction.bizstackperks.com/"
+  status = 302
+
+[[redirects]]
+  from = "/construction/*"
+  to = "https://construction.bizstackperks.com/:splat"
+  status = 302

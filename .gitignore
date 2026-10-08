@@ -19,3 +19,9 @@ sa-*.json
 
 # contains a live admin password; keep local only
 SESSION_HANDOFF.md
+
+# Netlify
+node_modules/
+.netlify/*
+!.netlify/results.md
+public/static/
