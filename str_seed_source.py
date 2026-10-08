@@ -216,6 +216,8 @@ def commit_rows(rows, db_url=None):
     db_url = db_url or os.environ.get("DATABASE_URL", "")
     if not db_url:
         return {"ok": False, "error": "DATABASE_URL not set"}
+    if db_url == "postgresql://unused/unused":
+        return {"ok": False, "error": "DATABASE_URL not set"}
     # Import after the guards so a missing driver reports a connection problem rather
     # than blowing up before we can say why.
     try:

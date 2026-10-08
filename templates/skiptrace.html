@@ -13,9 +13,9 @@
 <section class="max-w-3xl mx-auto px-4 py-10">
     <h1 class="text-3xl font-extrabold text-slate-900">Owner Lookup</h1>
     <p class="mt-2 text-slate-600">
-        Look up the owner of record for an address from the public assessor record.
+        Look up the owner of record from Hampton Roads public parcel data; no paid API key is needed.
         This is the same data behind the "Who owns this property?" button on each permit,
-        and it costs nothing on an address you have checked before.
+        and repeat lookups use the local cache.
     </p>
 
     <form id="st-form" class="mt-6 bg-white rounded-2xl border border-slate-200 p-5 grid grid-cols-1 sm:grid-cols-2 gap-3">
@@ -79,9 +79,9 @@ document.addEventListener('DOMContentLoaded', function() {
         if (!d.found) {
             return '<div class="rounded-2xl bg-white border border-slate-200 p-5">'
                  + '<p class="font-bold text-slate-900">No owner of record found</p>'
-                 + '<p class="mt-1 text-sm text-slate-600">Nothing in the assessor data for this address. '
-                 + 'That is common outside the cities the provider covers, and it is not an error — '
-                 + 'the county assessor directly is the fallback.</p></div>';
+                 + '<p class="mt-1 text-sm text-slate-600">No exact match was found in the public parcel data '
+                 + 'or any configured fallback source. Check the street spelling and ZIP, then verify with the '
+                 + 'local assessor if needed.</p></div>';
         }
         const p = d.property || {};
         const rows = [
@@ -97,6 +97,7 @@ document.addEventListener('DOMContentLoaded', function() {
                 : null],
             ['Parcel', p.parcel ? esc(p.parcel) : null],
             ['County', p.county ? esc(p.county) : null],
+            ['Parcel data updated', p.last_updated ? esc(p.last_updated) : null],
         ].filter(r => r[1]);
 
         let h = '<div class="rounded-2xl bg-white border border-slate-200 overflow-hidden">';
@@ -118,8 +119,13 @@ document.addEventListener('DOMContentLoaded', function() {
                + 'No ZIP was given, so this is a city-level match — confirm the street before mailing or calling.</p>';
         }
         h += ownerContactPanel(d);
-        h += '<p class="px-5 pb-4 text-xs text-slate-400">Public assessor record. This identifies who owns the house; '
-           + 'it is not contact. A phone number still needs a DNC check before you dial.</p>';
+        h += '<p class="px-5 pb-4 text-xs text-slate-400">Public parcel/assessor record. This is not a legal title search '
+           + 'and identifies ownership only, not contact. A phone number still needs a DNC check before you dial.';
+        if (d.source_url) {
+            h += ' Source: <a class="underline" href="' + esc(d.source_url)
+               + '" target="_blank" rel="noopener noreferrer">Hampton Roads regional parcels</a>.';
+        }
+        h += '</p>';
         h += '</div>';
         return h;
     }

@@ -15,6 +15,7 @@ One Railway service, one database (company-tagged rows). A host dispatcher route
 - **Customer portal** — login, dashboard, host management, messaging center, settings
 - **Dashboard** (`/dashboard`) — live stats, turnover calendar grid, quick booking form
 - **Hosts** (`/hosts`) — hosts/customers + lead pipeline
+- **Owner lookup** (`/skiptrace`) — address-to-owner lookup from Hampton Roads public parcel records; works without a paid API key, with a cached optional fallback for unmatched addresses
 - **Messaging** (`/comms`) — SignalWire SMS/voice webhook logs and AI agent status
 - **Calendar** — `/api/calendar` (list), `/api/calendar/book` (create with conflict detection)
 - **SignalWire** — AI voice assistant + SMS:
