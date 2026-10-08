@@ -60,7 +60,7 @@ One Railway service, one database (company-tagged rows). A host dispatcher route
 
 ---
 
-## Railway variables
+## Current Railway variables (migration source)
 
 Core:
 
@@ -97,7 +97,30 @@ Permit radar (Buildstack):
 - `PERMIT_NOTIFY_DELAY` (0.4) — seconds between lead notifications
 - `DISABLE_PERMIT_IMPORT` — set to skip the auto-import scheduler (also `DISABLE_LOAN_OUTREACH`, `DISABLE_EMAIL_BOT`)
 
-The app creates its required tables automatically at startup and exposes `/health` for Railway health checks.
+The app creates its required tables automatically at startup and exposes `/health` for health checks.
+
+## Google Cloud deployment
+
+The target is Google Cloud Run for the FastAPI service, Cloud SQL for PostgreSQL, and Secret Manager for runtime credentials. Cloudflare remains authoritative for DNS. Use a global external Application Load Balancer in front of the Cloud Run services for production custom domains; Cloud Run domain mapping is still Preview and is not recommended for production. Point the existing Cloudflare records at the load balancer only after testing the services. The existing `Dockerfile` is used by the GitHub Actions workflow at `.github/workflows/deploy-cloud-run.yml`; pushes to `main` deploy the `bizstack-hosts` service. Authentication uses GitHub Workload Identity Federation, not a service-account key.
+
+Configure these **repository variables** before enabling the workflow:
+
+- `GCP_PROJECT_ID` and `GCP_REGION`
+- `GCP_WIF_PROVIDER` — full Workload Identity Provider resource name
+- `GCP_DEPLOY_SERVICE_ACCOUNT` — GitHub deploy identity
+- `CLOUD_SQL_CONNECTION_NAME` — `project:region:instance`
+- `CLOUD_RUN_SECRETS` — comma-separated Cloud Run environment-to-Secret-Manager bindings, such as `DATABASE_URL=database-url:latest,APP_SECRET=app-secret:latest`. Store secret values only in Secret Manager; include the other credentials required by this app.
+
+Provision the Cloud Run service account with Cloud SQL Client and Secret Manager Secret Accessor access. Configure GitHub's federated deploy identity with the least-privilege permissions required to build and deploy Cloud Run from source. The Cloud SQL database user must be allowed to apply the app's startup schema changes.
+
+### Database and DNS cutover
+
+1. Inventory the Railway Postgres/PgBouncer setup and confirm which database(s) contain production data. This repository documents one shared, company-tagged database; verify the live service configuration before migrating.
+2. Create Cloud SQL for PostgreSQL and migrate the complete schema and data from Railway. Keep the source unchanged until table counts, representative records, and application workflows are verified on Cloud SQL.
+3. Create a Secret Manager `DATABASE_URL` value in psycopg's PostgreSQL URI format, for example `postgresql://USER:PASSWORD@/DATABASE?host=/cloudsql/PROJECT:REGION:INSTANCE`. URL-encode reserved characters in the username, password, and database name. Configure the other runtime credentials in Secret Manager. Smoke-test both applications on Cloud Run before changing public DNS.
+4. Configure the global external HTTPS load balancer and verify TLS for both hostnames. Then update the existing Cloudflare DNS records to the load balancer IP only after HTTPS, database-backed routes, login, forms, and integrations pass. Keep Railway available only for rollback during the cutover; decommission it after the Google deployment is confirmed stable.
+
+The apps start background schedulers in their FastAPI lifespan. Cloud Run can start multiple instances, so do not scale above one instance until singleton schedulers are moved to Cloud Scheduler/Cloud Run Jobs or otherwise made safe against duplicate execution.
 
 ## SignalWire setup
 
