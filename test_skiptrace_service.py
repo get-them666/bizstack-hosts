@@ -217,6 +217,76 @@ def test_missing_key_skips_rather_than_errors(monkeypatch):
     assert svc.fetch_rentcast("1 Real St") is None
 
 
+# --- public Hampton Roads parcel lookup --------------------------------------
+
+def test_hrgeo_returns_owner_from_public_parcel_data(monkeypatch):
+    captured = {}
+
+    def fake_get(url, params, *args, **kwargs):
+        captured["url"] = url
+        captured["params"] = params
+        return 200, {"features": [{
+            "attributes": {
+                "OWNERNME1": "JANE SMITH",
+                "PSTLADDRESS": "151 BATTLE GREEN DRIVE",
+                "PSTLCITY": "Virginia Beach",
+                "PSTLZIP5": "23451",
+                "PARCELID": "123-456",
+                "TOTVALUE": 722400,
+                "RESYRBLT": "2009",
+                "SRCAGENCY": "Virginia Beach",
+                "LASTUPDATE": 1772150400000,
+            }
+        }]}
+
+    monkeypatch.setattr(svc, "_get", fake_get)
+    result = svc.fetch_hrgeo_owner("151 Battle Green Dr.", "Virginia Beach", "23451-1234")
+
+    assert result["owner_name"] == "JANE SMITH"
+    assert result["parcel"] == "123-456"
+    assert result["assessed_value"] == 722400
+    assert result["_source"] == "hrgeo"
+    assert result["_source_url"] == svc._HRGEO_SOURCE_URL
+    assert "PSTLZIP5 = '23451'" in captured["params"]["where"]
+    assert captured["params"]["f"] == "json"
+
+
+def test_hrgeo_requires_full_normalized_address_match(monkeypatch):
+    monkeypatch.setattr(
+        svc, "_get",
+        lambda *a, **k: (200, {"features": [{
+            "attributes": {
+                "OWNERNME1": "NEIGHBOR",
+                "PSTLADDRESS": "151 BATTLE GREEN COURT",
+                "PSTLCITY": "Virginia Beach",
+            }
+        }]}),
+    )
+    assert svc.fetch_hrgeo_owner(
+        "151 Battle Green Drive", "Virginia Beach", "23451"
+    ) is svc.NOT_FOUND
+
+
+def test_trace_uses_public_parcel_record_without_paid_provider(monkeypatch):
+    monkeypatch.delenv("RENTCAST_API_KEY", raising=False)
+    monkeypatch.delenv("PDL_API_KEY", raising=False)
+    monkeypatch.setattr(svc, "fetch_hrgeo_owner", lambda *a: {
+        "owner_name": "Jane Smith",
+        "_source": "hrgeo",
+        "_source_url": svc._HRGEO_SOURCE_URL,
+    })
+
+    def unexpected(*args, **kwargs):
+        raise AssertionError("a public parcel match must not call paid providers")
+
+    monkeypatch.setattr(svc, "fetch_rentcast", unexpected)
+    out = svc.trace_address("151 Battle Green Dr", "Virginia Beach", "VA", "23451")
+    assert out["found"] is True
+    assert out["owner_of_record"] == "Jane Smith"
+    assert out["source_url"] == svc._HRGEO_SOURCE_URL
+    assert out["layers_tried"] == ["hrgeo: public parcel record found"]
+
+
 # --- trace_address ------------------------------------------------------------
 
 def _good_body():

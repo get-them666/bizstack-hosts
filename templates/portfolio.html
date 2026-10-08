@@ -247,7 +247,7 @@ document.addEventListener('DOMContentLoaded', function() {
         }
         if (!d.found) {
             return '<span class="text-slate-500">No owner of record in the assessor data. ' +
-                   'RentCast covers most but not all of Virginia — try the county assessor directly.</span>';
+                   'Check the address and verify with the local assessor if needed.</span>';
         }
         const p = d.property || {};
         let html = '<div class="space-y-1">';
@@ -265,6 +265,10 @@ document.addEventListener('DOMContentLoaded', function() {
         }
         if (d._cached) {
             html += '<p class="text-slate-400">cached — no lookup spent</p>';
+        }
+        if (d.source_url) {
+            html += '<p class="text-slate-400">Source: <a class="underline" target="_blank" rel="noopener noreferrer" href="' +
+                    escapeHtml(d.source_url) + '">Hampton Roads regional parcels</a></p>';
         }
         if (d.no_zip) {
             html += '<p class="text-amber-700 bg-amber-50 border border-amber-200 rounded px-2 py-1">No ZIP on file, so this is a city-level match — confirm the street.</p>';

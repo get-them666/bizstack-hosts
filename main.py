@@ -3397,8 +3397,8 @@ async def property_skiptrace(property_id: int, request: Request, db=Depends(get_
     if not parsed["ok"]:
         raise HTTPException(status_code=400,
                             detail=f"Cannot read that address ({parsed['why']}). Fix it on the property first.")
-    # An empty zipcode is fine -- the provider resolves street+city+state on its
-    # own, and the response flags it as low confidence.
+    # An empty ZIP is allowed; the public parcel lookup verifies the street and
+    # city exactly, and the response flags the result for extra confirmation.
 
     key = skiptrace_service.normalize_address(parsed["street"], parsed["city"],
                                               parsed["state"], parsed["zipcode"])
@@ -3509,8 +3509,8 @@ async def api_skiptrace(request: Request, street: str = Form(""), city: str = Fo
                        db=Depends(get_db)):
     """Free-form address lookup for a property that has no row yet.
 
-    Cache-first for the same reason as the property route: RentCast's free plan
-    is 50 calls per MONTH, so repeats must not reach the provider.
+    Cache-first: the Hampton Roads public parcel source is free, while the
+    optional RentCast fallback has a limited monthly quota.
     """
     require_admin(request)
     _, user_email = require_auth(request)

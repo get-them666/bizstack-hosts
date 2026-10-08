@@ -6,12 +6,11 @@ urllib to match this repo (nothing here needs httpx, and requirements.txt does
 not carry it). Exposed as POST /api/skiptrace, admin-only.
 
 WHY THE CACHE IS NOT OPTIONAL
-RentCast's free Developer plan allows 50 calls per MONTH. The permit feeds
-publish hundreds of addresses, and MEMORY.md records that 177 leads cover only
-58 distinct doors, so even a modest pass would blow the quota several times
-over. Every lookup is therefore cached on the normalized address forever: a
-repeat lookup is a table read, not a billable call. Without this the endpoint
-returns 429 within minutes of anyone using it twice.
+The Hampton Roads public parcel layer is queried first and needs no paid key.
+RentCast is retained as an optional fallback for addresses the regional layer
+does not resolve; its free Developer plan allows 50 calls per MONTH. Every
+lookup is therefore cached on the normalized address forever: a repeat is a
+table read, not another provider call.
 
 The cache is also why an address that misses stays missing -- NOT_FOUND is
 cached too, so a known-empty address is never re-spent on.
@@ -56,6 +55,11 @@ _SCHEMA_READY = False
 
 _RENTCAST_URL = "https://api.rentcast.io/v1/properties"
 _OPENCORP_URL = "https://api.opencorporates.com/v0.4/companies"
+_HRGEO_PARCELS_URL = (
+    "https://geo.hrsd.com/hrgeo/rest/services/regionalgis/"
+    "HRGeo_Parcels_Public/MapServer/0/query"
+)
+_HRGEO_SOURCE_URL = "https://www.hrgeo.org/pages/regional-parcels"
 
 
 class ProviderError(Exception):
@@ -264,6 +268,110 @@ def fetch_rentcast(address: str):
     }
 
 
+# --- LAYER 0: Hampton Roads public parcel data -------------------------------
+_STREET_SUFFIXES = {
+    "AV": "AVE", "AVENUE": "AVE",
+    "BLVD": "BLVD", "BOULEVARD": "BLVD",
+    "CIR": "CIR", "CIRCLE": "CIR",
+    "CT": "CT", "COURT": "CT",
+    "DR": "DR", "DRIVE": "DR",
+    "HWY": "HWY", "HIGHWAY": "HWY",
+    "LN": "LN", "LANE": "LN",
+    "PKWY": "PKWY", "PARKWAY": "PKWY",
+    "PL": "PL", "PLACE": "PL",
+    "RD": "RD", "ROAD": "RD",
+    "ST": "ST", "STREET": "ST",
+    "TER": "TER", "TERRACE": "TER",
+    "TRL": "TRL", "TRAIL": "TRL",
+}
+
+
+def _site_address_key(value: str) -> str:
+    tokens = re.findall(r"[A-Z0-9]+", str(value or "").upper())
+    if tokens:
+        tokens[-1] = _STREET_SUFFIXES.get(tokens[-1], tokens[-1])
+    return " ".join(tokens)
+
+
+def fetch_hrgeo_owner(street: str, city: str, zip_code: str = ""):
+    """Look up the owner in HRPDC's public Hampton Roads parcel layer.
+
+    The regional service is free to query and needs no API key. Its parcel
+    addresses and owner names come from participating localities; this is a
+    planning/research dataset, not a legal survey or authoritative title search.
+    """
+    tokens = re.findall(r"[A-Z0-9]+", (street or "").upper())
+    if len(tokens) < 2 or not tokens[0].isdigit():
+        return None
+
+    # Search by street number and first street-name token, then verify the full
+    # normalized situs address locally to avoid returning a neighboring parcel.
+    prefix = " ".join(tokens[:2])
+
+    def sql_literal(value):
+        return str(value or "").replace("'", "''")
+
+    where = (
+        f"UPPER(PSTLCITY) = '{sql_literal(city.upper())}' "
+        f"AND UPPER(PSTLADDRESS) LIKE '{sql_literal(prefix)}%'"
+    )
+    zip5 = re.match(r"^\d{5}", str(zip_code or ""))
+    if zip5:
+        where += f" AND PSTLZIP5 = '{zip5.group(0)}'"
+
+    status, body = _get(
+        _HRGEO_PARCELS_URL,
+        {
+            "where": where,
+            "outFields": "OWNERNME1,PSTLADDRESS,PSTLCITY,PSTLZIP5,PARCELID,"
+                         "TOTVALUE,RESYRBLT,SRCAGENCY,LASTUPDATE",
+            "returnGeometry": "false",
+            "resultRecordCount": 100,
+            "f": "json",
+        },
+    )
+    if status in (400, 404):
+        return NOT_FOUND
+    if status == 429:
+        raise ProviderError("Hampton Roads public parcel service is rate-limited", 503)
+    if status != 200:
+        raise ProviderError(f"Hampton Roads public parcel service HTTP {status}", 502)
+    if isinstance(body, dict) and body.get("error"):
+        error = body["error"]
+        message = error.get("message") or "unknown service error"
+        raise ProviderError(f"Hampton Roads public parcel service: {message}", 502)
+
+    features = (body or {}).get("features") or []
+    expected = _site_address_key(street)
+    matches = []
+    for feature in features:
+        attrs = (feature or {}).get("attributes") or {}
+        if _site_address_key(attrs.get("PSTLADDRESS")) == expected:
+            matches.append(attrs)
+    if len(matches) != 1:
+        return NOT_FOUND
+
+    attrs = matches[0]
+    owner_name = str(attrs.get("OWNERNME1") or "").strip()
+    if not owner_name:
+        return NOT_FOUND
+
+    updated = attrs.get("LASTUPDATE")
+    if isinstance(updated, (int, float)):
+        updated = time.strftime("%Y-%m-%d", time.gmtime(updated / 1000))
+    return {
+        "owner_name": owner_name,
+        "owner_type": None,
+        "parcel": attrs.get("PARCELID"),
+        "county": attrs.get("SRCAGENCY"),
+        "assessed_value": attrs.get("TOTVALUE"),
+        "year_built": attrs.get("RESYRBLT"),
+        "last_updated": updated,
+        "_source": "hrgeo",
+        "_source_url": _HRGEO_SOURCE_URL,
+    }
+
+
 # --- LAYER 2: OpenCorporates (optional, entity owners only) --------------------
 def fetch_registered_agent(company_name: str) -> str:
     """Resolve a company owner's registered agent. Empty string if unavailable."""
@@ -310,22 +418,66 @@ def trace_address(street: str, city: str, state: str, zip_code: str = "") -> dic
         raise ProviderError("state must be a 2-letter abbreviation", 400)
 
     address = f"{street}, {city}, {state} {zip_code}".strip()
-    attempted = []
-    record = None
+    layers = []
 
-    # Use PDL directly: RentCast has no emails and its upstream is why we were
-    # seeing 502s. PDL returns owner/name/email/phone -- exactly what the
-    # skiptrace route is meant to surface.
+    public_record = fetch_hrgeo_owner(street, city, zip_code)
+    if isinstance(public_record, dict):
+        owner_name = str(public_record.get("owner_name") or "").strip()
+        if owner_name:
+            return {
+                "found": True,
+                "address": address,
+                "owner_of_record": owner_name,
+                "owner_is_entity": looks_like_entity(owner_name),
+                "is_residential": not looks_like_entity(owner_name),
+                "no_zip": not zip_code,
+                "registered_agent": None,
+                "property": public_record,
+                "source_url": public_record.get("_source_url"),
+                "layers_tried": ["hrgeo: public parcel record found"],
+                "checked_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+            }
+    if public_record is NOT_FOUND:
+        layers.append("hrgeo: no exact public parcel match")
+
+    try:
+        record = fetch_rentcast(address)
+    except ProviderError:
+        raise
+
+    if record is NOT_FOUND:
+        layers.append("rentcast: no record")
+    elif isinstance(record, dict):
+        owner_name = str(record.get("owner_name") or "").strip()
+        if owner_name:
+            property_payload = dict(record)
+            property_payload["_source"] = "rentcast"
+            return {
+                "found": True,
+                "address": address,
+                "owner_of_record": owner_name,
+                "owner_is_entity": looks_like_entity(owner_name),
+                "is_residential": not looks_like_entity(owner_name),
+                "no_zip": not zip_code,
+                "registered_agent": None,
+                "property": property_payload,
+                "source_url": None,
+                "layers_tried": layers + ["rentcast: record found"],
+                "checked_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+            }
+        layers.append("rentcast: no owner name")
+
+    # PDL is the fallback for direct-contact info when RentCast cannot resolve the
+    # owner but a public-record enrichment can still provide an email/phone.
     try:
         import enrichment
         got = enrichment._enrich_address(address)
     except Exception:
-        return {"found": False, "layers_tried": ["pdl: error"],
-                "address": address, "no_zip": not zip_code,
-                "checked_at": time.strftime("%Y-%m-%d %H:%M:%S")}
+        got = None
 
     if got and (got.get("email") or got.get("phone")):
         owner_name = got.get("name", "")
+        layers.append("pdl: record found")
         return {
             "found": True,
             "address": address,
@@ -340,11 +492,14 @@ def trace_address(street: str, city: str, state: str, zip_code: str = "") -> dic
                 "phone": got.get("phone", ""),
                 "_source": "pdl",
             },
-            "layers_tried": ["pdl: record found"],
+            "source_url": None,
+            "layers_tried": layers,
             "checked_at": time.strftime("%Y-%m-%d %H:%M:%S"),
         }
 
-    return {"found": False, "layers_tried": ["pdl: no contact found"],
+    layers.append("pdl: no contact found")
+
+    return {"found": False, "layers_tried": layers,
             "address": address, "no_zip": not zip_code,
             "checked_at": time.strftime("%Y-%m-%d %H:%M:%S")}
 
@@ -502,8 +657,8 @@ def owners_for_rows(cur, rows, id_key: str = "id", address_key: str = "address")
 
     It does not need to be written anywhere: skiptrace_cache already holds it,
     keyed by normalized address, for every permit on that house. Reading it here
-    costs nothing, which matters against a 50-call/month plan, and it lights up
-    the ~119 addresses already traced rather than making them be looked up again.
+    costs nothing and lights up the ~119 addresses already traced rather than
+    making them be looked up again.
     """
     row_key = {}
     for r in rows or []:
@@ -538,8 +693,7 @@ def lookup(cur, street: str, city: str, state: str, zip_code: str = "",
            requested_by: str = "") -> dict:
     """Cache-first wrapper around trace_address. The entry point the route uses.
 
-    Cached hits and misses both short-circuit before any provider is called, so
-    repeat traffic costs nothing against the 50/month plan.
+    Cached hits and misses both short-circuit before any remote source is called.
     """
     key = normalize_address(street, city, state, zip_code)
     if not key:
@@ -562,17 +716,15 @@ def lookup(cur, street: str, city: str, state: str, zip_code: str = "",
 # Every lead that arrives with a postal address and no contact is run through
 # the lookup and written back. Two facts shape this entirely:
 #
-# 1. RentCast allows 50 calls per MONTH. So this is bounded by a hard per-run
-#    cap, and it consults the cache before spending anything. A repeat run over
-#    the same addresses is free, which is what makes a scheduler safe to leave
-#    on. Dedupe is on the normalized address because the permit feeds emit one
-#    row per permit: 177 leads covered only 58 distinct doors, so per-lead work
-#    would spend the whole monthly quota on about 15 real addresses.
+# 1. Hampton Roads public parcel data is checked first and needs no paid key.
+#    A per-run cap and cache protect the optional RentCast fallback. Dedupe is
+#    on normalized address because permit feeds emit one row per permit:
+#    177 leads covered only 58 distinct doors.
 #
 # 2. The assessor record contains a NAME and no phone or email. So this fills in
 #    the one field that is genuinely empty and truthful. It does not fabricate
 #    contact details, and it never overwrites a name that is already a person.
-ENRICH_DEFAULT_CAP = 25  # per run; the monthly quota is the real ceiling
+ENRICH_DEFAULT_CAP = 25  # per run; cache hits do not reach remote sources
 
 
 def enrich_cap() -> int:
