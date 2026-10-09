@@ -1,0 +1,108 @@
+{% extends "base.html" %}
+{% block title %}Loan Reply Drafts | Broom Service{% endblock %}
+
+{% block content %}
+<section class="min-h-screen bg-slate-50 py-10">
+    <div class="max-w-4xl mx-auto px-4 sm:px-6 lg:px-8">
+        <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4 mb-8">
+            <div>
+                <h1 class="text-3xl font-extrabold text-slate-900">Loan reply drafts</h1>
+                <p class="mt-2 text-slate-600">Document requests are saved here for your review. Nothing is sent automatically.</p>
+            </div>
+            <a href="/settings" class="text-sm font-semibold text-indigo-700 hover:text-indigo-900">Back to settings</a>
+        </div>
+
+        <div class="rounded-2xl border border-amber-200 bg-amber-50 p-4 text-sm text-amber-900 mb-6">
+            Review each message and draft. “Open email draft” opens your mail app; review it, attach any requested files yourself, and send only when ready.
+        </div>
+        <div id="draft-list" class="space-y-5" aria-live="polite">
+            <p class="text-slate-500">Loading drafts…</p>
+        </div>
+    </div>
+</section>
+
+<script>
+(() => {
+    const list = document.getElementById("draft-list");
+
+    function addText(parent, tag, className, text) {
+        const element = document.createElement(tag);
+        element.className = className;
+        element.textContent = text || "";
+        parent.appendChild(element);
+        return element;
+    }
+
+    function renderDraft(draft) {
+        const card = document.createElement("article");
+        card.className = "rounded-2xl border border-slate-200 bg-white p-5 shadow-sm";
+        addText(card, "p", "text-xs font-semibold uppercase tracking-wide text-slate-500",
+            draft.replied_at ? new Date(draft.replied_at).toLocaleString() : "Received");
+        addText(card, "h2", "mt-2 text-lg font-bold text-slate-900", draft.subject || "(no subject)");
+        addText(card, "p", "mt-1 text-sm text-slate-600", "From: " + (draft.sender || "Unknown sender"));
+        addText(card, "h3", "mt-5 text-sm font-semibold text-slate-800", "Lender message");
+        addText(card, "pre", "mt-2 whitespace-pre-wrap break-words rounded-xl bg-slate-50 p-3 text-sm text-slate-700", draft.body);
+        addText(card, "h3", "mt-5 text-sm font-semibold text-slate-800", "Reply draft");
+        const reply = addText(card, "textarea",
+            "mt-2 min-h-32 w-full rounded-xl border border-slate-300 p-3 text-sm text-slate-800",
+            draft.reply_body);
+        reply.setAttribute("aria-label", "Edit reply draft");
+
+        const actions = document.createElement("div");
+        actions.className = "mt-3 flex flex-wrap gap-3";
+        const email = document.createElement("a");
+        email.className = "rounded-xl bg-indigo-600 px-4 py-2 text-sm font-semibold text-white hover:bg-indigo-700";
+        email.textContent = "Open email draft";
+        const updateEmailLink = () => {
+            const subject = draft.subject && !/^re:/i.test(draft.subject)
+                ? "Re: " + draft.subject
+                : (draft.subject || "Re:");
+            email.href = "mailto:" + encodeURIComponent(draft.sender || "") +
+                "?subject=" + encodeURIComponent(subject) +
+                "&body=" + encodeURIComponent(reply.value);
+        };
+        updateEmailLink();
+        reply.addEventListener("input", updateEmailLink);
+        actions.appendChild(email);
+
+        const copy = document.createElement("button");
+        copy.type = "button";
+        copy.className = "rounded-xl border border-slate-300 px-4 py-2 text-sm font-semibold text-slate-700 hover:bg-slate-50";
+        copy.textContent = "Copy reply";
+        copy.addEventListener("click", async () => {
+            try {
+                await navigator.clipboard.writeText(reply.value);
+                copy.textContent = "Copied";
+                window.setTimeout(() => { copy.textContent = "Copy reply"; }, 1500);
+            } catch (error) {
+                copy.textContent = "Copy failed";
+                console.error("Could not copy loan reply draft", error);
+            }
+        });
+        actions.appendChild(copy);
+        card.appendChild(actions);
+        return card;
+    }
+
+    fetch("/api/loan-outreach/drafts", {credentials: "same-origin"})
+        .then(async response => {
+            if (!response.ok) throw new Error("Draft request failed (" + response.status + ")");
+            return response.json();
+        })
+        .then(data => {
+            list.replaceChildren();
+            if (!data.drafts || data.drafts.length === 0) {
+                addText(list, "p", "rounded-xl bg-white p-5 text-slate-600", "No loan reply drafts need review.");
+                return;
+            }
+            data.drafts.forEach(draft => list.appendChild(renderDraft(draft)));
+        })
+        .catch(error => {
+            console.error("Could not load loan reply drafts", error);
+            list.replaceChildren();
+            addText(list, "p", "rounded-xl border border-red-200 bg-red-50 p-5 text-red-800",
+                "Unable to load loan reply drafts. Refresh the page or check the server logs.");
+        });
+})();
+</script>
+{% endblock %}

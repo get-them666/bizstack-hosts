@@ -218,6 +218,30 @@ class HandleInboundTests(unittest.TestCase):
         self.assertEqual(out["status"], "sent")
         self.assertEqual(order, ["claim", "draft", "send"])
 
+    def test_package_request_is_saved_for_review_without_sending(self):
+        conn = FakeConn()
+        ctx = mock.MagicMock()
+        ctx.__enter__.return_value = conn
+        with mock.patch.object(lo.psycopg, "connect", return_value=ctx), \
+             mock.patch.object(lo, "_draft_reply") as draft, \
+             mock.patch.object(lo, "send_email", new=mock.AsyncMock()) as send:
+            out = asyncio.run(lo._reply_to_lender(
+                "a@lisc.org", "Re: $50K microloan", "Can you send the full package?", "m2"
+            ))
+        self.assertEqual(out["status"], "draft")
+        self.assertTrue(out["review_required"])
+        draft.assert_not_called()
+        send.assert_not_called()
+        self.assertTrue(any(
+            "INSERT INTO outreach_replies" in sql and params[5] == "draft"
+            and "will review the package before sending anything" in params[4]
+            for sql, params in conn.store
+        ))
+
+    def test_package_document_terms_are_classified_for_review(self):
+        self.assertTrue(lo._needs_package_review("Re: application", "Please send the tax returns."))
+        self.assertFalse(lo._needs_package_review("Re: $50K microloan", "What are the next steps?"))
+
     def test_duplicate_claim_skips_draft_and_send(self):
         conn = FakeConn()
         ctx = mock.MagicMock()
@@ -225,11 +249,15 @@ class HandleInboundTests(unittest.TestCase):
         with mock.patch.object(lo.psycopg, "connect", return_value=ctx), \
              mock.patch.object(lo, "_draft_reply") as draft, \
              mock.patch.object(lo, "send_email", new=mock.AsyncMock()) as send:
-            first = asyncio.run(lo._reply_to_lender("a@lisc.org", "s", "b", "m1"))
+            first = asyncio.run(lo._reply_to_lender(
+                "a@lisc.org", "Re: microloan", "Please send the package.", "m1"
+            ))
             draft.reset_mock()
             send.reset_mock()
-            second = asyncio.run(lo._reply_to_lender("a@lisc.org", "s", "b", "m1"))
-        self.assertEqual(first["status"], "sent")
+            second = asyncio.run(lo._reply_to_lender(
+                "a@lisc.org", "Re: microloan", "Please send the package.", "m1"
+            ))
+        self.assertEqual(first["status"], "draft")
         self.assertEqual(second["status"], "duplicate")
         draft.assert_not_called()
         send.assert_not_called()
@@ -431,7 +459,7 @@ class AsyncWebhookTests(unittest.TestCase):
         "email_id": "e-real", "from": "jbarnes@vccva.org",
         "subject": "Re: $50K microloan", "text": "Send the package."}}
 
-    def test_handle_inbound_works_inside_a_running_loop(self):
+    def test_package_request_is_staged_inside_a_running_loop(self):
         conn = FakeConn()
         ctx = mock.MagicMock()
         ctx.__enter__.return_value = conn
@@ -440,13 +468,11 @@ class AsyncWebhookTests(unittest.TestCase):
             return await lo.handle_inbound(self.PAYLOAD)
 
         with mock.patch.object(lo.psycopg, "connect", return_value=ctx), \
-             mock.patch.object(lo, "_draft_reply", return_value="Sending now."), \
-             mock.patch.object(lo, "_reply_body_for", return_value="Send the package."), \
              mock.patch.object(lo, "send_email", new=mock.AsyncMock(return_value=True)) as send:
             out = asyncio.run(route())
 
-        self.assertEqual([r["status"] for r in out], ["sent"])
-        send.assert_called_once()
+        self.assertEqual([r["status"] for r in out], ["draft"])
+        send.assert_not_called()
 
     def test_reply_to_lender_works_inside_a_running_loop(self):
         conn = FakeConn()
@@ -478,7 +504,7 @@ class AsyncWebhookTests(unittest.TestCase):
         self.assertEqual(out[0]["status"], "sent")
 
     def test_no_awaited_coroutine_is_dropped(self):
-        """A dropped coroutine means the mail was never sent."""
+        """Document requests are staged without creating a dropped coroutine."""
         conn = FakeConn()
         ctx = mock.MagicMock()
         ctx.__enter__.return_value = conn
@@ -487,8 +513,6 @@ class AsyncWebhookTests(unittest.TestCase):
             return await lo.handle_inbound(self.PAYLOAD)
 
         with mock.patch.object(lo.psycopg, "connect", return_value=ctx), \
-             mock.patch.object(lo, "_draft_reply", return_value="r"), \
-             mock.patch.object(lo, "_reply_body_for", return_value="b"), \
              mock.patch.object(lo, "send_email", new=mock.AsyncMock(return_value=True)), \
              warnings.catch_warnings(record=True) as caught:
             warnings.simplefilter("always")
