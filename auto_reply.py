@@ -516,7 +516,7 @@ def record_manual_touch(db, lead_id, channel: str, detail: str = "") -> dict:
     Channels are the bot's own vocabulary plus the physical ones, because the
     policy counts across every channel:
 
-        letter | door-knock | phone | in-person | other
+        letter | door-knock | phone | sms | in-person | other
 
     The row is attributed to the lead via lead_id, which is the column
     contact_policy_allows prefers. Without a recipient address, the
@@ -524,7 +524,11 @@ def record_manual_touch(db, lead_id, channel: str, detail: str = "") -> dict:
     makes this visible to the policy at all.
     """
     channel = (channel or "").strip().lower()
-    allowed = {"letter", "door-knock", "phone", "in-person", "other"}
+    # "text" is the bot's own name for SMS; accept it here so an owner logging
+    # "I texted them" writes the same channel the sweep checks.
+    if channel == "text":
+        channel = "sms"
+    allowed = {"letter", "door-knock", "phone", "sms", "in-person", "other"}
     if channel not in allowed:
         return {"ok": False, "error": f"channel must be one of {sorted(allowed)}"}
     if not lead_id or db is None:
@@ -717,10 +721,13 @@ def _fire_sent_effect(db, lead_id, company_key, channel, recipient, body):
                 "WHERE id = %s;",
                 (notes, lead_id),
             )
+            # lead_id ties the send to the lead so the workspace activity feed
+            # (comms_logs WHERE lead_id = ...) shows it. Without it an auto-sent
+            # reply was invisible on the lead it replied to.
             cur.execute(
-                "INSERT INTO comms_logs (direction, channel, sender, recipient, message_body) "
-                "VALUES ('outbound', %s, 'system', %s, %s);",
-                (channel, recipient, body[:2000]),
+                "INSERT INTO comms_logs (direction, channel, sender, recipient, message_body, lead_id) "
+                "VALUES ('outbound', %s, 'system', %s, %s, %s);",
+                (channel, recipient, body[:2000], lead_id),
             )
             db.commit()
         print(f"[auto-reply {company_key}] sent {channel} to {recipient} (lead #{lead_id})", flush=True)
