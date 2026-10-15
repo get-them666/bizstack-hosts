@@ -9148,12 +9148,12 @@ async def thumbback_callback(request: Request, db=Depends(get_db)):
                                   label=request.query_params.get("label", "default"),
                                   company="hosts")
             return RedirectResponse(url="/admin/email?thumbback=connected",
-                                    code=status.HTTP_303_SEE_OTHER)
+                                    status_code=status.HTTP_303_SEE_OTHER)
         except thumbback.ThumbbackError as e:
             note = f"Could not finish the connection: {e}"
     return RedirectResponse(
         url="/admin/email?thumbback_error=" + urllib.parse.quote(note[:200]),
-        code=status.HTTP_303_SEE_OTHER)
+        status_code=status.HTTP_303_SEE_OTHER)
 
 
 @app.get("/oauth/thumbback/start")
@@ -9166,7 +9166,7 @@ async def thumbback_start(request: Request):
             code=status.HTTP_303_SEE_OTHER)
     state = thumbback.new_state()
     resp = RedirectResponse(url=thumbback.authorize_url(state),
-                            code=status.HTTP_303_SEE_OTHER)
+                            status_code=status.HTTP_303_SEE_OTHER)
     resp.set_cookie(thumbback.STATE_COOKIE, state, max_age=thumbback.STATE_TTL,
                     httponly=True, samesite="lax", secure=True)
     return resp
@@ -9191,6 +9191,6 @@ async def thumbback_disconnect(request: Request, label: str = Form("default"),
         thumbback.disconnect(db, label, company="hosts")
     except Exception:
         pass
-    return RedirectResponse(url="/admin/email", code=status.HTTP_303_SEE_OTHER)
+    return RedirectResponse(url="/admin/email", status_code=status.HTTP_303_SEE_OTHER)
 
 application = app
