@@ -8396,7 +8396,22 @@ async def vapi_llm(request: Request, db=Depends(get_db)):
         payload = {}
 
     from openai import OpenAI
-    client = OpenAI(api_key=os.getenv("OPENAI_API_KEY"))
+    # Voice gets its own base URL rather than sharing OPENAI_BASE_URL.
+    # Repointing the global variable would drag web_search and every other
+    # OpenAI caller along with it, and search uses the Responses API, which is
+    # not Zen-compatible. One variable, one caller.
+    _base = (os.getenv("VOICE_BASE_URL") or "").strip()
+    _key = os.getenv("OPENAI_API_KEY") or ""
+    if _base:
+        # Zen's free models need no credential. The SDK refuses to construct
+        # with an empty api_key, so pass a placeholder and blank the
+        # Authorization header -- sending a non-empty one gets an instant 401.
+        _noauth = os.getenv("VOICE_NO_AUTH", "").lower() in ("1", "true", "yes")
+        client = OpenAI(api_key=_key or "zen",
+                        base_url=_base.rstrip("/"),
+                        default_headers={"Authorization": ""} if _noauth else None)
+    else:
+        client = OpenAI(api_key=_key)
     model = os.getenv("OPENAI_VOICE_MODEL", "gpt-4o-mini")
     messages = _vapi_messages_to_openai(payload)
     tools = _voice_openai_tools() or None
@@ -9147,12 +9162,12 @@ async def thumbback_callback(request: Request, db=Depends(get_db)):
             thumbback.store_token(db, data,
                                   label=request.query_params.get("label", "default"),
                                   company="hosts")
-            return RedirectResponse(url="/admin/email?thumbback=connected",
+            return RedirectResponse(url="/dashboard?thumbback=connected",
                                     status_code=status.HTTP_303_SEE_OTHER)
         except thumbback.ThumbbackError as e:
             note = f"Could not finish the connection: {e}"
     return RedirectResponse(
-        url="/admin/email?thumbback_error=" + urllib.parse.quote(note[:200]),
+        url="/dashboard?thumbback_error=" + urllib.parse.quote(note[:200]),
         status_code=status.HTTP_303_SEE_OTHER)
 
 
@@ -9161,7 +9176,7 @@ async def thumbback_start(request: Request):
     """Begin the connect flow. Sets the state cookie, then redirects out."""
     if not thumbback.configured():
         return RedirectResponse(
-            url="/admin/email?thumbback_error=" + urllib.parse.quote(
+            url="/dashboard?thumbback_error=" + urllib.parse.quote(
                 "Set " + ", ".join(thumbback.missing()) + " first."),
             code=status.HTTP_303_SEE_OTHER)
     state = thumbback.new_state()
@@ -9191,6 +9206,6 @@ async def thumbback_disconnect(request: Request, label: str = Form("default"),
         thumbback.disconnect(db, label, company="hosts")
     except Exception:
         pass
-    return RedirectResponse(url="/admin/email", status_code=status.HTTP_303_SEE_OTHER)
+    return RedirectResponse(url="/dashboard", status_code=status.HTTP_303_SEE_OTHER)
 
 application = app
