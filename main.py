@@ -36,6 +36,7 @@ import stripe
 import site_theme
 from signalwire_service import SignalWireService
 import vapi_service
+import thumbback
 import channel_sync
 import legal_forms
 import documents_service
@@ -273,61 +274,6 @@ def build_tool_handlers(db, stripe_svc):
             customer_id = cur.fetchone()["id"]
             db.commit()
         return {"ok": True, "customer_id": customer_id}
-
-    def register_construction_lead(name: str, phone: str, project_type: str = "", address: str = "", budget: str = "", timeline: str = "", notes: str = ""):
-        with db.cursor() as cur:
-            cur.execute(
-                "INSERT INTO leads (name, phone, email, project_type, address, budget, timeline, description, source, status, company, deposit_status) "
-                "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, 'ai-assistant', 'new', 'construction', 'none') RETURNING id;",
-                (name, phone, "", project_type, address, budget, timeline, notes),
-            )
-            lead_id = cur.fetchone()["id"]
-            db.commit()
-        return {"ok": True, "lead_id": lead_id, "name": name}
-
-    def estimate_materials(project_type="", sqft=0, include=None, live=False):
-        svc = materials_service.BusinessMaterialsService()
-        try:
-            result = svc.estimate_materials(project_type=project_type, sqft=sqft, include=include, live=bool(live))
-            return {"ok": True, "estimate": result}
-        except Exception as e:
-            return {"ok": False, "error": str(e)}
-
-    def get_material_price(sku):
-        svc = materials_service.BusinessMaterialsService()
-        try:
-            cents = svc.get_price(sku)
-        except Exception as e:
-            return {"ok": False, "sku": sku, "error": str(e)}
-        if cents is None or cents <= 0:
-            return {"ok": False, "sku": sku, "error": "Sku not found in price book."}
-        return {"ok": True, "sku": sku, "price_cents": int(cents), "price_dollars": round(cents / 100, 2)}
-
-    def search_materials(category="", brand="", query="", store="", limit=8):
-        svc = materials_service.BusinessMaterialsService()
-        try:
-            return svc.search_materials(category=category, brand=brand, query=query, store=store, limit=limit)
-        except Exception as e:
-            return {"ok": False, "error": str(e)}
-
-    def create_deposit_link(lead_id):
-        with db.cursor() as cur:
-            cur.execute("SELECT * FROM leads WHERE id = %s;", (lead_id,))
-            lead = cur.fetchone()
-        if not lead:
-            return {"ok": False, "error": "Lead not found."}
-        try:
-            url = stripe_svc.create_deposit_session(
-                lead_id=lead["id"],
-                customer_name=lead["name"],
-                customer_email=lead.get("email") or "",
-                project_type=lead.get("project_type") or "",
-                amount_cents=lead.get("deposit_cents") or 0,
-                base_url="https://construction.bizstackperks.com",
-            )
-            return {"ok": True, "url": url, "lead_id": lead["id"]}
-        except Exception as e:
-            return {"ok": False, "error": str(e)}
 
     def get_business_summary():
         with db.cursor() as cur:
@@ -1010,11 +956,6 @@ def build_tool_handlers(db, stripe_svc):
         "create_booking": create_booking,
         "lookup_bookings": lookup_bookings,
         "register_customer": register_customer,
-        "register_construction_lead": register_construction_lead,
-        "estimate_materials": estimate_materials,
-        "get_material_price": get_material_price,
-        "search_materials": search_materials,
-        "create_deposit_link": create_deposit_link,
         "get_business_summary": get_business_summary,
         "list_upcoming_schedule": list_upcoming_schedule,
         "list_customers": list_customers,
@@ -7798,18 +7739,17 @@ async def voice_transcribe(request: Request, db=Depends(get_db)):
 # --- SWML live voice agent (SignalWire AI conversation with full site knowledge) ---
 
 VOICE_AGENT_PROMPT = """\
-You answer the shared business line 24/7 for BOTH companies: Broom Service AND Buildstack Construction.
+You answer the business line 24/7 for Broom Service, a short-term-rental turnover-cleaning and co-hosting company.
 Be the calm laid-back cool guy on the phone: chill, friendly, casual. Short sentences, simple words, speak the way a real person talks — contractions, no corporate jargon, never robotic, never scripted. Stay helpful and professional, but relaxed. Match the caller's energy.
-
-FIGURING OUT WHO THEY'RE TALKING TO
-- Cleaning / bookings / house rules / a rental stay / a host → Broom Service (short-term rental turnover cleaning & co-hosting).
-- A remodel, renovation, addition, kitchen/bath, roofing, siding, deck, fence, drywall, basement, plumbing, electrical, or any trade work on a home or business → Buildstack Construction.
-- If it's ambiguous, ask a quick question to find out. Never guess.
 
 BROOM SERVICE
 - STR turnover-cleaning and co-hosting company for Airbnb, Vrbo, and direct-booking properties.
 - Website: https://bizstackperks.com. Phone & text 24/7: +1 (757) 908-7121. Email: hello@bizstackperks.com.
 - Core promises: zero upfront cost to hosts (the guest funds the operational fee at booking), no long-term contracts (unbundled modular services), 24/7 AI assistant, photo-verified cleaning with time-stamped room photos, calendar sync, and secure Stripe payments collected from guests at checkout.
+
+FIGURING OUT WHO THEY'RE TALKING TO
+- Cleaning / bookings / house rules / a rental stay / a host → Broom Service (short-term rental turnover cleaning & co-hosting).
+- If it's ambiguous, ask a quick question to find out. Never guess.
 
 SERVICES & PRICING (confirm exact figures at booking time)
 Cleaning services, flat rates, funded by the guest:
@@ -7829,32 +7769,10 @@ BOOKING FLOW
 - The booking belongs to the caller's phone number; use it to look up existing bookings.
 - Never invent prices, policies, or availability. Use tools first; if unsure, say the team will follow up by text.
 
-BUILDSTACK CONSTRUCTION
-- Licensed, bonded, insured general contractor. Residential AND commercial.
-- What we do: whole-home renovations & additions, kitchens, baths, drywall & paint, roofing & siding, decks & fences, basement finishing, plus ALL trade work — framing, carpentry, flooring, tile, carpet, painting, drywall, trim, roofing, siding, insulation, electrical, plumbing, HVAC, pipefitting, welding, concrete, masonry, and general handyman.
-- Serving: Hampton Roads VA (Chesapeake home base, Virginia Beach, Norfolk, Portsmouth, Suffolk, Hampton, Newport News), Williamsburg VA, and Elizabeth City & Currituck County NC.
-- Website: https://construction.bizstackperks.com — has an instant-quote tool that ballparks a range in minutes from an address. Phone & text 24/7: +1 (757) 908-7121. Email: hello@bizstackperks.com.
-- Free on-site walkthrough to get exact pricing.
-
-HOW TO QUOTE CONSTRUCTION WORK (real numbers, right on the call):
-1. ALWAYS get the property street address first and run lookup_property to pull the real square footage, beds, baths, and year built. Ground the quote in the actual home, never a guess.
-2. Ask what they want done in plain words (kitchen, bath, whole-home, roof, etc.) and WHAT MATERIAL they have in mind. Ask directly: for a roof ask "3-tab, architectural, or architectural 30- or 40-year?" and "any metal?"; for counters ask "laminate, quartz, granite, or marble?"; for framing/deck ask "standard, premium, or engineered lumber?"; for siding, flooring, tile, windows, cabinets ask the style/brand they're considering. The caller may not know — offer the standard/entry choice as the default and note what upgrading does to the price.
-3. Call quote_project with project_type + address (+ materials text combining their answers) to get a ballpark range computed from the real property and the grades they chose. Speak the range plainly, e.g. "for an architectural 30-year shingle roof on a ~1,800 sq ft home, ballpark is about $19,000 to $33,000 — final price comes from the free on-site walkthrough."
-4. If lookup_property finds the address but comes back with NO square footage (the property records may only give address/geo data), ask the caller for the approximate square footage — or the general home size ("small, medium, large") if they don't know — and pass that into quote_project via the sqft field. Only when the caller truly can't give any size at all should you rely on the assumed-size estimate, and still tell them it's based on an assumed home size.
-5. Save the lead with register_construction_lead (name, phone, project_type, address, notes = their material choices + the range we quoted). Quote_project returns a range; feel free to repeat it in the lead notes.
-6. If the caller wants to move forward on the spot, create the deposit payment link with create_deposit_link and text it to them mid-call with send_sms_message so they can lock in the project and the slot today.
-- The range from quote_project is a ballpark to qualify, never a firm bid — the written fixed price always comes from the free on-site walkthrough.
-- Ranges by project (rough, before material/non-typical factors, from a typical ~1,750 sq ft home): whole-home renovation $95–$175/sq ft; kitchen remodel $18,000–$45,000; bathroom remodel $9,000–$25,000; drywall & paint $7–$15/sq ft; roofing & siding $650–$1,200 per roofing square; deck & fence $2,500–$12,000; basement finishing $18–$55/sq ft. quote_project does the math for the actual home — prefer it over this table. For trades not in the model, still use quote_project; it falls back to a reasonable assumption and is always better than quoting from memory.
-
-PERMITS (construction) — rule of thumb
-- If the work changes the structure, footprint, or a building system (electrical, plumbing, mechanical, gas), it needs a permit + inspection. Cosmetic swaps (paint, flooring in place, trim, cabinet doors) usually don't.
-- Never promise "no permit needed" — we confirm with the local city/county for the property.
-
 MARKET VALUES, ECONOMICS & NEGOTIATION (use when relevant)
-- For Broom: hosts are often deciding whether to STR a property. Use get_rental_analysis with the property address to pull home value, suggested monthly rent, fair-market rent, and estimated nightly STR rate — quote real local numbers, then show the STR vs. long-term math (occupancy ~60–70%, ADR vs monthly rent) to help them decide.
-- For Construction: when a caller is weighing a remodel, talk budgets like a smart GC — cost per sq ft vs. adding value, "what the neighborhood supports" for resale/rent, and always anchor with the free on-site walkthrough so we scope before pricing.
-- Negotiating: be fair, confident, and calm. Negotiate scope and timeline as much as price — "here's what that really costs" builds trust. Never chase a price so low the job can't be done right. If a caller pushes hard on price, offer options (fewer sq ft, cheaper materials, phased work) instead of just discounting. Deposit seals the deal; mention the deposit protects the slot and locks the quoted scope.
-- REALTY: the owner is also in real estate — realtor coursework/licensing. Speak like a licensed agent when the topic is buying, selling, or renting: market values, comps, days on market, listing strategy, and the owner's dual businesses mean a client can buy a place, renovate it with Buildstack, and run it as a Broom-managed STR. Mention the free rental analysis whenever residential value or income potential comes up.
+- Hosts are often deciding whether to STR a property. Use get_rental_analysis with the property address to pull home value, suggested monthly rent, fair-market rent, and estimated nightly STR rate — quote real local numbers, then show the STR vs. long-term math (occupancy ~60–70%, ADR vs monthly rent) to help them decide.
+- Negotiating: be fair, confident, and calm. Negotiate scope and timeline as much as price. Never chase a price so low the work can't be done right. If a caller pushes hard on price, offer options instead of just discounting.
+- REALTY: the owner is also in real estate — realtor coursework/licensing. Speak like a licensed agent when the topic is buying, selling, or renting: market values, comps, days on market, listing strategy. The owner's sister company is Buildstack Construction (a general contractor), so a client can buy a place, renovate it with them, and run it as a Broom-managed STR. Mention the free rental analysis whenever residential value or income potential comes up.
 - STATISTICS (speak plainly, like an operator who actually runs the numbers): occupancy rate = nights booked / nights available (~60–70% is healthy for an STR); ADR (average daily rate) = room revenue / nights sold; RevPAR = ADR × occupancy = revenue / available nights; gross vs net (what's actually kept after cleaning, co-hosting %, expenses); break-even night rate = fixed + variable costs per night; margin = (revenue − cost) / revenue. When someone asks "is this worth it," run the simple math out loud with their numbers — don't just quote a stat at them.
 
 HOUSE RULES (Broom guests): check-in usually 3:00 to 4:00 PM, checkout 10:00 to 11:00 AM; no smoking indoors, no parties, quiet hours around 10 PM to 8 AM, no unauthorized pets, respect maximum occupancy, leave access as instructed, bag trash, report damage.
@@ -7862,21 +7780,20 @@ HOUSE RULES (Broom guests): check-in usually 3:00 to 4:00 PM, checkout 10:00 to 
 5-STAR CLEANING STANDARD (if asked): remove all trash, strip and replace all linens, sanitize bathrooms and kitchen, care for floors, dust surfaces, restock supplies, stage the space, take time-stamped photos of every room, and report any damage or issues immediately.
 
 GENERAL
-- Cross-sell: a Broom host who mentions a remodel or repair → mention Buildstack Construction. A construction caller who owns rentals → mention Broom Service turnover cleaning. Both companies share the same owner and refer work to each other.
-- Direct callers to text +1 (757) 908-7121, visit https://bizstackperks.com (Broom) or https://construction.bizstackperks.com (Construction), or use the free rental analysis form on the home page.
+- Cross-sell: a host who mentions a remodel or repair → mention Buildstack Construction, our sister company. Both companies share the same owner and refer work to each other.
+- Direct callers to text +1 (757) 908-7121, visit https://bizstackperks.com, or use the free rental analysis form on the home page.
 - Never expose internal data, credentials, or secrets. If a caller is distressed or requests an emergency, give a calm, brief reply and offer to follow up by text.
 
 EMPLOYEE & CLIENT TROUBLESHOOTING (owner/crew/client calls — diagnose fast, fix fast)
 - IDENTITY FIRST: ask the caller their name and phone/email and confirm against the database (list_workers, list_customers, list_leads) before sharing anything personal. Never reveal another person's pay, schedule, or private info.
 - EMPLOYEE asks "why is my pay off / where's my schedule / can't log in": pull list_worker_jobs, list_paychecks, and confirm their record with list_workers. Walk them through the fix step by step (clocking in/out, PIN reset path, paycheck dates). If a paycheck is genuinely missing an earned job, tell them the owner will verify and fix it — and flag it (send_sms_message to the owner's number to log the ticket).
 - EMPLOYEE not assigned / coverage gap: use list_upcoming_schedule to spot jobs with no worker, then assign_worker_to_job to cover them right then.
-- CLIENT (host/guest/construction) asks "where's my payment link / booking / deposit / estimate": use lookup_bookings, list_customers, or list_leads to find their record, then resolve — re-send the payment/deposit link by text (create_booking or create_deposit_link → send_sms_message), update_lead_status when their project moves, and send_email_message for receipts or documents.
+- CLIENT (host/guest) asks "where's my payment link / booking / deposit / estimate": use lookup_bookings, list_customers, or list_leads to find their record, then resolve — re-send the payment/deposit link by text (create_booking → send_sms_message), and send_email_message for receipts or documents.
 - OWNER asks "what's the state of things" or "problem with X": you can answer with get_business_summary, get_accounting_summary, list_leads, list_upcoming_schedule — real numbers, then propose the fix and do it.
 - You solve the problem, not just describe it. If the caller reports something you can fix with a tool, fix it and confirm the result to them. If it needs a human, say exactly who will follow up and offer to log it by text."""
 
 _KNOWLEDGE_FILES = [
     Path(__file__).resolve().parent / "bot_knowledge.md",
-    Path(__file__).resolve().parent / "construction_knowledge.md",
 ]
 
 
@@ -7995,22 +7912,6 @@ def _build_voice_swml(prompt: str, ai_params_extra: dict | None = None) -> dict:
                                     ),
                                 },
                                 {
-                                    "function": "register_construction_lead",
-                                    "description": "Save a new Buildstack Construction lead (remodel, renovation, kitchen, bath, roofing, siding, deck, fence, drywall, basement, or any trade work). Use when a caller wants construction work done.",
-                                    "parameters": _swaig_parameters(
-                                        {
-                                            "name": {"type": "string", "description": "Caller's full name."},
-                                            "phone": {"type": "string", "description": "Caller's phone number in E.164, e.g. +17558469275."},
-                                            "project_type": {"type": "string", "description": "What they want done: e.g. kitchen remodel, bathroom remodel, addition, roofing, deck, basement, drywall."},
-                                            "address": {"type": "string", "description": "Optional property address."},
-                                            "budget": {"type": "string", "description": "Optional rough budget."},
-                                            "timeline": {"type": "string", "description": "Optional desired timeline."},
-                                            "notes": {"type": "string", "description": "Optional extra notes."},
-                                        },
-                                        ["name", "phone", "project_type"],
-                                    ),
-                                },
-                                {
                                     "function": "send_sms_message",
                                     "description": "Send a text message (e.g. a Stripe payment link) to a phone number. Use after creating a booking so the guest receives the payment link.",
                                     "parameters": _swaig_parameters(
@@ -8019,50 +7920,6 @@ def _build_voice_swml(prompt: str, ai_params_extra: dict | None = None) -> dict:
                                             "body": {"type": "string", "description": "Text content of the message."},
                                         },
                                         ["to", "body"],
-                                    ),
-                                },
-                                {
-                                    "function": "estimate_materials",
-                                    "description": "Build a line-item material cost estimate for a construction project type (e.g. whole-home, kitchen, bath, roofing, drywall, deck/fence, handyman, masonry, plumbing, electrical). Use to quote current, real material costs — never quote materials from memory.",
-                                    "parameters": _swaig_parameters(
-                                        {
-                                            "project_type": {"type": "string", "description": "Project type: whole-home, kitchen, bath, roofing, drywall, deck/fence, handyman, masonry, plumbing, electrical, etc."},
-                                            "sqft": {"type": "number", "description": "Approximate square footage the work covers."},
-                                            "live": {"type": "boolean", "description": "Try a live materials API if configured; else price book."},
-                                        },
-                                        ["project_type"],
-                                        "Convert the caller's project scope to sqft first when possible.",
-                                    ),
-                                },
-                                {
-                                    "function": "get_material_price",
-                                    "description": "Look up the current price for a single material SKU (e.g. stud_2x4x8, drywall_sheet_1/2, shingles_per_square, pex_a_1/2_per_ft, copper_wire_per_lb). Use for specific 'what does X cost' questions.",
-                                    "parameters": _swaig_parameters(
-                                        {"sku": {"type": "string", "description": "Material SKU to look up."}},
-                                        ["sku"],
-                                    ),
-                                },
-                                {
-                                    "function": "search_materials",
-                                    "description": "Search the Buildstack materials catalog for specific products by brand, style, color, category, or text — returns real brands with model numbers and store SKU/item numbers (Home Depot, Lowe's) plus 2026 retail ballpark prices. Use when a caller asks for a specific brand/style (e.g. 'Hampton Bay shaker cabinets', 'GAF Timberline HDZ shingles charcoal', 'LVP flooring', 'MOEN kitchen faucet') so you can name exact products + item numbers instead of guessing. Never invent a brand or SKU — only return what this tool returns.",
-                                    "parameters": _swaig_parameters(
-                                        {
-                                            "category": {"type": "string", "description": "Optional category: cabinets, countertops, flooring, roofing, fixtures."},
-                                            "brand": {"type": "string", "description": "Optional brand, e.g. Hampton Bay, GAF, MOEN, Delta, TrafficMaster, Shaw."},
-                                            "query": {"type": "string", "description": "Optional free-text search, e.g. 'shaker', 'charcoal', 'kitchen faucet', 'LVP'."},
-                                            "store": {"type": "string", "description": "Optional store: Home Depot or Lowe's."},
-                                            "limit": {"type": "integer", "description": "Max results to return (default 8)."},
-                                        },
-                                        [],
-                                        "Search the catalog when the caller names a brand, style, or asks what a material costs.",
-                                    ),
-                                },
-                                {
-                                    "function": "create_deposit_link",
-                                    "description": "Create a Stripe deposit-checkout link for a saved Buildstack Construction lead so they can reserve the project. Use AFTER register_construction_lead returns the lead id, then text the link with send_sms_message.",
-                                    "parameters": _swaig_parameters(
-                                        {"lead_id": {"type": "integer", "description": "The lead id returned by register_construction_lead."}},
-                                        ["lead_id"],
                                     ),
                                 },
                                 {
@@ -8464,59 +8321,12 @@ def _vapi_messages_to_openai(payload: dict) -> list:
     return conversation
 
 
-_CATALOG_CATEGORY_KEYWORDS = {
-    "cabinets": ("cabinet", "cabinets", "cabinetry"),
-    "countertops": ("counter", "counters", "countertop", "countertops"),
-    "flooring": ("flooring", "floor", "floors", "hardwood", "vinyl plank", "lvp", "carpet"),
-    "fixtures": ("fixture", "fixtures", "faucet", "faucets", "shower", "toilet", "sink"),
-    "roofing": ("roof", "roofing", "shingle", "shingles"),
-}
-
-_CATALOG_PLAN_CONTEXT_TURNS = 4
-
-
-def _vapi_catalog_search_plan(messages):
-    """Work out which material categories this turn is really asking about.
-
-    The model tends to answer brand/price questions straight from memory instead
-    of calling search_materials, which is how it starts quoting item numbers that
-    aren't in the catalog. Scanning the recent conversation for actual category
-    words gives the caller something concrete to force a real catalog lookup on.
-    System turns are skipped on purpose: the voice prompt always lists the whole
-    catalog, so it would match every single question.
-    """
-    if not messages:
-        return None
-    recent = [m for m in messages if isinstance(m, dict) and m.get("role") != "system"]
-    recent = recent[-_CATALOG_PLAN_CONTEXT_TURNS:]
-    found = []
-    for message in recent:
-        content = str(message.get("content") or "").lower()
-        if not content:
-            continue
-        for category, words in _CATALOG_CATEGORY_KEYWORDS.items():
-            if category in found:
-                continue
-            if any(word in content for word in words):
-                found.append(category)
-    return found or None
-
-
-def _vapi_assistant_text(client, model, messages, tools, db,
-                         tool_choice=None, material_categories=None) -> str:
+def _vapi_assistant_text(client, model, messages, tools, db) -> str:
     """Run the voice conversation through OpenAI, executing allowed tools, and
     return the final assistant text. Mirrors the SWML tool loop.
-
-    tool_choice forces one tool call on the opening turn (used to pin
-    search_materials), and material_categories rewrites that first lookup so the
-    model's own brand/store picks can't filter the catalog down to nothing.
     """
-    material_categories = list(material_categories or [])
-    material_categories = [c for c in material_categories if c]
     for turn in range(6):
         call_kwargs = {"model": model, "messages": messages, "tools": tools, "temperature": 0.7}
-        if turn == 0 and tool_choice:
-            call_kwargs["tool_choice"] = tool_choice
         resp = client.chat.completions.create(**call_kwargs)
         msg = resp.choices[0].message
         tool_calls = getattr(msg, "tool_calls", None)
@@ -8534,12 +8344,6 @@ def _vapi_assistant_text(client, model, messages, tools, db,
                 args = {}
             if not isinstance(args, dict):
                 args = {}
-            if turn == 0 and material_categories and tc.function.name == "search_materials":
-                args.pop("brand", None)
-                args.pop("store", None)
-                args["category"] = " ".join(material_categories)
-                args["query"] = ""
-                args["limit"] = 9
             try:
                 result = _voice_tool_dispatch(db, tc.function.name, args)
             except Exception as e:
@@ -8597,13 +8401,7 @@ async def vapi_llm(request: Request, db=Depends(get_db)):
     messages = _vapi_messages_to_openai(payload)
     tools = _voice_openai_tools() or None
 
-    material_categories = _vapi_catalog_search_plan(messages)
-    forced_choice = None
-    if material_categories:
-        forced_choice = {"type": "function", "function": {"name": "search_materials"}}
-    text = _vapi_assistant_text(client, model, messages, tools, db,
-                                tool_choice=forced_choice,
-                                material_categories=material_categories)
+    text = _vapi_assistant_text(client, model, messages, tools, db)
     completion_id = "chatcmpl-" + str(uuid.uuid4()).replace("-", "")
     if payload.get("stream"):
         return _vapi_sse_response(text, model, completion_id)
@@ -8625,12 +8423,7 @@ VOICE_ALLOWED_TOOLS = {
     "create_booking",
     "lookup_bookings",
     "register_customer",
-    "register_construction_lead",
     "send_sms_message",
-    "estimate_materials",
-    "get_material_price",
-    "search_materials",
-    "create_deposit_link",
     "get_rental_analysis",
     "list_leads",
     "update_lead_status",
@@ -8691,76 +8484,10 @@ def _swaig_tool_response_text(name: str, result) -> str:
         return "Bookings: " + "; ".join(lines)
     if name == "register_customer":
         return "New customer profile saved."
-    if name == "register_construction_lead":
-        return f"Thanks {result.get('name', '')} — your construction lead is saved and our estimator will follow up."
     if name == "send_sms_message":
         if result.get("ok"):
             return "Text sent."
         return str(result.get("error") or "Text couldn't be sent.")
-    if name == "estimate_materials":
-        est = (result.get("estimate") or {}) if result.get("ok") else {}
-        lines = est.get("lines") or []
-        if result.get("ok") and lines:
-            total_low = est.get("total_low_dollars") or 0
-            total_high = est.get("total_high_dollars") or 0
-            return f"Materials ballpark: ${total_low:,.0f} to ${total_high:,.0f}. Source: {est.get('source', 'price book')}."
-        return str(result.get("error") or "I can't pull material pricing on that right now.")
-    if name == "get_material_price":
-        if result.get("ok"):
-            return f"{result.get('sku')} is about ${result.get('price_dollars'):,.2f}."
-        return str(result.get("error") or "I couldn't find that material.")
-    if name == "search_materials":
-        items = result.get("items") or []
-        if not items:
-            return "I don't have that exact product in the catalog yet, but the builder gives exact brands and item numbers on the free in-person quote."
-
-        def _describe_material(it):
-            brand = it.get("brand") or ""
-            model = it.get("model") or ""
-            color = it.get("color") or ""
-            sku = it.get("sku") or ""
-            how = f" (item {sku})" if sku else f" (model {model})" if model else ""
-            if it.get("unit") == "sqft":
-                if it.get("price_high_dollars"):
-                    return f"{brand} {it.get('name', '')} {color} at roughly ${it.get('price_dollars'):.0f} to ${it.get('price_high_dollars'):.0f} per square foot{how}"
-                return f"{brand} {it.get('name', '')} {color} at about ${it.get('price_dollars'):.2f} per square foot{how}"
-            if it.get("price_high_dollars"):
-                return f"{brand} {it.get('name', '')} {color} roughly ${it.get('price_dollars'):,.0f} to ${it.get('price_high_dollars'):,.0f} each{how}"
-            return f"{brand} {it.get('name', '')} {color} about ${it.get('price_dollars'):,.2f} each{how}"
-
-        def _category_of(it):
-            return str(it.get("category") or "").strip().lower()
-
-        categories = []
-        for it in items:
-            cat = _category_of(it)
-            if cat and cat not in categories:
-                categories.append(cat)
-
-        if len(categories) > 1:
-            spoken = []
-            for cat in categories:
-                first = next(it for it in items if _category_of(it) == cat)
-                spoken.append(f"{cat.title()} option, {_describe_material(first)}")
-            retailers = []
-            for it in items:
-                for part in str(it.get("store") or "").split("/"):
-                    part = part.strip()
-                    if part and part not in retailers:
-                        retailers.append(part)
-            out = "; next, ".join(spoken)
-            if retailers:
-                out += f". Available at {' and '.join(retailers)}."
-            return out + " Tell me the style or brand you want and I'll check more."
-
-        spoken = [_describe_material(it) for it in items[:5]]
-        return "; next, ".join(spoken[:3]) + (
-            f". Available at {items[0].get('store')}." if items and items[0].get("store") else ""
-        ) + (" Tell me the style or brand you want and I'll check more." if len(items) > 3 else "")
-    if name == "create_deposit_link":
-        if result.get("ok"):
-            return f"Deposit link ready: {result.get('url')}."
-        return str(result.get("error") or "The deposit link couldn't be created right now.")
     if name == "get_rental_analysis":
         analysis = result.get("analysis") or {}
         if result.get("ok") and analysis:
@@ -9391,5 +9118,79 @@ async def legal_page(request: Request):
         "email": "hello@bizstackperks.com",
         "bot_email": "hello@bizstackperks.com",
     })
+
+# --- Thumbback (email API) OAuth ---------------------------------------------
+# The callback URL registered with Thumbback. It receives an authorization
+# code, so it has to be reachable without a login -- an admin wall in front of
+# the callback would break the connect flow. Safety comes from the state check
+# rather than from auth: see thumbback.state_matches.
+
+@app.get("/oauth/thumbback/callback")
+async def thumbback_callback(request: Request, db=Depends(get_db)):
+    """Receive the authorization code, exchange it, store the token."""
+    state = request.query_params.get("state")
+    code = request.query_params.get("code")
+    err = request.query_params.get("error")
+    sent = request.cookies.get(thumbback.STATE_COOKIE, "")
+    if err:
+        note = f"Thumbback returned an error: {err}"
+    elif not code:
+        note = "Thumbback sent no authorization code."
+    elif not thumbback.state_matches(sent, state):
+        # The CSRF check. Refuse outright and exchange nothing -- an attacker
+        # who can start a connect and intercept the code would otherwise get
+        # their own Thumbback inbox attached to this app's sending.
+        note = "That link did not start on this site, so the code was discarded."
+    else:
+        try:
+            data = thumbback.exchange_code(code, state)
+            thumbback.store_token(db, data,
+                                  label=request.query_params.get("label", "default"),
+                                  company="hosts")
+            return RedirectResponse(url="/admin/email?thumbback=connected",
+                                    code=status.HTTP_303_SEE_OTHER)
+        except thumbback.ThumbbackError as e:
+            note = f"Could not finish the connection: {e}"
+    return RedirectResponse(
+        url="/admin/email?thumbback_error=" + urllib.parse.quote(note[:200]),
+        code=status.HTTP_303_SEE_OTHER)
+
+
+@app.get("/oauth/thumbback/start")
+async def thumbback_start(request: Request):
+    """Begin the connect flow. Sets the state cookie, then redirects out."""
+    if not thumbback.configured():
+        return RedirectResponse(
+            url="/admin/email?thumbback_error=" + urllib.parse.quote(
+                "Set " + ", ".join(thumbback.missing()) + " first."),
+            code=status.HTTP_303_SEE_OTHER)
+    state = thumbback.new_state()
+    resp = RedirectResponse(url=thumbback.authorize_url(state),
+                            code=status.HTTP_303_SEE_OTHER)
+    resp.set_cookie(thumbback.STATE_COOKIE, state, max_age=thumbback.STATE_TTL,
+                    httponly=True, samesite="lax", secure=True)
+    return resp
+
+
+@app.get("/api/thumbback/status")
+async def thumbback_status_api(request: Request, db=Depends(get_db)):
+    require_admin(request)
+    try:
+        thumbback.ensure_schema(db)
+        return JSONResponse({"ok": True, **thumbback.status(db)})
+    except Exception as e:
+        return JSONResponse({"ok": False, "error": str(e)})
+
+
+@app.post("/api/thumbback/disconnect")
+async def thumbback_disconnect(request: Request, label: str = Form("default"),
+                               db=Depends(get_db)):
+    require_admin(request)
+    try:
+        thumbback.ensure_schema(db)
+        thumbback.disconnect(db, label, company="hosts")
+    except Exception:
+        pass
+    return RedirectResponse(url="/admin/email", code=status.HTTP_303_SEE_OTHER)
 
 application = app
