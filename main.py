@@ -6751,6 +6751,9 @@ def _thumbtack_lead_fields(payload) -> dict:
         "name": name,
         "email": email,
         "phone": phone,
+        "street": street,
+        "city": city,
+        "state": state,
         "address": address,
         "zip": zc[:10],
         "description": description,
@@ -6758,23 +6761,71 @@ def _thumbtack_lead_fields(payload) -> dict:
     }
 
 
-def _thumbtack_enrich_lead(db, lead_id: int, address: str) -> None:
-    """Fill a new Thumbtack lead's missing contact details from People Data Labs.
+def _thumbtack_enrich_lead(db, lead_id: int, fields: dict) -> None:
+    """Resolve a Thumbtack lead's contact details from the job address.
 
-    Runs after the response is sent, so a slow or failing lookup never delays
-    Thumbtack's webhook ack or triggers a retry. Only fills blank fields: a
-    customer-supplied email or phone from the lead form always wins over a
-    skipped-record match.
+    Thumbtack withholds the customer's phone and email from pros by policy, so
+    this is the only path to a reachable homeowner. Runs after the response is
+    sent, so a slow or failing lookup never delays Thumbtack's webhook ack.
+
+    PDL is tried first because it grants 100 lookups a month on a free key;
+    skip_sherpa costs a credit per address and only runs when PDL misses.
+    Contact the customer typed into the lead form always wins over a lookup:
+    only blank fields are filled.
     """
-    if not lead_id or not address:
+    if not lead_id:
         return
+    street = (fields.get("street") or "").strip()
+    city = (fields.get("city") or "").strip()
+    state = (fields.get("state") or "").strip()
+    zipcode = (fields.get("zip") or "").strip()
+    if not street:
+        print(
+            f"[thumbtack] lead {lead_id} has no street address; Thumbtack usually "
+            "withholds it until the job is accepted. Nothing to enrich.",
+            flush=True,
+        )
+        return
+
+    hit = {}
+    source = ""
     try:
-        hit = enrichment._enrich_address(address)
+        hit = enrichment._enrich_address(street)
+        if hit:
+            source = "pdl"
     except Exception as exc:
-        print(f"[thumbtack] enrichment failed for lead {lead_id}: {exc}", flush=True)
+        print(f"[thumbtack] PDL lookup failed for lead {lead_id}: {exc}", flush=True)
+
+    if not hit and skip_sherpa_service.configured():
+        try:
+            trace = skip_sherpa_service.trace(street, city, state, zipcode)
+        except Exception as exc:
+            trace = {"ok": False, "found": False, "message": str(exc)[:200]}
+        if trace.get("found"):
+            emails = trace.get("emails") or []
+            preferred = str(trace.get("preferred_phone") or trace.get("raw_phone") or "").strip()
+            if emails or preferred:
+                hit = {
+                    "name": (trace.get("owner") or "").strip(),
+                    "email": emails[0] if emails else "",
+                    "phone": preferred,
+                }
+                source = "skip_sherpa"
+        else:
+            print(
+                f"[thumbtack] no owner at {street}, {city} {state} {zipcode} "
+                f"({trace.get('message') or 'no detail'})",
+                flush=True,
+            )
+    elif not hit:
+        print(
+            "[thumbtack] enrichment disabled: set PDL_API_KEY or SKIP_SHERPA_API_KEY "
+            f"(lead {lead_id})",
+            flush=True,
+        )
         return
+
     if not hit:
-        print(f"[thumbtack] no enrichment match for lead {lead_id}", flush=True)
         return
     try:
         with db.cursor() as cur:
@@ -6786,19 +6837,28 @@ def _thumbtack_enrich_lead(db, lead_id: int, address: str) -> None:
             cur_email = str(row.get("email") or "")
             cur_phone = str(row.get("phone") or "")
             cur_name = str(row.get("name") or "")
-            new_email = cur_email if not cur_email.endswith("@lead.local") else (hit.get("email") or cur_email)
-            new_phone = cur_phone if cur_phone else (hit.get("phone") or "")
-            new_name = cur_name if not cur_name.endswith("Public contract") else (hit.get("name") or cur_name)
+            new_email = (
+                (hit.get("email") or cur_email)
+                if cur_email.endswith("@lead.local")
+                else cur_email
+            )
+            new_phone = cur_phone or str(hit.get("phone") or "")
+            new_name = (
+                (hit.get("name") or cur_name)
+                if cur_name.startswith("Thumbtack job")
+                else cur_name
+            )
             if (new_email, new_phone, new_name) == (cur_email, cur_phone, cur_name):
+                print(f"[thumbtack] lead {lead_id} already had the best contact on file", flush=True)
                 return
             cur.execute(
                 "UPDATE leads SET email = %s, phone = %s, name = %s WHERE id = %s;",
-                (new_email[:255], str(new_phone)[:50], new_name[:255], lead_id),
+                (new_email[:255], new_phone[:50], new_name[:255], lead_id),
             )
         db.commit()
         print(
-            f"[thumbtack] enriched lead {lead_id}: email={'yes' if new_email else 'no'} "
-            f"phone={'yes' if new_phone else 'no'}",
+            f"[thumbtack] enriched lead {lead_id} via {source}: "
+            f"email={'yes' if new_email else 'no'} phone={'yes' if new_phone else 'no'}",
             flush=True,
         )
     except Exception as exc:
@@ -6868,8 +6928,8 @@ async def thumbtack_webhook(request: Request, db=Depends(get_db), background_tas
     db.commit()
     print(f"[thumbtack] {event} -> lead #{lead_id} ({name})", flush=True)
 
-    if background_tasks is not None and fields["address"]:
-        background_tasks.add_task(_thumbtack_enrich_lead, db, lead_id, fields["address"])
+    if background_tasks is not None and (fields["street"] or fields["address"]):
+        background_tasks.add_task(_thumbtack_enrich_lead, db, lead_id, fields)
 
     return JSONResponse({"status": "created", "negotiation_id": ext, "lead_id": lead_id})
 
