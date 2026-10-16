@@ -130,13 +130,18 @@ def _enrich_address(address: str) -> dict:
     client = PDLPY(api_key=os.getenv("PDL_API_KEY", ""))
     rec = None
     for variant in _street_variants(address):
-        sql = (
-            'SELECT * FROM person '
-            f"WHERE location_street_address ILIKE '%{variant}%' "
-            'AND emails IS NOT NULL'
-        )
+        es_query = {
+            "query": {
+                "bool": {
+                    "must": [
+                        {"wildcard": {"location_street_address": {"value": f"*{variant}*"}}},
+                        {"exists": {"field": "emails"}},
+                    ]
+                }
+            }
+        }
         try:
-            resp = client.person.search(sql=sql, size=1, pretty=False)
+            resp = client.person.search(query=es_query, size=1, pretty=False)
             data = resp.json() if hasattr(resp, "json") else resp
         except Exception as e:
             print(f"[pdl] lookup failed for {address!r}: {e}", flush=True)
