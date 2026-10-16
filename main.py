@@ -1,5 +1,6 @@
 import os
 import json
+import base64
 import math
 import uuid
 import secrets
@@ -19,7 +20,7 @@ import time
 from contextvars import ContextVar
 import psycopg
 from psycopg.rows import dict_row
-from fastapi import FastAPI, Request, Form, Response, Depends, HTTPException, status, File, UploadFile, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, Request, Form, Response, Depends, HTTPException, status, File, UploadFile, WebSocket, WebSocketDisconnect, BackgroundTasks
 from fastapi.responses import HTMLResponse, RedirectResponse, JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
@@ -6655,6 +6656,249 @@ async def subscriptions_due(request: Request, db=Depends(get_db)):
         )
         undated = (cur.fetchone() or {}).get("n", 0)
     return {"status": "success", "due": rows, "undated": undated, "days": days}
+
+
+def _thumbtack_basic_ok(request: Request, db) -> bool | str:
+    """True when the request carries Thumbtack's configured basic credentials.
+
+    Returns a string reason on failure so the caller can distinguish a
+    misconfiguration from a bad credential. Thumbtack authenticates supply
+    partner lead endpoints with HTTP basic; see the Partner Platform
+    implementation guide. Fails closed: an unset secret never means "allow".
+    """
+    user = (
+        os.getenv("THUMBTACK_WEBHOOK_USERNAME", "")
+        or _get_setting(db, "thumbtack_webhook_username")
+        or ""
+    ).strip()
+    pwd = (
+        os.getenv("THUMBTACK_WEBHOOK_PASSWORD", "")
+        or _get_setting(db, "thumbtack_webhook_password")
+        or ""
+    ).strip()
+    if not user or not pwd:
+        return "thumbtack credentials not configured"
+    header = (request.headers.get("authorization", "") or "").strip()
+    if not header.lower().startswith("basic "):
+        return "no basic auth"
+    try:
+        decoded = base64.b64decode(header[6:].strip()).decode("utf-8", "replace")
+    except Exception:
+        return "malformed basic auth"
+    got_user, _, got_pwd = decoded.partition(":")
+    ok_user = hmac.compare_digest(got_user, user)
+    ok_pwd = hmac.compare_digest(got_pwd, pwd)
+    return True if (ok_user and ok_pwd) else "bad credentials"
+
+
+def _tt_dig(payload, *paths, default=""):
+    """First non-empty value at any of the given key paths.
+
+    Thumbtack's negotiation payloads nest the same value differently across
+    NegotiationCreatedV4 revisions, so every field is read defensively rather
+    than trusting one schema shape.
+    """
+    for path in paths:
+        cur = payload
+        for part in path.split("."):
+            if not isinstance(cur, dict):
+                cur = None
+                break
+            cur = cur.get(part)
+        if cur not in (None, "", [], {}):
+            return cur
+    return default
+
+
+def _thumbtack_lead_fields(payload) -> dict:
+    contact = _tt_dig(payload, "contact", "customer", "customerInfo", default={})
+    if not isinstance(contact, dict):
+        contact = {}
+    name = str(
+        _tt_dig(contact, "name", "fullName", "customerName")
+        or _tt_dig(payload, "customerName", "contactName", "name")
+        or ""
+    ).strip()
+    email = str(_tt_dig(contact, "email", "emailAddress") or _tt_dig(payload, "email") or "").strip()
+    phone = str(
+        _tt_dig(contact, "phone", "phoneNumber", "mobilePhone")
+        or _tt_dig(payload, "phone", "phoneNumber")
+        or ""
+    ).strip()
+    location = _tt_dig(payload, "location", "propertyLocation", "jobLocation", default={})
+    if not isinstance(location, dict):
+        location = {}
+    street = str(
+        _tt_dig(location, "street", "streetAddress", "addressLine1")
+        or _tt_dig(payload, "street", "addressLine1")
+        or ""
+    ).strip()
+    city = str(_tt_dig(location, "city") or _tt_dig(payload, "city") or "").strip()
+    state = str(_tt_dig(location, "state", "stateCode") or _tt_dig(payload, "state") or "").strip()
+    zc = str(_tt_dig(location, "zip", "zipCode", "postalCode") or _tt_dig(payload, "zip") or "").strip()
+    address = ", ".join(p for p in (street, city, state) if p)
+    if zc:
+        address = f"{address}, {zc}" if address else zc
+    description = str(
+        _tt_dig(payload, "description", "projectDescription", "jobDetails.description", "details")
+        or ""
+    ).strip()
+    category = str(_tt_dig(payload, "category.answer", "categoryName", "serviceName") or "").strip()
+    return {
+        "negotiation_id": str(
+            _tt_dig(payload, "negotiationID", "negotiationId", "id", "leadId") or ""
+        ).strip(),
+        "name": name,
+        "email": email,
+        "phone": phone,
+        "address": address,
+        "zip": zc[:10],
+        "description": description,
+        "project_type": category[:120],
+    }
+
+
+def _thumbtack_enrich_lead(db, lead_id: int, address: str) -> None:
+    """Fill a new Thumbtack lead's missing contact details from People Data Labs.
+
+    Runs after the response is sent, so a slow or failing lookup never delays
+    Thumbtack's webhook ack or triggers a retry. Only fills blank fields: a
+    customer-supplied email or phone from the lead form always wins over a
+    skipped-record match.
+    """
+    if not lead_id or not address:
+        return
+    try:
+        hit = enrichment._enrich_address(address)
+    except Exception as exc:
+        print(f"[thumbtack] enrichment failed for lead {lead_id}: {exc}", flush=True)
+        return
+    if not hit:
+        print(f"[thumbtack] no enrichment match for lead {lead_id}", flush=True)
+        return
+    try:
+        with db.cursor() as cur:
+            cur.execute(
+                "SELECT email, phone, name FROM leads WHERE id = %s FOR UPDATE;",
+                (lead_id,),
+            )
+            row = cur.fetchone() or {}
+            cur_email = str(row.get("email") or "")
+            cur_phone = str(row.get("phone") or "")
+            cur_name = str(row.get("name") or "")
+            new_email = cur_email if not cur_email.endswith("@lead.local") else (hit.get("email") or cur_email)
+            new_phone = cur_phone if cur_phone else (hit.get("phone") or "")
+            new_name = cur_name if not cur_name.endswith("Public contract") else (hit.get("name") or cur_name)
+            if (new_email, new_phone, new_name) == (cur_email, cur_phone, cur_name):
+                return
+            cur.execute(
+                "UPDATE leads SET email = %s, phone = %s, name = %s WHERE id = %s;",
+                (new_email[:255], str(new_phone)[:50], new_name[:255], lead_id),
+            )
+        db.commit()
+        print(
+            f"[thumbtack] enriched lead {lead_id}: email={'yes' if new_email else 'no'} "
+            f"phone={'yes' if new_phone else 'no'}",
+            flush=True,
+        )
+    except Exception as exc:
+        print(f"[thumbtack] enrichment writeback failed for lead {lead_id}: {exc}", flush=True)
+
+
+@app.post("/api/channels/thumbtack/webhook")
+async def thumbtack_webhook(request: Request, db=Depends(get_db), background_tasks: BackgroundTasks = None):
+    auth = _thumbtack_basic_ok(request, db)
+    if auth is not True:
+        code = 503 if "not configured" in auth else 403
+        print(f"[thumbtack] rejected: {auth}", flush=True)
+        return JSONResponse({"status": "error", "message": auth}, status_code=code)
+    try:
+        payload = json.loads((await request.body()).decode("utf-8"))
+    except Exception:
+        print("[thumbtack] rejected: invalid json", flush=True)
+        return JSONResponse({"status": "error", "message": "invalid json"}, status_code=400)
+    if not isinstance(payload, dict):
+        return JSONResponse({"status": "error", "message": "expected object"}, status_code=400)
+
+    event = str(_tt_dig(payload, "eventType", "event", "type", default="NegotiationCreatedV4"))
+    fields = _thumbtack_lead_fields(payload)
+    ext = fields["negotiation_id"]
+    if not ext:
+        print(f"[thumbtack] no negotiation id in {event} payload; acking without insert", flush=True)
+        return JSONResponse({"status": "ignored", "reason": "no negotiation id", "event": event})
+
+    company = (os.getenv("THUMBTACK_LEAD_COMPANY", "broom") or "broom").strip().lower()
+    if company not in auto_reply.COMPANIES:
+        company = next(iter(auto_reply.COMPANIES))
+    name = fields["name"] or "Thumbtack job"
+    email = fields["email"] or f"thumbtack-{ext[:32]}@lead.local"
+
+    with db.cursor() as cur:
+        cur.execute(
+            "SELECT lead_id FROM lead_source_seen WHERE source = 'thumbtack' AND external_id = %s;",
+            (ext,),
+        )
+        seen = cur.fetchone()
+        if seen:
+            print(f"[thumbtack] duplicate {event} for negotiation {ext}; acking", flush=True)
+            return JSONResponse({"status": "duplicate", "negotiation_id": ext, "lead_id": seen.get("lead_id")})
+        cur.execute(
+            "INSERT INTO leads (name, email, phone, listing_url, status, source, zip, address, "
+            "description, project_type, company, campaign) "
+            "VALUES (%s, %s, %s, %s, 'new', 'thumbtack', %s, %s, %s, %s, %s, 'thumbtack-webhook') "
+            "RETURNING id;",
+            (
+                name[:250],
+                email[:255],
+                fields["phone"][:50],
+                f"https://www.thumbtack.com/negotiation/{ext}"[:255],
+                fields["zip"],
+                fields["address"][:255],
+                fields["description"][:2000],
+                fields["project_type"],
+                company,
+            ),
+        )
+        lead_id = cur.fetchone()["id"]
+        cur.execute(
+            "INSERT INTO lead_source_seen (source, external_id, lead_id) VALUES ('thumbtack', %s, %s) "
+            "ON CONFLICT (source, external_id) DO NOTHING;",
+            (ext, lead_id),
+        )
+    db.commit()
+    print(f"[thumbtack] {event} -> lead #{lead_id} ({name})", flush=True)
+
+    if background_tasks is not None and fields["address"]:
+        background_tasks.add_task(_thumbtack_enrich_lead, db, lead_id, fields["address"])
+
+    return JSONResponse({"status": "created", "negotiation_id": ext, "lead_id": lead_id})
+
+
+@app.put("/api/channels/thumbtack/webhook")
+async def thumbtack_webhook_update(request: Request, db=Depends(get_db)):
+    """Thumbtack sends lead price changes as PUT to the same endpoint."""
+    auth = _thumbtack_basic_ok(request, db)
+    if auth is not True:
+        code = 503 if "not configured" in auth else 403
+        return JSONResponse({"status": "error", "message": auth}, status_code=code)
+    try:
+        payload = json.loads((await request.body()).decode("utf-8"))
+    except Exception:
+        return JSONResponse({"status": "error", "message": "invalid json"}, status_code=400)
+    fields = _thumbtack_lead_fields(payload if isinstance(payload, dict) else {})
+    ext = fields["negotiation_id"]
+    if not ext:
+        return JSONResponse({"status": "ignored", "reason": "no negotiation id"})
+    price = str(_tt_dig(payload, "price", "leadPrice.total", "amount", default="")).strip()
+    with db.cursor() as cur:
+        cur.execute(
+            "UPDATE leads SET notes = CONCAT_WS(E'\\n', NULLIF(notes, ''), %s::text) "
+            "WHERE id = (SELECT lead_id FROM lead_source_seen WHERE source = 'thumbtack' AND external_id = %s);",
+            (f"[thumbtack update] {price}" if price else "[thumbtack update]", ext),
+        )
+        updated = cur.rowcount
+    db.commit()
+    return JSONResponse({"status": "updated", "negotiation_id": ext, "rows": updated})
 
 
 @app.post("/api/channels/sync")
