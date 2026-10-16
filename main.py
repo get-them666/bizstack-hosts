@@ -6787,6 +6787,19 @@ def _thumbtack_enrich_lead(db, lead_id: int, fields: dict) -> None:
         )
         return
 
+    owner = ""
+    if city and len(state) == 2:
+        try:
+            with db.cursor() as cur:
+                trace = skiptrace_service.lookup(
+                    cur, street, city, state, zipcode, requested_by="thumbtack-webhook"
+                )
+            owner = str(trace.get("owner_of_record") or "").strip()
+            if owner:
+                print(f"[thumbtack] owner of record for lead {lead_id}: {owner}", flush=True)
+        except Exception as exc:
+            print(f"[thumbtack] owner lookup failed for lead {lead_id}: {exc}", flush=True)
+
     hit = {}
     source = ""
     try:
@@ -6817,16 +6830,20 @@ def _thumbtack_enrich_lead(db, lead_id: int, fields: dict) -> None:
                 f"({trace.get('message') or 'no detail'})",
                 flush=True,
             )
-    elif not hit:
-        print(
-            "[thumbtack] enrichment disabled: set PDL_API_KEY or SKIP_SHERPA_API_KEY "
-            f"(lead {lead_id})",
-            flush=True,
-        )
-        return
-
     if not hit:
-        return
+        if owner:
+            print(
+                f"[thumbtack] lead {lead_id} has an owner name but no phone or email; "
+                "set PDL_API_KEY or SKIP_SHERPA_API_KEY to get contact details",
+                flush=True,
+            )
+        else:
+            print(
+                f"[thumbtack] nothing found for lead {lead_id} at {street}, {city} {state} "
+                f"{zipcode}; contact providers not reached",
+                flush=True,
+            )
+
     try:
         with db.cursor() as cur:
             cur.execute(
@@ -6843,8 +6860,10 @@ def _thumbtack_enrich_lead(db, lead_id: int, fields: dict) -> None:
                 else cur_email
             )
             new_phone = cur_phone or str(hit.get("phone") or "")
+            owner_name = owner if owner and not skiptrace_service.is_placeholder_name(owner) else ""
+            name_candidate = str(hit.get("name") or "") or owner_name
             new_name = (
-                (hit.get("name") or cur_name)
+                (name_candidate or cur_name)
                 if cur_name.startswith("Thumbtack job")
                 else cur_name
             )
@@ -6857,8 +6876,9 @@ def _thumbtack_enrich_lead(db, lead_id: int, fields: dict) -> None:
             )
         db.commit()
         print(
-            f"[thumbtack] enriched lead {lead_id} via {source}: "
-            f"email={'yes' if new_email else 'no'} phone={'yes' if new_phone else 'no'}",
+            f"[thumbtack] enriched lead {lead_id}: name={'yes' if new_name else 'no'} "
+            f"email={'yes' if new_email else 'no'} phone={'yes' if new_phone else 'no'} "
+            f"(owner_of_record={'yes' if owner_name else 'no'}, contact_source={source or 'none'})",
             flush=True,
         )
     except Exception as exc:
