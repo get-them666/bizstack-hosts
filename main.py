@@ -1050,6 +1050,33 @@ async def lifecycle(app: FastAPI):
                 );
                 """)
                 cur.execute("""
+                CREATE TABLE IF NOT EXISTS subscriptions (
+                    id SERIAL PRIMARY KEY,
+                    vendor VARCHAR(120) NOT NULL,
+                    account_email VARCHAR(255) NOT NULL DEFAULT '',
+                    product VARCHAR(255) NOT NULL DEFAULT '',
+                    plan_type VARCHAR(40) DEFAULT 'unknown',
+                    amount NUMERIC(12,2),
+                    currency VARCHAR(10) DEFAULT 'USD',
+                    last_charge_date DATE,
+                    renewal_date DATE,
+                    payment_method VARCHAR(60) NOT NULL DEFAULT '',
+                    cancel_url TEXT,
+                    status VARCHAR(30) DEFAULT 'active',
+                    cancel_safety VARCHAR(40) DEFAULT 'UNKNOWN PLAN',
+                    notes TEXT,
+                    source VARCHAR(40) DEFAULT 'ledger',
+                    synced_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
+                    updated_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
+                    UNIQUE (vendor, account_email, product)
+                );
+                """)
+                cur.execute("""
+                CREATE INDEX IF NOT EXISTS idx_subscriptions_renewal
+                ON subscriptions (renewal_date)
+                WHERE renewal_date IS NOT NULL;
+                """)
+                cur.execute("""
                 CREATE TABLE IF NOT EXISTS payments (
                     id SERIAL PRIMARY KEY,
                     booking_id INTEGER NOT NULL UNIQUE REFERENCES calendar_events(id),
@@ -6488,6 +6515,146 @@ async def save_security_settings(request: Request, db=Depends(get_db)):
     else:
         _del_setting(db, "auto_dispatch_worker_id")
     return RedirectResponse(url="/settings?saved=1", status_code=status.HTTP_303_SEE_OTHER)
+
+
+@app.post("/api/subscriptions/ingest")
+async def subscriptions_ingest(request: Request, db=Depends(get_db)):
+    body_bytes = await request.body()
+    secret = (
+        os.getenv("SUBSCRIPTIONS_WEBHOOK_SECRET", "")
+        or _get_setting(db, "subscriptions_webhook_secret")
+        or ""
+    ).strip()
+    if not secret:
+        return JSONResponse(
+            {"status": "error", "message": "ingest secret not configured"}, status_code=503
+        )
+    auth_header = (request.headers.get("authorization", "") or "").strip()
+    provided = request.headers.get("x-subscriptions-secret") or request.headers.get(
+        "x-webhook-secret"
+    )
+    if not provided and auth_header.lower().startswith("bearer "):
+        provided = auth_header[7:].strip()
+    if not provided or not hmac.compare_digest(provided, secret):
+        return JSONResponse({"status": "error", "message": "invalid secret"}, status_code=403)
+    try:
+        payload = json.loads(body_bytes.decode("utf-8"))
+    except Exception:
+        return JSONResponse({"status": "error", "message": "invalid json"}, status_code=400)
+
+    if isinstance(payload, dict):
+        items = payload.get("subscriptions")
+    else:
+        items = payload
+    if not isinstance(items, list):
+        return JSONResponse(
+            {"status": "error", "message": "expected a list of subscriptions"}, status_code=400
+        )
+
+    upserted = 0
+    skipped = 0
+    with db.cursor() as cur:
+        for item in items:
+            if not isinstance(item, dict):
+                skipped += 1
+                continue
+            vendor = str(item.get("vendor") or "").strip()
+            if not vendor:
+                skipped += 1
+                continue
+            account_email = str(item.get("account_email") or "").strip()[:255]
+            product = str(item.get("product") or "").strip()[:255]
+            amount = item.get("amount")
+            try:
+                amount_val = float(amount) if amount not in (None, "") else None
+            except (TypeError, ValueError):
+                amount_val = None
+            cur.execute(
+                """
+                INSERT INTO subscriptions (
+                    vendor, account_email, product, plan_type, amount, currency,
+                    last_charge_date, renewal_date, payment_method, cancel_url,
+                    status, cancel_safety, notes, source, updated_at
+                ) VALUES (
+                    %s, %s, %s, %s, %s, %s,
+                    %s::date, %s::date, %s, %s,
+                    %s, %s, %s, %s, NOW()
+                )
+                ON CONFLICT (vendor, account_email, product) DO UPDATE SET
+                    plan_type = EXCLUDED.plan_type,
+                    amount = EXCLUDED.amount,
+                    currency = EXCLUDED.currency,
+                    last_charge_date = EXCLUDED.last_charge_date,
+                    renewal_date = EXCLUDED.renewal_date,
+                    payment_method = EXCLUDED.payment_method,
+                    cancel_url = EXCLUDED.cancel_url,
+                    status = EXCLUDED.status,
+                    cancel_safety = EXCLUDED.cancel_safety,
+                    notes = EXCLUDED.notes,
+                    source = EXCLUDED.source,
+                    synced_at = NOW(),
+                    updated_at = NOW();
+                """,
+                (
+                    vendor[:120],
+                    account_email,
+                    product,
+                    str(item.get("plan_type") or "unknown")[:40],
+                    amount_val,
+                    str(item.get("currency") or "USD")[:10],
+                    item.get("last_charge_date") or None,
+                    item.get("renewal_date") or None,
+                    str(item.get("payment_method") or "")[:60],
+                    str(item.get("cancel_url") or "") or None,
+                    str(item.get("status") or "active")[:30],
+                    str(item.get("cancel_safety") or "UNKNOWN PLAN")[:40],
+                    str(item.get("notes") or "") or None,
+                    str(item.get("source") or "ledger")[:40],
+                ),
+            )
+            upserted += 1
+        db.commit()
+    print(
+        f"[subscriptions-ingest] upserted={upserted} skipped={skipped}",
+        flush=True,
+    )
+    return {"status": "success", "upserted": upserted, "skipped": skipped}
+
+
+@app.post("/api/subscriptions/due")
+async def subscriptions_due(request: Request, db=Depends(get_db)):
+    is_authed, _ = require_auth(request)
+    if not is_authed:
+        return JSONResponse({"status": "error", "message": "Not authorized"}, status_code=401)
+    try:
+        days = int(request.query_params.get("days", "14"))
+    except ValueError:
+        days = 14
+    with db.cursor() as cur:
+        cur.execute(
+            """
+            SELECT vendor, account_email, product, plan_type, amount, renewal_date,
+                   cancel_safety, cancel_url,
+                   (renewal_date - CURRENT_DATE) AS days_until
+            FROM subscriptions
+            WHERE renewal_date IS NOT NULL
+              AND renewal_date - CURRENT_DATE <= %s
+              AND lower(coalesce(status, 'active')) NOT IN ('cancelled', 'canceled', 'closed')
+            ORDER BY renewal_date ASC
+            LIMIT 200;
+            """,
+            (days,),
+        )
+        rows = cur.fetchall()
+        cur.execute(
+            """
+            SELECT count(*) AS n FROM subscriptions
+            WHERE renewal_date IS NULL
+              AND lower(coalesce(status, 'active')) NOT IN ('cancelled', 'canceled', 'closed');
+            """
+        )
+        undated = (cur.fetchone() or {}).get("n", 0)
+    return {"status": "success", "due": rows, "undated": undated, "days": days}
 
 
 @app.post("/api/channels/sync")
