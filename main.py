@@ -6885,6 +6885,111 @@ def _thumbtack_enrich_lead(db, lead_id: int, fields: dict) -> None:
         print(f"[thumbtack] enrichment writeback failed for lead {lead_id}: {exc}", flush=True)
 
 
+@app.post("/api/leads/ingest")
+async def leads_ingest(request: Request, db=Depends(get_db)):
+    """Accept leads from the local Thumbtack autopilot.
+
+    Thumbtack's own webhook never delivered anything here: zero arrivals in
+    production logs. The notifications reach the mailbox instead, and most of
+    them carry no link at all, so the detail cannot be followed out of the
+    email. The autopilot reads the mailbox and pushes what it finds, which does
+    not depend on Thumbtack cooperating with a webhook.
+
+    Fails closed with 503 when the secret is unset, for the same reason the
+    subscriptions ingest does: this is a write endpoint on a public domain and
+    the Hospitable route's skip-verify-when-unset default would be an open
+    row-injection hole.
+
+    Dedupe is on lead_source_seen (source, external_id), the same key the
+    public-source ingest uses, so a re-push updates rather than duplicates.
+    """
+    secret = (
+        os.getenv("LEADS_INGEST_SECRET", "") or _get_setting(db, "leads_ingest_secret") or ""
+    ).strip()
+    if not secret:
+        return JSONResponse(
+            {"status": "error", "message": "ingest secret not configured"}, status_code=503
+        )
+    provided = request.headers.get("x-leads-secret") or ""
+    auth_header = (request.headers.get("authorization", "") or "").strip()
+    if not provided and auth_header.lower().startswith("bearer "):
+        provided = auth_header[7:].strip()
+    if not provided or not hmac.compare_digest(provided, secret):
+        return JSONResponse({"status": "error", "message": "invalid secret"}, status_code=403)
+    try:
+        payload = json.loads((await request.body()).decode("utf-8"))
+    except Exception:
+        return JSONResponse({"status": "error", "message": "invalid json"}, status_code=400)
+    items = payload.get("leads") if isinstance(payload, dict) else payload
+    if not isinstance(items, list):
+        return JSONResponse(
+            {"status": "error", "message": "expected a list of leads"}, status_code=400
+        )
+
+    created = updated = skipped = 0
+    with db.cursor() as cur:
+        for item in items:
+            if not isinstance(item, dict):
+                skipped += 1
+                continue
+            vendor = str(item.get("vendor") or "Thumbtack").strip()[:100]
+            ext = str(item.get("external_id") or "").strip()
+            if not vendor or not ext:
+                skipped += 1
+                continue
+            cur.execute(
+                "SELECT lead_id FROM lead_source_seen WHERE source = %s AND external_id = %s;",
+                (vendor, ext),
+            )
+            seen = cur.fetchone()
+            name = str(item.get("name") or "Thumbtack job").strip()[:250]
+            email = str(item.get("email") or "").strip() or f"{vendor.lower()}-{ext[:32]}@lead.local"
+            address = str(item.get("address") or "").strip()[:255]
+            zipc = str(item.get("zip") or "").strip()[:10]
+            if not zipc:
+                zmatch = _re.findall(r"\b\d{5}(?:-\d{4})?\b", address)
+                zipc = zmatch[-1][:5] if zmatch else ""
+            service = str(item.get("service") or "").strip()[:120]
+            description = str(item.get("description") or "").strip()[:2000]
+            phone = str(item.get("phone") or "").strip()[:50]
+            company = str(item.get("company") or "broom").strip().lower()
+            if company not in auto_reply.COMPANIES:
+                company = next(iter(auto_reply.COMPANIES))
+            if seen:
+                lead_id = seen.get("lead_id")
+                if lead_id:
+                    cur.execute(
+                        "UPDATE leads SET name = COALESCE(NULLIF(%s,''), name), "
+                        "address = COALESCE(NULLIF(%s,''), address), "
+                        "description = COALESCE(NULLIF(%s,''), description), "
+                        "phone = CASE WHEN phone IS NULL OR phone = '' THEN %s ELSE phone END, "
+                        "zip = COALESCE(NULLIF(%s,''), zip) WHERE id = %s;",
+                        (name, address, description, phone, zipc, lead_id),
+                    )
+                    updated += 1
+                    continue
+            cur.execute(
+                "INSERT INTO leads (name, email, phone, listing_url, status, source, zip, "
+                "address, description, project_type, company, campaign) "
+                "VALUES (%s, %s, %s, %s, 'new', %s, %s, %s, %s, %s, %s, %s) RETURNING id;",
+                (
+                    name, email[:255], phone, str(item.get("url") or "")[:255],
+                    vendor, zipc, address, description, service, company,
+                    str(item.get("campaign") or "thumbtack-sync")[:100],
+                ),
+            )
+            lead_id = cur.fetchone()["id"]
+            cur.execute(
+                "INSERT INTO lead_source_seen (source, external_id, lead_id) VALUES (%s, %s, %s) "
+                "ON CONFLICT (source, external_id) DO NOTHING;",
+                (vendor, ext, lead_id),
+            )
+            created += 1
+        db.commit()
+    print(f"[leads-ingest] created={created} updated={updated} skipped={skipped}", flush=True)
+    return {"status": "success", "created": created, "updated": updated, "skipped": skipped}
+
+
 @app.post("/api/channels/thumbtack/webhook")
 async def thumbtack_webhook(request: Request, db=Depends(get_db), background_tasks: BackgroundTasks = None):
     auth = _thumbtack_basic_ok(request, db)
