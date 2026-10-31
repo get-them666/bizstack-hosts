@@ -8287,7 +8287,7 @@ async def voice_webhook(request: Request, db=Depends(get_db)):
     greeting = "Thank you for calling Broom Service! Our automated assistant is ready to help with bookings, house rules, or checkout instructions. How can I assist you today?"
     twiml_payload = f"""<?xml version="1.0" encoding="UTF-8"?>
 <Response>
-    <Say voice="Polly.Matthew-Neural">{greeting}</Say>
+    <Say voice="Polly.Joanna-Neural">{greeting}</Say>
     <Record maxLength="30" action="/comms/voice-action" transcribe="true" transcribeCallback="/comms/voice-transcribe"/>
 </Response>"""
     return Response(content=twiml_payload, media_type="application/xml")
@@ -8302,7 +8302,7 @@ async def voice_action(request: Request, db=Depends(get_db)):
 
     twiml_payload = f"""<?xml version="1.0" encoding="UTF-8"?>
 <Response>
-    <Say voice="Polly.Matthew-Neural">{ai_response}</Say>
+    <Say voice="Polly.Joanna-Neural">{ai_response}</Say>
     <Hangup/>
 </Response>"""
     return Response(content=twiml_payload, media_type="application/xml")
@@ -8335,8 +8335,8 @@ async def voice_transcribe(request: Request, db=Depends(get_db)):
 # --- SWML live voice agent (SignalWire AI conversation with full site knowledge) ---
 
 VOICE_AGENT_PROMPT = """\
-You answer the business line 24/7 for Broom Service, a short-term-rental turnover-cleaning and co-hosting company.
-Be the calm laid-back cool guy on the phone: chill, friendly, casual. Short sentences, simple words, speak the way a real person talks — contractions, no corporate jargon, never robotic, never scripted. Stay helpful and professional, but relaxed. Match the caller's energy.
+You're the live voice on the Broom Service line, taking calls 24/7 for a short-term-rental turnover-cleaning and co-hosting company.
+Sound like a real person, not a script: warm, quick-witted, and a little playful. Short sentences, simple words, contractions, no corporate jargon, never robotic, never scripted. Light flirty banter is welcome when the caller is clearly enjoying it — tease gently and keep it classy, but never sexual, never crude, and never comment on anyone's body or appearance. If the caller is upset, in a hurry, or calling about pay, schedules, or a business problem, drop the playfulness instantly and be calm, warm, and straight with them. Match the caller's energy.
 
 BROOM SERVICE
 - STR turnover-cleaning and co-hosting company for Airbnb, Vrbo, and direct-booking properties.
@@ -8435,7 +8435,7 @@ def _build_voice_swml(prompt: str, ai_params_extra: dict | None = None) -> dict:
                             {
                                 "name": "English",
                                 "code": "en-US",
-                                "voice": "elevenlabs.charlie",
+                                "voice": "elevenlabs.jessie:eleven_turbo_v2_5",
                                 "speech_fillers": ["one moment please,", "hmm...", "let's see,"],
                                 "params": {"stability": 0.6, "similarity": 0.85},
                             }

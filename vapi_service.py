@@ -17,13 +17,41 @@ import urllib.request
 
 API_BASE = "https://api.vapi.ai"
 
+FIRST_MESSAGE = "Hey there, thanks for reaching out — what can I do for you?"
+
 
 class VapiService:
     def __init__(self, default_base: str = "https://bizstackperks.com"):
         self._default_base = default_base
         self._assistant_id = None
         self._phone_id = None
+        self._voice_synced = False
         self._lock = threading.Lock()
+
+    @staticmethod
+    def _voice() -> dict:
+        """Warm, expressive female voice. Override with VAPI_VOICE_ID if desired."""
+        return {
+            "provider": "11labs",
+            "model": os.getenv("VAPI_VOICE_MODEL", "eleven_turbo_v2_5"),
+            "voiceId": os.getenv("VAPI_VOICE_ID", "jessica"),
+            "stability": 0.45,
+            "similarityBoost": 0.8,
+            "useSpeakerBoost": True,
+        }
+
+    def _sync_voice(self, assistant_id: str) -> None:
+        """Push the current voice onto an existing assistant (creation sets it only once)."""
+        if self._voice_synced:
+            return
+        try:
+            self._request("PATCH", f"/assistant/{assistant_id}", {
+                "voice": self._voice(),
+                "firstMessage": FIRST_MESSAGE,
+            })
+            self._voice_synced = True
+        except Exception as exc:
+            print(f"⚠️[vapi] could not update assistant voice: {exc}", flush=True)
 
     def is_configured(self) -> bool:
         return bool(os.getenv("VAPI_API_KEY"))
@@ -48,17 +76,22 @@ class VapiService:
     def _ensure_assistant(self) -> str:
         pinned = os.getenv("VAPI_ASSISTANT_ID", "") or os.getenv("VAPI_ASSISTANT_ID")
         if pinned and pinned.strip():
-            return pinned.strip()
+            assistant_id = pinned.strip()
+            self._sync_voice(assistant_id)
+            return assistant_id
         if self._assistant_id:
+            self._sync_voice(self._assistant_id)
             return self._assistant_id
         with self._lock:
             if self._assistant_id:
+                self._sync_voice(self._assistant_id)
                 return self._assistant_id
             existing = self._request("GET", "/assistant")
             if isinstance(existing, list):
                 for a in existing:
                     if (a.get("name") or "").startswith("bizstack-voice"):
                         self._assistant_id = a["id"]
+                        self._sync_voice(a["id"])
                         return a["id"]
             created = self._request("POST", "/assistant", {
                 "name": "bizstack-voice",
@@ -67,16 +100,11 @@ class VapiService:
                     "url": f"{self._app_base()}/vapi/llm",
                     "model": "voice-agent",
                 },
-                "firstMessage": "Hey, thanks for reaching out — how can I help?",
-                "voice": {
-                    "provider": "11labs",
-                    "model": "eleven_turbo_v2_5",
-                    "voiceId": "ryan",
-                    "stability": 0.5,
-                    "similarityBoost": 0.75,
-                },
+                "firstMessage": FIRST_MESSAGE,
+                "voice": self._voice(),
             })
             self._assistant_id = created["id"]
+            self._voice_synced = True
             return created["id"]
 
     def _ensure_phone(self, assistant_id: str) -> str:
