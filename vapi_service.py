@@ -34,7 +34,7 @@ class VapiService:
         return {
             "provider": "11labs",
             "model": os.getenv("VAPI_VOICE_MODEL", "eleven_turbo_v2_5"),
-            "voiceId": os.getenv("VAPI_VOICE_ID", "jessica"),
+            "voiceId": os.getenv("VAPI_VOICE_ID", "cgSgspJ2msm6clMCkdW9"),  # Jessica
             "stability": 0.45,
             "similarityBoost": 0.8,
             "useSpeakerBoost": True,
