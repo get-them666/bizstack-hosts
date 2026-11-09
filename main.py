@@ -2251,6 +2251,38 @@ async def google_revoke_access(request: Request, db=Depends(get_db)):
 
 # --- LEAD CAPTURE (LANDING PAGE FORM) ---
 
+@app.post("/api/webhooks/tidy/{token}")
+async def tidy_webhook_receiver(token: str, request: Request, db=Depends(get_db)):
+    """Tidy job events (scheduled, in_progress, completed, cancelled, failed).
+
+    The path token IS the authentication. Tidy's docs say the endpoint receives
+    unauthenticated POSTs -- there is no signature to verify -- so an
+    unguessable URL is the only thing standing between this table and anyone on
+    the internet. It fails closed when TIDY_WEBHOOK_TOKEN is unset.
+
+    Answers 200 even when the row cannot be stored: Tidy retries a non-2xx for
+    about a week, and a malformed payload is not something a retry will fix.
+    """
+    import tidy_webhook
+
+    if not tidy_webhook.token_ok(token):
+        raise HTTPException(status_code=404, detail="Not found")
+    raw = await request.body()
+    try:
+        payload = json.loads(raw or b"{}")
+    except ValueError:
+        return JSONResponse({"ok": True, "stored": False, "why": "not json"})
+    if not isinstance(payload, dict):
+        return JSONResponse({"ok": True, "stored": False, "why": "not an object"})
+    try:
+        result = tidy_webhook.record(db, payload)
+    except Exception as exc:
+        print(f"[tidy-webhook] store failed: {exc}", flush=True)
+        return JSONResponse({"ok": True, "stored": False})
+    print(f"[tidy-webhook] {result}", flush=True)
+    return JSONResponse(result)
+
+
 @app.post("/submit-lead")
 async def submit_lead(
     name: str = Form(""),
