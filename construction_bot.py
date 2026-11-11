@@ -123,12 +123,25 @@ def build_tool_handlers(db, stripe_svc):
             cfg = documents_service.smtp_config_from_env()
             if not documents_service.smtp_configured(cfg):
                 return {"ok": False, "error": "SMTP not configured."}
-            auto_reply.run_coro(documents_service.send_email(cfg, to, subject, body))
+            delivered = auto_reply.run_coro(documents_service.send_email(cfg, to, subject, body))
+            if delivered is not True:
+                # A False result means the transport gave up (quota, dead token,
+                # no transport). Never log an outbound that did not leave.
+                return {"ok": False, "error": "send failed"}
+            lead_id = None
             with db.cursor() as cur:
                 cur.execute(
-                    "INSERT INTO comms_logs (direction, channel, sender, recipient, message_body) "
-                    "VALUES ('outbound', 'email', 'system', %s, %s);",
-                    (to, body),
+                    "SELECT id FROM leads WHERE LOWER(email) = LOWER(%s) AND company = 'construction' "
+                    "ORDER BY created_at DESC LIMIT 1;",
+                    (to,),
+                )
+                row = cur.fetchone()
+                if row:
+                    lead_id = row["id"]
+                cur.execute(
+                    "INSERT INTO comms_logs (direction, channel, sender, recipient, message_body, lead_id) "
+                    "VALUES ('outbound', 'email', 'system', %s, %s, %s);",
+                    (to, body, lead_id),
                 )
                 db.commit()
             return {"ok": True, "sent_to": to}

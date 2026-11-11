@@ -228,11 +228,18 @@ def _send_email(to: str, subject: str, body: str) -> bool:
         print("📧[emailbot] SMTP not configured — cannot send")
         return False
     try:
-        asyncio.run(documents_service.send_email(cfg, to, subject, body))
-        return True
+        delivered = asyncio.run(documents_service.send_email(cfg, to, subject, body))
     except Exception as e:
         print(f"📧[emailbot] send failure to {to}: {e}")
         return False
+    if delivered is not True:
+        # send_email reports quota exhaustion / dead tokens / no transport by
+        # returning False instead of raising. Treating that as success logs an
+        # outbound message that never left and marks it processed, so the
+        # customer is never retried and never hears from us.
+        print(f"📧[emailbot] not delivered to {to} (transport returned {delivered!r})")
+        return False
+    return True
 
 
 def _mark_seen(M, num) -> None:

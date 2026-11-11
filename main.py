@@ -518,10 +518,33 @@ def build_tool_handlers(db, stripe_svc):
             return {"ok": False, "error": "SMTP email is not configured."}
         try:
             import asyncio
-            asyncio.run(documents_service.send_email(cfg, to, subject, body))
-            return {"ok": True, "to": to, "subject": subject}
+            delivered = asyncio.run(documents_service.send_email(cfg, to, subject, body))
         except Exception as e:
             return {"ok": False, "error": f"Email send failed: {e}"}
+        if delivered is not True:
+            # send_email signals quota exhaustion, a dead token or a missing
+            # transport by returning False. Claiming success here would log an
+            # outbound message that never left the building.
+            return {"ok": False, "error": "send failed"}
+        try:
+            with db.cursor() as cur:
+                cur.execute(
+                    "SELECT id FROM leads WHERE LOWER(email) = LOWER(%s) ORDER BY created_at DESC LIMIT 1;",
+                    (to,),
+                )
+                row = cur.fetchone()
+                lead_id = row["id"] if row else None
+                cur.execute(
+                    "INSERT INTO comms_logs (direction, channel, sender, recipient, message_body, lead_id) "
+                    "VALUES ('outbound', 'email', 'system', %s, %s, %s);",
+                    (to, body, lead_id),
+                )
+                db.commit()
+        except Exception as e:
+            # The mail already left; a bookkeeping failure must not report the
+            # send as failed or the agent will retry and double-send.
+            print(f"⚠️ outbound email log failed: {e}", flush=True)
+        return {"ok": True, "to": to, "subject": subject}
 
     def make_outbound_call(to: str, notes: str = ""):
         digits = "".join(ch for ch in str(to or "") if ch.isdigit())
@@ -5785,6 +5808,16 @@ async def messages_roster(request: Request, db=Depends(get_db)):
             roster.append({"role": "host", "id": h["id"], "name": h["name"], "company": h.get("company") or "broom"})
     return JSONResponse(content={"ok": True, "roster": roster})
 
+# Direct-message recipient roles -> (table, display-name column). The request's
+# to_role is only ever used as a key into this table; the SQL is never built
+# from the raw field (that was a SQL-injection hole).
+_MESSAGE_RECIPIENT_TABLES = {
+    "admin": None,  # pseudo-role: the office account, no per-id row lookup
+    "worker": ("workers", "name"),
+    "crew": ("crew", "name"),
+    "host": ("hosts", "name"),
+}
+
 @app.post("/api/messages", response_class=JSONResponse)
 async def messages_send(request: Request, body: str = Form(...), audience: str = Form("office"),
                         kind: str = Form("dm"), to_role: str = Form(""), to_id: str = Form(""),
@@ -5808,14 +5841,20 @@ async def messages_send(request: Request, body: str = Form(...), audience: str =
     recipient_role = None
     recipient_id = None
     if kind == "dm" and to_role:
+        if to_role not in _MESSAGE_RECIPIENT_TABLES:
+            raise HTTPException(status_code=400, detail="Unknown recipient role")
         if to_role == "admin":
             recipient_role, recipient_name = "admin", "Office"
         else:
             recipient_id = int(to_id) if (to_id or "").isdigit() else None
             if recipient_id is not None:
                 recipient_role = to_role
+                table, name_column = _MESSAGE_RECIPIENT_TABLES[to_role]
                 with db.cursor() as cur:
-                    cur.execute(f"SELECT name FROM {to_role + 's'} WHERE id = %s LIMIT 1;", (recipient_id,))
+                    cur.execute(
+                        f"SELECT {name_column} FROM {table} WHERE id = %s LIMIT 1;",
+                        (recipient_id,),
+                    )
                     row = cur.fetchone()
                     recipient_name = row["name"] if row else None
     author_company = actor.get("company")
