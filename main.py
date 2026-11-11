@@ -4079,7 +4079,18 @@ async def read_host_password_setup(request: Request):
     return templates.TemplateResponse(request=request, name="host_password_setup.html", context={"error": error, "success": success})
 
 @app.post("/api/host/auth/setup-password")
-async def host_setup_password(email: str = Form(...), password: str = Form(...), password_confirm: str = Form(...), db=Depends(get_db)):
+async def host_setup_password(request: Request, email: str = Form(...), password: str = Form(...),
+                              password_confirm: str = Form(...), current_password: str = Form(""),
+                              db=Depends(get_db)):
+    """Change an EXISTING host password; admins may also set a new one.
+
+    This endpoint used to accept only an email address and a new password, with
+    no authentication of any kind. Anyone who knew an active host's email could
+    overwrite their password and sign in -- full account takeover of bookings,
+    property records and payouts. Setting a password now requires proof you are
+    that host (the current password) or an admin session. An account with no
+    password yet is set up by a manager, who already generates one.
+    """
     if password != password_confirm:
         return RedirectResponse(url="/host-password-setup?error=Passwords+do+not+match", status_code=status.HTTP_303_SEE_OTHER)
     if len(password) < 8:
@@ -4087,12 +4098,25 @@ async def host_setup_password(email: str = Form(...), password: str = Form(...),
 
     email = email.strip().lower()
     with db.cursor() as cur:
-        cur.execute("SELECT id, name, status FROM hosts WHERE email ILIKE %s;", (email,))
+        cur.execute("SELECT id, name, status, password_hash FROM hosts WHERE email ILIKE %s;", (email,))
         host = cur.fetchone()
     if not host:
         return RedirectResponse(url="/host-password-setup?error=No+account+found+for+that+email.+Contact+your+manager.", status_code=status.HTTP_303_SEE_OTHER)
     if host["status"] != "active":
         return RedirectResponse(url="/host-password-setup?error=Account+not+active.+Contact+your+manager.", status_code=status.HTTP_303_SEE_OTHER)
+
+    actor = current_actor(request)
+    is_admin = bool(actor and actor.get("role") == "admin")
+    if not is_admin:
+        existing = str(host.get("password_hash") or "")
+        if not existing:
+            return RedirectResponse(
+                url="/host-password-setup?error=This+account+has+no+password+yet.+Ask+your+manager+to+set+it.",
+                status_code=status.HTTP_303_SEE_OTHER)
+        if not current_password or _hash_password(current_password) != existing:
+            return RedirectResponse(
+                url="/host-password-setup?error=Enter+your+current+password+to+change+it.",
+                status_code=status.HTTP_303_SEE_OTHER)
 
     with db.cursor() as cur:
         cur.execute("UPDATE hosts SET password_hash = %s WHERE id = %s;", (_hash_password(password), host["id"]))
