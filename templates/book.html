@@ -18,8 +18,7 @@
     <link rel="canonical" href="{{ request.base_url }}book">
     <script src="https://cdn.tailwindcss.com"></script>
     <script src="https://cdn.jsdelivr.net/npm/@tailwindcss/forms@0.5.7/src/index.min.js"></script>
-    <style>body { font-family: 'Inter', ui-sans-serif, system-ui, sans-serif; }</style>
-    {{ site_theme_state().css | safe }}
+    <style>body { font-family: 'Inter', ui-sans-serif, system-ui, sans-serif; }</style>    {{ site_theme_state().css | safe }}
 </head>
 <body class="bg-slate-50 min-h-screen">
     <header class="bg-white/70 backdrop-blur-xl border-b border-slate-200/70 sticky top-0 z-20">
@@ -28,8 +27,7 @@
                 <span class="flex h-8 w-8 items-center justify-center rounded-xl bg-gradient-to-br from-indigo-500 to-violet-600 text-sm shadow-md shadow-indigo-500/30 ring-1 ring-white/40">⚡</span>
                 <span>Broom <span class="bg-gradient-to-r from-indigo-600 to-violet-600 bg-clip-text text-transparent">Service</span></span>
             </a>
-            <a href="/" class="text-sm font-semibold text-indigo-600 hover:text-indigo-700">← Back to Home</a>
-        </div>
+            <a href="/" class="text-sm font-semibold text-indigo-600 hover:text-indigo-700">← Back to Home</a>        </div>
     </header>
 
     <main class="max-w-2xl mx-auto px-4 py-12">
@@ -44,7 +42,7 @@
         <div class="mt-6 rounded-2xl bg-emerald-50 border border-emerald-200 p-6">
             <p class="text-sm font-bold text-emerald-800">Booking scheduled — complete payment</p>
             <p class="mt-1 text-sm text-emerald-700">Your {{ service_name }} is booked for {{ booking_date }} at {{ booking_time }}. Finish with secure checkout:</p>
-            <a href="{{ payment_link }}" target="_blank" class="mt-4 inline-block px-5 py-3 text-sm font-bold text-white bg-emerald-600 hover:bg-emerald-700 rounded-xl">Pay ${{ amount_usd }} → Checkout</a>
+            <a href="{{ payment_link }}" target="_blank" class="mt-4 inline-block px-5 py-3 text-sm font-bold text-white bg-emerald-600 hover:bg-emerald-700 rounded-2xl shadow-lg shadow-emerald-200 transition-all">Pay ${{ amount_usd }} → Checkout</a>
             <p class="mt-3 text-xs text-emerald-600">Guest-funded: this fee goes to your crew's turnover service. We'll confirm by phone/text once paid.</p>
         </div>
         {% endif %}
@@ -87,8 +85,8 @@
                 <label class="block text-xs font-semibold text-slate-700 uppercase tracking-wider mb-1">Property address <span class="font-normal normal-case text-slate-400">(optional, for dispatch)</span></label>
                 <input name="job_address" placeholder="Street, city" class="w-full rounded-xl border-slate-300 text-sm focus:ring-indigo-500 focus:border-indigo-500" value="{{ job_address or '' }}">
             </div>
-            <button type="submit" class="w-full px-5 py-3 text-sm font-bold text-white bg-indigo-600 hover:bg-indigo-700 rounded-xl">Book & Get Payment Link</button>
-            <p class="text-xs text-slate-400 text-center">Need help? Call or text our AI assistant anytime: <a href="tel:+17579087121" class="text-indigo-600 font-semibold">(757) 908-7121</a></p>
+            <button type="submit" class="w-full px-5 py-3 text-sm font-bold text-white bg-indigo-600 hover:bg-indigo-700 rounded-2xl shadow-lg shadow-indigo-200 transition-all">Book & Get Payment Link</button>
+            <p class="text-xs text-slate-400 text-center">Need help? Call or text our AI assistant anytime: <a href="tel:+17579087121" class="text-indigo-600 font-semibold">(757) 908-7121</a> · <a href="sms:+17579087121?body=Hi%20Broom%20Service%2C%20I%27d%20like%20to%20book%20a%20cleaning." class="text-indigo-600 font-semibold">Text</a></p>
         </form>
 
         {% if vision_quote_on %}
@@ -110,7 +108,7 @@
             </div>
 
             <button id="pq-go" type="button"
-                    class="mt-4 px-5 py-3 text-sm font-bold text-white bg-indigo-600 hover:bg-indigo-700 rounded-xl disabled:opacity-50 disabled:cursor-not-allowed">
+                    class="mt-4 px-5 py-3 text-sm font-bold text-white bg-indigo-600 hover:bg-indigo-700 rounded-2xl shadow-lg shadow-indigo-200 transition-all disabled:opacity-50 disabled:cursor-not-allowed">
                 Get my ballpark
             </button>
 
@@ -163,7 +161,7 @@
         if (res.status === 429) { say('Too many attempts from this connection. Try again in a few minutes.', 'text-amber-700'); return; }
         var d = res.body || {};
         if (!d.available) {
-          say('We couldn’t read that one clearly — try a brighter, wider shot of the whole room, or <a href="tel:+17579087121" class="font-semibold text-indigo-600">call us</a> and we’ll quote it by phone.', 'text-slate-600');
+          say('We couldn\'t read that one clearly — try a brighter, wider shot of the whole room, or <a href="tel:+17579087121" class="font-semibold text-indigo-600">call us</a>/<a href="sms:+17579087121?body=Hi%20Broom%20Service%2C%20I%27d%20like%20to%20book%20a%20cleaning." class="font-semibold text-indigo-600">text us</a> and we\'ll quote it by phone.', 'text-slate-600');
           return;
         }
         var q = d.quote || {}, sc = d.scope || {}, html = '';
@@ -178,7 +176,7 @@
           if (e.assumed_sqft) html += '<p class="mt-1 text-xs text-amber-700">Based on a typical home size. Add square feet above for a tighter range.</p>';
           if (e.notes && e.notes.length) html += '<p class="mt-1 text-xs text-slate-500">' + e.notes.map(esc).join(' · ') + '</p>';
         } else {
-          say('We spotted ' + esc(sc.room) + ' but couldn’t price it from one photo. <a href="tel:+17579087121" class="font-semibold text-indigo-600">Call us</a> for a quote.', 'text-slate-600');
+          say('We spotted ' + esc(sc.room) + ' but couldn\'t price it from one photo. <a href="tel:+17579087121" class="font-semibold text-indigo-600">Call us</a>/<a href="sms:+17579087121?body=Hi%20Broom%20Service%2C%20I%27d%20like%20to%20book%20a%20cleaning." class="font-semibold text-indigo-600">text us</a> for a quote.', 'text-slate-600');
           return;
         }
 
@@ -189,7 +187,7 @@
                 '<a href="#top" onclick="document.getElementById(\'book-form\')?.scrollIntoView({behavior:\'smooth\'});return false;" class="mt-3 inline-block text-sm font-semibold text-indigo-600">Ready to book it? ↑</a>';
         say(html, '');
       })
-      .catch(function () { say('Something went wrong. Try again, or call us at <a href="tel:+17579087121" class="font-semibold text-indigo-600">(757) 908-7121</a>.', 'text-amber-700'); })
+      .catch(function () { say('Something went wrong. Try again, or call us at <a href="tel:+17579087121" class="font-semibold text-indigo-600">(757) 908-7121</a> or <a href="sms:+17579087121?body=Hi%20Broom%20Service%2C%20I%27d%20like%20to%20book%20a%20cleaning." class="font-semibold text-indigo-600">text us</a>.', 'text-amber-700'); })
       .finally(function () { busy = false; go.disabled = false; go.textContent = 'Get my ballpark'; });
   });
 

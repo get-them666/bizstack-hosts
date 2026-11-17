@@ -2594,6 +2594,50 @@ async def public_book_submit(
     except Exception:
         ctx["payment_link"] = ""
         ctx["payment_note"] = "Payment link could not be generated right now — we'll text you a secure checkout link shortly."
+
+    # --- Owner notification email (non-fatal) ---
+    owner_summary = (
+        f"🧼 New booking #{event_id} — {customer_name.strip()}, {phone.strip()}"
+        f"\nService: {service_type}"
+        f"\nDate: {ctx['booking_date']} at {ctx['booking_time']}"
+        f"\nAmount: ${ctx['amount_usd']}"
+        f"\nEmail: {email}"
+    )
+    if job_address.strip():
+        owner_summary += f"\nAddress: {job_address.strip()}"
+    try:
+        cfg = documents_service.smtp_config_from_env()
+        if documents_service.smtp_configured(cfg):
+            await documents_service.send_email(
+                cfg, _company_config("broom")["email"],
+                f"New booking #{event_id} — {customer_name.strip()} · {ctx['booking_date']}",
+                owner_summary,
+            )
+    except Exception as e:
+        print(f"⚠️ booking owner email failed for event {event_id}: {e}", flush=True)
+
+    # --- Customer confirmation email (non-fatal) ---
+    try:
+        cfg = documents_service.smtp_config_from_env()
+        if documents_service.smtp_configured(cfg) and (email or "").strip():
+            customer_body = (
+                f"Thanks, {customer_name.strip()}! Your {service_type} is booked for "
+                f"{ctx['booking_date']} at {ctx['booking_time']}.\n\n"
+                f"Amount: ${ctx['amount_usd']}\n"
+            )
+            if job_address.strip():
+                customer_body += f"Address: {job_address.strip()}\n"
+            if ctx.get("payment_link"):
+                customer_body += f"\nComplete your payment here: {ctx['payment_link']}\n"
+            customer_body += "\nQuestions? Call or text us at (757) 908-7121.\n— Broom Service"
+            await documents_service.send_email(
+                cfg, email.strip(),
+                f"Your Broom Service booking — {ctx['booking_date']} at {ctx['booking_time']}",
+                customer_body,
+            )
+    except Exception as e:
+        print(f"⚠️ booking confirmation email failed for event {event_id} ({email}): {e}", flush=True)
+
     return templates.TemplateResponse(request=request, name="book.html", context=ctx)
 
 # --- HOST LEAD RADAR ---

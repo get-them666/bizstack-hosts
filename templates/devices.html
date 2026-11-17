@@ -30,7 +30,7 @@
                 <p class="mt-2 text-slate-600 max-w-2xl">Smart locks, alarms, lighting and more — connect any device, store the access info, and give your crew what they need to get in.</p>
                 {% endif %}
             </div>
-            <a href="{% if role == 'worker' %}/worker{% else %}/dashboard{% endif %}" class="inline-flex items-center justify-center px-5 py-2.5 text-sm font-semibold text-white bg-indigo-600 hover:bg-indigo-700 rounded-xl transition-all shadow-md shadow-indigo-100 shrink-0">
+            <a href="{% if role == 'worker' %}/worker{% else %}/dashboard{% endif %}" class="inline-flex items-center justify-center px-5 py-2.5 text-sm font-semibold text-white bg-indigo-600 hover:bg-indigo-700 rounded-2xl transition-all shadow-lg shadow-indigo-200 shrink-0">
                 ← Back to {% if role == 'worker' %}My Jobs{% else %}Dashboard{% endif %}
             </a>
         </div>
