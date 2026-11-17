@@ -508,7 +508,7 @@
                         <div class="mt-6 flex-1 space-y-3 text-sm">
                             <div class="flex justify-between items-baseline">
                                 <span class="text-slate-300">Base rate</span>
-                                <span id="calc-base" class="font-semibold tabular-nums">$180</span>
+                                <span id="calc-base" class="font-semibold tabular-nums">$150</span>
                             </div>
                             <div class="flex justify-between items-baseline">
                                 <span class="text-slate-300">Flat add-ons</span>
@@ -891,7 +891,7 @@
                 function recalc() {
                     const b = parseInt(beds.value, 10) || 0;
                     const ba = parseInt(baths.value, 10) || 1;
-                    const base = 80 + (20 * b) + (30 * ba);
+                    const base = 100 + (40 * b) + (50 * ba);
 
                     let flat = 0;
                     calc.querySelectorAll('.calc-addon-check:checked').forEach(function(cb) {
