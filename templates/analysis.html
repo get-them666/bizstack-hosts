@@ -22,20 +22,20 @@
 </head>
 <body class="bg-slate-50 text-slate-900 antialiased">
 
-    <header class="sticky top-0 z-50 bg-white/70 backdrop-blur-xl border-b border-slate-200/70 shadow-sm shadow-slate-900/[0.04]">
+    <header class="sticky top-0 z-50 bg-slate-900 border-b border-white/10 shadow-lg shadow-slate-900/[0.12]">
         <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
             <div class="flex items-center justify-between h-16 gap-2">
                 <a href="/" class="flex items-center gap-2.5 group shrink-0">
-                    <span class="flex h-9 w-9 items-center justify-center rounded-xl bg-gradient-to-br from-indigo-500 to-violet-600 text-lg shadow-md shadow-indigo-500/30 ring-1 ring-white/40 transition-transform duration-200 group-hover:scale-105">⚡</span>
+                    <span class="flex h-9 w-9 items-center justify-center rounded-xl bg-gradient-to-br from-indigo-500 to-blue-600 text-lg shadow-md shadow-indigo-500/30 ring-1 ring-white/40 transition-transform duration-200 group-hover:scale-105">⚡</span>
                     <span class="leading-tight">
-                        <span class="block text-[15px] font-extrabold tracking-tight text-slate-900">Broom <span class="bg-gradient-to-r from-indigo-600 to-violet-600 bg-clip-text text-transparent">Service</span></span>
+                        <span class="block text-[15px] font-extrabold tracking-tight text-white">Broom <span class="bg-gradient-to-r from-indigo-400 to-blue-400 bg-clip-text text-transparent">Service</span></span>
                         <span class="hidden sm:block text-[10px] font-semibold uppercase tracking-widest text-slate-400">Short-term rental ops</span>
                     </span>
                 </a>
                 <div class="flex items-center gap-2 shrink-0">
-                    <a href="tel:+17579087121" class="hidden sm:block text-sm font-semibold text-slate-600 hover:text-indigo-600 transition-colors">☎ +1 (757) 908-7121</a>
-                    <a href="sms:+17579087121?body=Hi%20Broom%20Service%2C%20I%27d%20like%20to%20book%20a%20cleaning." class="hidden sm:block text-sm font-semibold text-slate-600 hover:text-indigo-600 transition-colors">✉ Text</a>
-                    <a href="/" class="inline-flex items-center justify-center px-4 py-2 text-sm font-semibold text-white bg-gradient-to-r from-indigo-600 to-violet-600 hover:from-indigo-700 hover:to-violet-700 rounded-2xl transition-all shadow-lg shadow-indigo-200">Back to Site</a>
+                    <a href="tel:+17579087121" class="hidden sm:block text-sm font-semibold text-slate-300 hover:text-white transition-colors">☎ +1 (757) 908-7121</a>
+                    <a href="sms:+17579087121?body=Hi%20Broom%20Service%2C%20I%27d%20like%20to%20book%20a%20cleaning." class="hidden sm:block text-sm font-semibold text-slate-300 hover:text-white transition-colors">✉ Text</a>
+                    <a href="/" class="inline-flex items-center justify-center px-4 py-2 text-sm font-semibold text-white bg-indigo-600 hover:bg-indigo-500 rounded-xl transition-all shadow-md shadow-indigo-500/20">Back to Site</a>
                 </div>
             </div>
         </div>
@@ -46,14 +46,14 @@
         {% if not lead %}
         <div class="bg-white rounded-3xl border border-slate-200 p-12 text-center shadow-xl">
             <p class="text-4xl mb-4">🔎</p>
-            <h1 class="text-2xl font-extrabold">Analysis not found</h1>
+            <h1 class="text-2xl font-black">Analysis not found</h1>
             <p class="mt-2 text-sm text-slate-500">This analysis link doesn't exist or was removed.</p>
-            <a href="/" class="inline-block mt-6 px-6 py-3 text-sm font-bold text-white bg-indigo-600 rounded-2xl shadow-lg shadow-indigo-200">Get Your Free Analysis</a>
+            <a href="/" class="inline-block mt-6 px-6 py-3 text-sm font-bold text-white bg-indigo-600 hover:bg-indigo-500 rounded-xl shadow-md shadow-indigo-500/20">Get Your Free Analysis</a>
         </div>
         {% elif not analysis_ok %}
         <div class="bg-white rounded-3xl border border-slate-200 p-12 text-center shadow-xl">
             <p class="text-4xl mb-4">👋</p>
-            <h1 class="text-2xl font-extrabold">Thanks, {{ lead['name'] }} — your analysis is being prepared</h1>
+            <h1 class="text-2xl font-black">Thanks, {{ lead['name'] }} — your analysis is being prepared</h1>
             <p class="mt-2 text-sm text-slate-500 max-w-xl mx-auto">
                 We received your property details. Our team is pulling the localized market data and
                 will text or email you your full earnings breakdown shortly.
@@ -69,7 +69,7 @@
         <!-- Header -->
         <div>
             <p class="text-xs font-semibold text-indigo-600 uppercase tracking-wider">Free Rental Revenue Analysis</p>
-            <h1 class="text-3xl sm:text-4xl font-extrabold tracking-tight">{{ lead['name'] }}'s Property</h1>
+            <h1 class="text-3xl sm:text-4xl font-black tracking-tight">{{ lead['name'] }}'s Property</h1>
             <p class="mt-2 text-slate-600">{{ lead['listing_url'] }}</p>
         </div>
 
@@ -81,7 +81,7 @@
 
         <!-- Area economy stats -->
         <section>
-            <h2 class="text-2xl font-extrabold mb-6">Your Area, With Real Data</h2>
+            <h2 class="text-2xl font-black mb-6">Your Area, With Real Data</h2>
             <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
                 <div class="bg-white rounded-2xl border border-slate-200 p-6 shadow-sm">
                     <p class="text-xs font-semibold text-slate-400 uppercase tracking-wider">Est. Home Value</p>
@@ -131,7 +131,7 @@
         <section class="bg-gradient-to-br from-slate-900 to-indigo-950 rounded-3xl p-8 sm:p-10 text-white shadow-2xl">
             <div class="text-center mb-8">
                 <p class="text-xs font-bold text-emerald-400 uppercase tracking-widest">Annual Airbnb Earnings</p>
-                <h2 class="text-2xl sm:text-3xl font-extrabold mt-2">Self-Managed vs. With Broom Service Co-Hosting</h2>
+                <h2 class="text-2xl sm:text-3xl font-black mt-2">Self-Managed vs. With Broom Service Co-Hosting</h2>
                 <p class="mt-2 text-sm text-slate-300">Realistic estimates from your property's actual market data.</p>
             </div>
 
@@ -168,10 +168,10 @@
                         +{{ data['estimate']['net']['additional_annual_with_bizstack']|money }} <span class="text-base text-slate-300 font-semibold">/ year</span>
                     </p>
                 </div>
-                <a href="tel:+17579087121" class="inline-flex items-center px-6 py-4 text-sm font-bold text-slate-900 bg-emerald-400 hover:bg-emerald-300 rounded-xl transition-all shadow-lg">
+                <a href="tel:+17579087121" class="inline-flex items-center px-6 py-4 text-sm font-bold text-white bg-indigo-600 hover:bg-indigo-500 rounded-xl transition-all shadow-lg shadow-indigo-900/30">
                     Get Started — Call +1 (757) 908-7121
                 </a>
-                <a href="sms:+17579087121?body=Hi%20Broom%20Service%2C%20I%27d%20like%20to%20book%20a%20cleaning." class="inline-flex items-center px-6 py-4 text-sm font-bold text-slate-900 bg-emerald-400 hover:bg-emerald-300 rounded-xl transition-all shadow-lg">
+                <a href="sms:+17579087121?body=Hi%20Broom%20Service%2C%20I%27d%20like%20to%20book%20a%20cleaning." class="inline-flex items-center px-6 py-4 text-sm font-bold text-white bg-indigo-600 hover:bg-indigo-500 rounded-xl transition-all shadow-lg shadow-indigo-900/30">
                     Text +1 (757) 908-7121
                 </a>
             </div>
@@ -194,9 +194,9 @@
                 <div class="rounded-2xl bg-slate-50 border border-slate-100 p-5"><p class="text-sm font-bold text-slate-900">Inspection</p><p class="text-lg font-extrabold text-indigo-600 mt-1">$95</p></div>
             </div>
             <div class="mt-6 flex flex-col sm:flex-row gap-3">
-                <a href="tel:+17579087121" class="inline-flex justify-center px-6 py-3 text-sm font-bold text-white bg-indigo-600 hover:bg-indigo-700 rounded-xl transition-all">Call to Book</a>
-                <a href="sms:+17579087121?body=Hi%20Broom%20Service%2C%20I%27d%20like%20to%20book%20a%20cleaning." class="inline-flex justify-center px-6 py-3 text-sm font-bold text-white bg-indigo-600 hover:bg-indigo-700 rounded-xl transition-all">Text to Book</a>
-                <a href="/" class="inline-flex justify-center px-6 py-3 text-sm font-bold text-indigo-700 bg-indigo-50 hover:bg-indigo-100 rounded-xl transition-all">← Back to Site</a>
+                <a href="tel:+17579087121" class="inline-flex justify-center px-6 py-3 text-sm font-bold text-white bg-indigo-600 hover:bg-indigo-500 rounded-xl transition-all shadow-md shadow-indigo-500/20">Call to Book</a>
+                <a href="sms:+17579087121?body=Hi%20Broom%20Service%2C%20I%27d%20like%20to%20book%20a%20cleaning." class="inline-flex justify-center px-6 py-3 text-sm font-bold text-white bg-indigo-600 hover:bg-indigo-500 rounded-xl transition-all shadow-md shadow-indigo-500/20">Text to Book</a>
+                <a href="/" class="inline-flex justify-center px-6 py-3 text-sm font-bold text-indigo-600 bg-indigo-50 hover:bg-indigo-100 rounded-xl transition-all">← Back to Site</a>
             </div>
         </section>
 
@@ -222,8 +222,8 @@
                 <span class="text-white font-bold">Broom Service</span>
                 <span class="text-slate-500"> | Short-Term Rental Ops</span>
             </div>
-            <a href="tel:+17579087121" class="text-sm font-semibold text-slate-300 hover:text-white">☎ +1 (757) 908-7121</a>
-            <a href="sms:+17579087121?body=Hi%20Broom%20Service%2C%20I%27d%20like%20to%20book%20a%20cleaning." class="text-sm font-semibold text-slate-300 hover:text-white">✉ Text</a>
+            <a href="tel:+17579087121" class="text-sm font-semibold text-slate-300 hover:text-slate-200">☎ +1 (757) 908-7121</a>
+            <a href="sms:+17579087121?body=Hi%20Broom%20Service%2C%20I%27d%20like%20to%20book%20a%20cleaning." class="text-sm font-semibold text-slate-300 hover:text-slate-200">✉ Text</a>
             <p class="text-xs text-slate-500">&copy; 2026 Broom Service. All rights reserved.</p>
         </div>
     </footer>

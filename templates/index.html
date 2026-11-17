@@ -140,23 +140,24 @@
             padding: 0.5rem 0.75rem;
             font-size: 0.875rem;
             font-weight: 500;
-            color: #475569;
-            border-radius: 0.75rem;
+            color: #cbd5e1;
+            border-radius: 0.625rem;
             white-space: nowrap;
             transition: color 0.18s ease, background-color 0.18s ease;
         }
-        .nav-link:hover { color: #4f46e5; background-color: #eef2ff; }
+        .nav-link:hover { color: #fff; background-color: rgba(255, 255, 255, 0.08); }
+        .nav-link.nav-active { color: #fff; background-color: rgba(79, 70, 229, 0.3); font-weight: 600; }
         .mobile-link {
             display: flex;
             align-items: center;
             padding: 0.6rem 0.85rem;
             font-size: 0.95rem;
             font-weight: 500;
-            color: #475569;
-            border-radius: 0.75rem;
+            color: #cbd5e1;
+            border-radius: 0.6rem;
             transition: color 0.15s ease, background-color 0.15s ease;
         }
-        .mobile-link:hover { color: #4f46e5; background-color: #f1f5f9; }
+        .mobile-link:hover { color: #fff; background-color: rgba(255, 255, 255, 0.08); }
         #mobile-menu {
             max-height: calc(100vh - 4rem);
             overflow-y: auto;
@@ -169,16 +170,16 @@
 <body class="bg-slate-50 text-slate-900 antialiased selection:bg-indigo-500 selection:text-white">
 
     <!-- Header Navigation -->
-    <header class="sticky top-0 z-50 bg-white/70 backdrop-blur-xl border-b border-slate-200/70 shadow-sm shadow-slate-900/[0.04]">
+    <header class="sticky top-0 z-50 bg-slate-900 border-b border-white/10 shadow-lg shadow-slate-900/[0.12]">
         <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
             <div class="flex items-center justify-between h-16 gap-2">
                 <a href="/" class="flex items-center gap-2.5 group shrink-0">
-                    <span class="flex h-9 w-9 items-center justify-center rounded-xl bg-gradient-to-br from-indigo-500 to-violet-600 text-lg shadow-md shadow-indigo-500/30 ring-1 ring-white/40 transition-transform duration-200 group-hover:scale-105">⚡</span>
+                    <span class="flex h-9 w-9 items-center justify-center rounded-xl bg-gradient-to-br from-indigo-500 to-blue-600 text-lg shadow-md shadow-indigo-500/30 ring-1 ring-white/40 transition-transform duration-200 group-hover:scale-105">⚡</span>
                     <span class="leading-tight">
-                        <span class="block text-[15px] font-extrabold tracking-tight text-slate-900">Broom <span class="bg-gradient-to-r from-indigo-600 to-violet-600 bg-clip-text text-transparent">Service</span></span>
+                        <span class="block text-[15px] font-extrabold tracking-tight text-white">Broom <span class="bg-gradient-to-r from-indigo-400 to-blue-400 bg-clip-text text-transparent">Service</span></span>
                         <span class="hidden sm:block text-[10px] font-semibold uppercase tracking-widest text-slate-400">Short-term rental ops</span>
                     </span>
-                    <span class="ml-0.5 hidden md:inline-flex px-2 py-0.5 text-[10px] font-bold bg-gradient-to-r from-indigo-600 to-violet-600 text-white rounded-full shadow-sm">STR Ops</span>
+                    <span class="ml-0.5 hidden md:inline-flex px-2 py-0.5 text-[10px] font-bold bg-gradient-to-r from-indigo-600 to-blue-600 text-white rounded-full shadow-sm">STR Ops</span>
                 </a>
 
                 <nav class="hidden md:flex items-center gap-1">
@@ -189,17 +190,17 @@
                 </nav>
 
                 <div class="hidden md:flex items-center gap-2.5 shrink-0">
-                    <a href="tel:+17579087121" class="text-sm font-semibold text-slate-700 hover:text-indigo-600 transition-colors">☎ +1 (757) 908-7121</a>
-                    <a href="sms:+17579087121?body=Hi%20Broom%20Service%2C%20I%27d%20like%20to%20book%20a%20cleaning." class="text-sm font-semibold text-slate-700 hover:text-indigo-600 transition-colors">✉ Text</a>
-                    <a href="/login" class="text-sm font-medium text-slate-600 hover:text-indigo-600 transition-colors">Admin Login</a>
-                    <a href="/book" class="inline-flex items-center justify-center px-4 py-2 text-sm font-semibold text-emerald-700 bg-emerald-50 hover:bg-emerald-100 rounded-2xl transition-all border border-emerald-200">Book a Clean</a>
-                    <a href="#analysis-form" class="inline-flex items-center justify-center px-4 py-2 text-sm font-semibold text-white bg-gradient-to-r from-indigo-600 to-violet-600 hover:from-indigo-700 hover:to-violet-700 rounded-2xl transition-all shadow-lg shadow-indigo-200">
+                    <a href="tel:+17579087121" class="text-sm font-semibold text-slate-300 hover:text-white transition-colors">☎ +1 (757) 908-7121</a>
+                    <a href="sms:+17579087121?body=Hi%20Broom%20Service%2C%20I%27d%20like%20to%20book%20a%20cleaning." class="text-sm font-semibold text-slate-300 hover:text-white transition-colors">✉ Text</a>
+                    <a href="/login" class="text-sm font-semibold text-slate-400 hover:text-white transition-colors">Admin Login</a>
+                    <a href="/book" class="inline-flex items-center justify-center px-4 py-2 text-sm font-semibold text-white bg-white/10 hover:bg-white/20 border border-white/20 rounded-2xl transition-all">Book a Clean</a>
+                    <a href="#analysis-form" class="inline-flex items-center justify-center px-4 py-2 text-sm font-semibold text-white bg-indigo-600 hover:bg-indigo-500 rounded-2xl transition-all shadow-lg shadow-indigo-900/40">
                         Start Checkout
                     </a>
                 </div>
 
                 <div class="flex md:hidden">
-                    <button id="mobile-menu-btn" type="button" aria-label="Toggle menu" aria-expanded="false" class="inline-flex h-10 w-10 items-center justify-center rounded-xl border border-slate-200 bg-white/70 text-slate-600 shadow-sm transition hover:bg-white hover:text-slate-900">
+                    <button id="mobile-menu-btn" type="button" aria-label="Toggle menu" aria-expanded="false" class="inline-flex h-10 w-10 items-center justify-center rounded-xl border border-white/15 bg-white/10 text-slate-200 shadow-sm transition hover:bg-white/20 hover:text-white">
                         <svg class="h-5 w-5" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2">
                             <path id="menu-icon-open" stroke-linecap="round" stroke-linejoin="round" d="M4 6h16M4 12h16M4 18h16"/>
                             <path id="menu-icon-close" class="hidden" stroke-linecap="round" stroke-linejoin="round" d="M6 6l12 12M18 6L6 18"/>
@@ -209,58 +210,59 @@
             </div>
         </div>
 
-        <div id="mobile-menu" class="hidden md:hidden border-t border-slate-200/80 bg-white/95 backdrop-blur-xl px-4 py-4">
+        <div id="mobile-menu" class="hidden md:hidden border-t border-white/10 bg-slate-900 px-4 py-4">
             <div class="grid gap-0.5">
                 <a href="#how-it-works" class="mobile-link">How It Works</a>
                 <a href="#services" class="mobile-link">Services</a>
                 <a href="#pricing" class="mobile-link">Pricing</a>
                 <a href="#faq" class="mobile-link">FAQ</a>
             </div>
-            <div class="mt-4 pt-4 border-t border-slate-100 flex flex-col gap-3">
-                <a href="tel:+17579087121" class="text-center text-sm font-semibold text-slate-700 hover:text-indigo-600">☎ +1 (757) 908-7121</a>
-                <a href="sms:+17579087121?body=Hi%20Broom%20Service%2C%20I%27d%20like%20to%20book%20a%20cleaning." class="text-center text-sm font-semibold text-slate-700 hover:text-indigo-600">✉ Text Us</a>
-                <a href="/login" class="text-center text-sm font-medium text-slate-600 hover:text-indigo-600">Admin Login</a>
-                <a href="/book" class="text-center px-4 py-3 text-sm font-semibold text-emerald-700 bg-emerald-50 hover:bg-emerald-100 rounded-2xl border border-emerald-200">Book a Clean</a>
-                <a href="#analysis-form" class="text-center px-4 py-3 text-sm font-semibold text-white bg-gradient-to-r from-indigo-600 to-violet-600 rounded-2xl shadow-lg shadow-indigo-200">Start Checkout</a>
+            <div class="mt-4 pt-4 border-t border-white/10 flex flex-col gap-3">
+                <a href="tel:+17579087121" class="text-center text-sm font-semibold text-slate-300 hover:text-white">☎ +1 (757) 908-7121</a>
+                <a href="sms:+17579087121?body=Hi%20Broom%20Service%2C%20I%27d%20like%20to%20book%20a%20cleaning." class="text-center text-sm font-semibold text-slate-300 hover:text-white">✉ Text Us</a>
+                <a href="/login" class="text-center text-sm font-semibold text-slate-400 hover:text-white">Admin Login</a>
+                <a href="/book" class="text-center px-4 py-3 text-sm font-semibold text-white bg-white/10 hover:bg-white/20 border border-white/20 rounded-2xl">Book a Clean</a>
+                <a href="#analysis-form" class="text-center px-4 py-3 text-sm font-semibold text-white bg-indigo-600 hover:bg-indigo-500 rounded-2xl shadow-lg shadow-indigo-900/40">Start Checkout</a>
             </div>
         </div>
     </header>
 
     <!-- Hero Section -->
-    <section class="relative pt-12 pb-20 lg:pt-20 lg:pb-28 overflow-hidden bg-gradient-to-b from-slate-50 to-white">
-        <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 relative z-10">
+    <section class="relative overflow-hidden bg-gradient-to-br from-slate-900 via-slate-800 to-indigo-900 text-white">
+        <div class="absolute inset-0 opacity-10" style="background-image:radial-gradient(circle at 20% 20%, #6366f1 0, transparent 40%),radial-gradient(circle at 80% 60%, #0ea5e9 0, transparent 40%);"></div>
+        <div class="relative max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-20 lg:py-28 relative z-10">
             <div class="grid grid-cols-1 lg:grid-cols-12 gap-12 lg:gap-8 items-center">
                 
                 <!-- Left Text Column -->
                 <div class="lg:col-span-7 text-center lg:text-left">
-                    <div class="inline-flex items-center gap-2 px-3 py-1.5 rounded-full bg-emerald-50 border border-emerald-100 text-emerald-800 text-xs font-semibold mb-6">
-                        <span class="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-pulse"></span>
+                    <div class="inline-flex items-center gap-2 px-3 py-1.5 rounded-full bg-white/10 border border-white/20 text-slate-200 text-xs font-semibold mb-6">
+                        <span class="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse"></span>
                         Zero Upfront Loans Needed for Cleaning Operations
                     </div>
                     {% if site_theme_state().promo_on %}
-                    <div class="inline-flex items-center gap-2 px-3 py-1.5 rounded-full bg-rose-50 border border-rose-200 text-rose-700 text-xs font-semibold mb-2">
+                    <div class="inline-flex items-center gap-2 px-3 py-1.5 rounded-full bg-rose-50/10 border border-rose-400/30 text-rose-200 text-xs font-semibold mb-2">
                         🎁 First clean is on us — new customers check out at $0 (code {{ promo_code() }})
                     </div>
                     {% endif %}
-                    <h1 class="text-4xl sm:text-5xl lg:text-6xl font-extrabold tracking-tight text-slate-900 leading-none">
+                    <h1 class="text-4xl sm:text-5xl lg:text-6xl font-black tracking-tight leading-[1.05] text-white">
                         5-Star Short-Term Rental Cleaning in Hampton Roads, VA. <br class="hidden sm:inline" />
-                        <span class="text-transparent bg-clip-text bg-gradient-to-r from-indigo-600 to-violet-600">Zero Out-of-Pocket Cost.</span>
+                        <span class="text-indigo-400">Zero Out-of-Pocket Cost.</span>
                     </h1>
-                    <p class="mt-6 text-lg sm:text-xl text-slate-600 max-w-2xl mx-auto lg:mx-0 font-normal leading-relaxed">
+                    <p class="mt-6 text-lg sm:text-xl text-slate-300 max-w-2xl mx-auto lg:mx-0 font-normal leading-relaxed">
                         Turnover cleaning, deep cleans, linen restock, and inspections for Airbnb and Vrbo hosts across Hampton Roads and Williamsburg. Your guests fund the cleaning fee at booking — you never front the cost.
                     </p>
                     <div class="mt-10 flex flex-col sm:flex-row items-center justify-center lg:justify-start gap-4">
-                        <a href="#analysis-form" class="w-full sm:w-auto text-center px-8 py-4 text-base font-bold text-white bg-slate-900 hover:bg-slate-800 active:bg-slate-950 rounded-2xl transition-all shadow-lg shadow-slate-300">
+                        <a href="#analysis-form" class="w-full sm:w-auto text-center px-8 py-4 text-base font-bold text-white bg-indigo-600 hover:bg-indigo-500 rounded-2xl transition-all shadow-lg shadow-indigo-900/40">
                             Get My Free Rental Analysis
                         </a>
-                        <a href="#services" class="w-full sm:w-auto text-center px-8 py-4 text-base font-bold text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-2xl transition-all">
+                        <a href="#services" class="w-full sm:w-auto text-center px-8 py-4 text-base font-bold text-white bg-white/10 hover:bg-white/20 border border-white/20 rounded-2xl transition-all">
                             Explore Standalone Cleaning
                         </a>
                     </div>
                     <!-- Software Badge Links Placeholder -->
-                    <div class="mt-12 pt-8 border-t border-slate-200 flex flex-wrap items-center justify-center lg:justify-start gap-6 opacity-60">
+                    <div class="mt-12 pt-8 border-t border-white/10 flex flex-wrap items-center justify-center lg:justify-start gap-6 opacity-70">
                         <span class="text-xs font-semibold tracking-wider text-slate-400 uppercase">Seamless Automation Integrations</span>
-                        <div class="flex items-center gap-4 text-sm font-bold text-slate-500">
+                        <div class="flex items-center gap-4 text-sm font-bold text-slate-300">
                             <span>⚡ Airbnb API</span>
                             <span>★ Vrbo Connect</span>
                             <span>◆ Hospitable</span>
@@ -271,52 +273,52 @@
 
                 <!-- Right Visual Framework Column -->
                 <div class="lg:col-span-5 relative">
-                    <div class="bg-white rounded-3xl p-6 shadow-xl shadow-slate-200 border border-slate-200 max-w-md mx-auto relative">
-                        <div class="flex items-center justify-between pb-4 border-b border-slate-100 mb-6">
+                    <div class="bg-white/5 border border-white/10 rounded-3xl p-6 backdrop-blur max-w-md mx-auto relative">
+                        <div class="flex items-center justify-between pb-4 border-b border-white/10 mb-6">
                             <div class="flex items-center gap-3">
-                                <div class="w-10 h-10 rounded-xl bg-indigo-50 flex items-center justify-center text-indigo-600 font-bold">⚡</div>
+                                <div class="w-10 h-10 rounded-xl bg-indigo-500/20 flex items-center justify-center text-indigo-300 font-bold">⚡</div>
                                 <div>
-                                    <h4 class="font-bold text-slate-900 text-sm">Broom Service Portal</h4>
-                                    <p class="text-xs text-emerald-600 font-medium">Active Automated Dashboard</p>
+                                    <h4 class="font-bold text-white text-sm">Broom Service Portal</h4>
+                                    <p class="text-xs text-emerald-300 font-medium">Active Automated Dashboard</p>
                                 </div>
                             </div>
-                            <span class="px-2 py-1 bg-slate-100 text-slate-600 font-medium text-xs rounded-md">Live Stream</span>
+                            <span class="px-2 py-1 bg-white/10 text-slate-300 font-medium text-xs rounded-md">Live Stream</span>
                         </div>
                         
                         <div class="space-y-4">
                             <!-- Dashboard Simulated Row 1 -->
-                            <div class="p-4 rounded-2xl bg-slate-50 border border-slate-100 flex items-start gap-3">
-                                <div class="p-2 bg-white rounded-lg border border-slate-200 text-indigo-600 text-xs">💬</div>
+                            <div class="p-4 rounded-2xl bg-white/5 border border-white/10 flex items-start gap-3">
+                                <div class="p-2 bg-white/10 rounded-lg border border-white/10 text-indigo-300 text-xs">💬</div>
                                 <div class="flex-1">
                                     <div class="flex justify-between items-center mb-1">
-                                        <span class="text-xs font-bold text-slate-800">AI Voice Assistant</span>
-                                        <span class="text-[10px] px-2 py-0.5 bg-indigo-50 text-indigo-700 rounded-full font-semibold">Closed Live</span>
+                                        <span class="text-xs font-bold text-white">AI Voice Assistant</span>
+                                        <span class="text-[10px] px-2 py-0.5 bg-indigo-500/20 text-indigo-200 rounded-full font-semibold">Closed Live</span>
                                     </div>
-                                    <p class="text-xs text-slate-500 leading-normal">Answered guest call, clarified checkout rules, and sent digital secure entry link mid-call automatically.</p>
+                                    <p class="text-xs text-slate-400 leading-normal">Answered guest call, clarified checkout rules, and sent digital secure entry link mid-call automatically.</p>
                                 </div>
                             </div>
                             <!-- Dashboard Simulated Row 2 -->
-                            <div class="p-4 rounded-2xl bg-slate-50 border border-slate-100 flex items-start gap-3">
-                                <div class="p-2 bg-white rounded-lg border border-slate-200 text-emerald-600 text-xs">🧼</div>
+                            <div class="p-4 rounded-2xl bg-white/5 border border-white/10 flex items-start gap-3">
+                                <div class="p-2 bg-white/10 rounded-lg border border-white/10 text-emerald-300 text-xs">🧼</div>
                                 <div class="flex-1">
                                     <div class="flex justify-between items-center mb-1">
-                                        <span class="text-xs font-bold text-slate-800">Turnover Automation</span>
-                                        <span class="text-[10px] px-2 py-0.5 bg-emerald-50 text-emerald-700 rounded-full font-semibold">100% Funded</span>
+                                        <span class="text-xs font-bold text-white">Turnover Automation</span>
+                                        <span class="text-[10px] px-2 py-0.5 bg-emerald-500/20 text-emerald-200 rounded-full font-semibold">100% Funded</span>
                                     </div>
-                                    <p class="text-xs text-slate-500 leading-normal">Guest reservation confirmed via channel manager. Cleaning crew auto-dispatched. Checkout cleaning fee collected.</p>
+                                    <p class="text-xs text-slate-400 leading-normal">Guest reservation confirmed via channel manager. Cleaning crew auto-dispatched. Checkout cleaning fee collected.</p>
                                 </div>
                             </div>
                         </div>
 
                         <!-- Growth Badge -->
-                        <div class="mt-6 bg-slate-900 text-white rounded-2xl p-4 flex items-center justify-between">
+                        <div class="mt-6 bg-gradient-to-br from-indigo-600 to-indigo-700 text-white rounded-2xl p-4 flex items-center justify-between">
                             <div>
-                                <p class="text-[10px] text-slate-400 font-medium uppercase tracking-wider">Your Portfolio Status</p>
-                                <p class="text-lg font-bold">Hands-Free Growth</p>
+                                <p class="text-[10px] text-indigo-200 font-medium uppercase tracking-wider">Your Portfolio Status</p>
+                                <p class="text-lg font-black">Hands-Free Growth</p>
                             </div>
                             <div class="text-right">
-                                <p class="text-xs font-semibold text-emerald-400">+15-20%</p>
-                                <p class="text-[10px] text-slate-400">Est. Occupancy</p>
+                                <p class="text-xs font-semibold text-emerald-300">+15-20%</p>
+                                <p class="text-[10px] text-indigo-200">Est. Occupancy</p>
                             </div>
                         </div>
                     </div>
@@ -329,14 +331,14 @@
     <!-- The Problem & Unbundled Solution Section -->
     <section class="py-20 border-t border-slate-200 bg-slate-50">
         <div class="max-w-5xl mx-auto px-4 sm:px-6 lg:px-8 text-center">
-            <h2 class="text-3xl font-extrabold tracking-tight text-slate-900 sm:text-4xl">
+            <h2 class="text-3xl font-black tracking-tight text-slate-900 sm:text-4xl">
                 The Problem With Traditional Property Managers?<br class="hidden sm:inline" />
                 <span class="text-indigo-600">They Take Total Control (And Too Much Cash).</span>
             </h2>
             <p class="mt-6 text-lg text-slate-600 max-w-3xl mx-auto leading-relaxed">
                 Most management companies force you into strict all-or-nothing contracts, demanding an aggressive 25% chunk of your gross earnings just to handle basic automated messaging or source an independent cleaning contractor. 
             </p>
-            <div class="mt-12 bg-white rounded-3xl p-8 shadow-xl shadow-slate-100 border border-slate-200 text-left grid grid-cols-1 md:grid-cols-2 gap-8">
+            <div class="mt-12 bg-white rounded-3xl p-8 shadow-sm border border-slate-200 text-left grid grid-cols-1 md:grid-cols-2 gap-8">
                 <div>
                     <h4 class="text-lg font-bold text-slate-900 mb-3 flex items-center gap-2">
                         <span class="text-emerald-500">✓</span> Ground Operations Unbundled
@@ -362,7 +364,7 @@
     <section id="services" class="py-24 bg-white">
         <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
             <div class="text-center max-w-3xl mx-auto mb-16">
-                <h2 class="text-3xl font-extrabold tracking-tight text-slate-900 sm:text-4xl">Select Your Independent Operational Tier</h2>
+                <h2 class="text-3xl font-black tracking-tight text-slate-900 sm:text-4xl">Select Your Independent Operational Tier</h2>
                 <p class="mt-4 text-lg text-slate-600">Keep absolute execution control or hand off full management burdens on your own terms.</p>
             </div>
 
@@ -382,7 +384,7 @@
                         </ul>
                     </div>
                     <div class="mt-8 pt-6 border-t border-slate-100">
-                        <a href="#analysis-form" class="block w-full text-center py-3 bg-slate-900 hover:bg-slate-800 text-white font-semibold rounded-2xl text-sm transition-all shadow-lg shadow-slate-200">Book a Property Reset</a>
+                        <a href="#analysis-form" class="block w-full text-center py-3 bg-indigo-600 hover:bg-indigo-500 text-white font-bold rounded-2xl text-sm transition-all shadow-lg shadow-indigo-900/40">Book a Property Reset</a>
                     </div>
                 </div>
 
@@ -401,7 +403,7 @@
                         </ul>
                     </div>
                     <div class="mt-8 pt-6 border-t border-slate-100">
-                        <a href="#analysis-form" class="block w-full text-center py-3 bg-indigo-600 hover:bg-indigo-700 text-white font-semibold rounded-2xl text-sm transition-all shadow-lg shadow-indigo-200">Apply for Co-Hosting</a>
+                        <a href="#analysis-form" class="block w-full text-center py-3 bg-indigo-600 hover:bg-indigo-500 text-white font-bold rounded-2xl text-sm transition-all shadow-lg shadow-indigo-900/40">Apply for Co-Hosting</a>
                     </div>
                 </div>
 
@@ -419,7 +421,7 @@
                         </ul>
                     </div>
                     <div class="mt-8 pt-6 border-t border-slate-100">
-                        <a href="#analysis-form" class="block w-full text-center py-3 bg-slate-100 hover:bg-slate-200 text-slate-800 font-semibold rounded-2xl text-sm transition-all shadow-lg shadow-slate-200">Schedule a Strategy Call</a>
+                        <a href="#analysis-form" class="block w-full text-center py-3 bg-white hover:bg-slate-50 text-slate-800 font-bold rounded-2xl text-sm transition-all border border-slate-200 shadow-sm">Schedule a Strategy Call</a>
                     </div>
                 </div>
 
@@ -429,7 +431,7 @@
             <div id="turnover-calculator" class="mt-20 max-w-4xl mx-auto">
                 <div class="text-center mb-10">
                     <span class="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-indigo-50 border border-indigo-100 text-xs font-bold text-indigo-700 uppercase tracking-wider">Instant Quote</span>
-                    <h3 class="mt-4 text-3xl font-extrabold tracking-tight text-slate-900 sm:text-4xl">Flat-Rate Turnover Cleaning Calculator</h3>
+                    <h3 class="mt-4 text-3xl font-black tracking-tight text-slate-900 sm:text-4xl">Flat-Rate Turnover Cleaning Calculator</h3>
                     <p class="mt-3 text-lg text-slate-600 max-w-2xl mx-auto">Build your quote in seconds. Transparent flat-rate pricing — no hidden fees, no surprises. Guests fund it at booking.</p>
                 </div>
 
@@ -523,8 +525,8 @@
                                 <span id="calc-pct" class="font-semibold tabular-nums text-indigo-300">$0</span>
                             </div>
                             <div class="border-t border-white/10 pt-4 mt-4 flex justify-between items-baseline">
-                                <span class="text-base font-bold text-white">Total</span>
-                                <span id="calc-total" class="text-3xl font-extrabold tabular-nums text-white">$180</span>
+                                <span class="text-base font-black text-white">Total</span>
+                                <span id="calc-total" class="text-3xl font-black tabular-nums text-white">$180</span>
                             </div>
                         </div>
                         <button id="calc-book-btn" type="button" class="mt-8 w-full py-3.5 bg-indigo-600 hover:bg-indigo-500 text-white font-bold text-sm rounded-2xl shadow-lg shadow-indigo-200 transition-all">Book This Clean →</button>
@@ -544,26 +546,26 @@
     <section id="how-it-works" class="py-20 bg-slate-50 border-t border-b border-slate-200">
         <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
             <div class="text-center max-w-2xl mx-auto mb-16">
-                <h2 class="text-3xl font-extrabold tracking-tight text-slate-900">How Operations Integrate Seamlessly</h2>
+                <h2 class="text-3xl font-black tracking-tight text-slate-900">How Operations Integrate Seamlessly</h2>
                 <p class="mt-3 text-lg text-slate-600">The automation power of the Broom Service core framework applied directly to field operations.</p>
             </div>
 
             <div class="grid grid-cols-1 md:grid-cols-3 gap-10 relative">
                 <!-- Step 1 -->
-                <div class="bg-white rounded-2xl p-6 border border-slate-200 relative">
-                    <div class="w-8 h-8 rounded-full bg-indigo-600 text-white font-bold text-sm flex items-center justify-center mb-4">1</div>
+                <div class="bg-white rounded-3xl p-6 border border-slate-200 shadow-sm relative">
+                    <div class="w-8 h-8 rounded-full bg-indigo-600 text-white font-black text-sm flex items-center justify-center mb-4">1</div>
                     <h4 class="text-base font-bold text-slate-900 mb-2">Calendar Syncing & Lead Targeting</h4>
                     <p class="text-sm text-slate-500 leading-relaxed">We sync with your calendar layout. The core AI discovers expansion loops or automatically monitors platform availability windows instantly.</p>
                 </div>
                 <!-- Step 2 -->
-                <div class="bg-white rounded-2xl p-6 border border-slate-200 relative">
-                    <div class="w-8 h-8 rounded-full bg-indigo-600 text-white font-bold text-sm flex items-center justify-center mb-4">2</div>
+                <div class="bg-white rounded-3xl p-6 border border-slate-200 shadow-sm relative">
+                    <div class="w-8 h-8 rounded-full bg-indigo-600 text-white font-black text-sm flex items-center justify-center mb-4">2</div>
                     <h4 class="text-base font-bold text-slate-900 mb-2">Automated Dispatch & Voice Closing</h4>
                     <p class="text-sm text-slate-500 leading-relaxed">When a checkout triggers, clean crews deploy via integration software loops. Concurrently, the AI phone assistant tracks guest queries live.</p>
                 </div>
                 <!-- Step 3 -->
-                <div class="bg-white rounded-2xl p-6 border border-slate-200 relative">
-                    <div class="w-8 h-8 rounded-full bg-indigo-600 text-white font-bold text-sm flex items-center justify-center mb-4">3</div>
+                <div class="bg-white rounded-3xl p-6 border border-slate-200 shadow-sm relative">
+                    <div class="w-8 h-8 rounded-full bg-indigo-600 text-white font-black text-sm flex items-center justify-center mb-4">3</div>
                     <h4 class="text-base font-bold text-slate-900 mb-2">Track Via Passwordless Portal</h4>
                     <p class="text-sm text-slate-500 leading-relaxed">Monitor execution logs, room photo confirmations, payouts, and revenue-split distribution lists in real time using your phone or email login link.</p>
                 </div>
@@ -577,7 +579,7 @@
             <div class="bg-gradient-to-br from-slate-900 to-indigo-950 rounded-3xl p-8 sm:p-12 shadow-xl border border-slate-800 text-center sm:text-left grid grid-cols-1 lg:grid-cols-12 gap-8 items-center">
                 
                 <div class="lg:col-span-5 text-white">
-                    <h3 class="text-2xl sm:text-3xl font-extrabold tracking-tight">See How Much Your Property Can Earn Next Month</h3>
+                    <h3 class="text-2xl sm:text-3xl font-black tracking-tight text-white">See How Much Your Property Can Earn Next Month</h3>
                     <p class="mt-4 text-sm text-slate-400 leading-relaxed">
                         Drop your listing information below. We will deploy a localized market matching analysis on your vacation rental zip code and show you exactly how much extra net revenue our unbundled operational framework yields.
                     </p>
@@ -614,7 +616,7 @@
                             </label>
                             <input type="text" id="form-funding-use" placeholder="What's the capital for? (furnish, staging, renovation…)" class="hidden mt-3 w-full px-4 py-3 rounded-xl bg-white border border-slate-200 text-sm focus:outline-none focus:ring-2 focus:ring-indigo-500">
                         </div>
-                        <button type="submit" id="form-submit-btn" class="w-full py-4 text-sm font-bold text-white bg-indigo-600 hover:bg-indigo-700 active:bg-indigo-800 rounded-2xl transition-all shadow-lg shadow-indigo-200 uppercase tracking-wider mt-2">
+                        <button type="submit" id="form-submit-btn" class="w-full py-4 text-sm font-black text-white bg-indigo-600 hover:bg-indigo-500 rounded-2xl transition-all shadow-lg shadow-indigo-900/40 uppercase tracking-wider mt-2">
                             Send Me My Free Analysis Report
                         </button>
                     </form>
@@ -624,7 +626,7 @@
                         <div class="w-12 h-12 bg-emerald-50 text-emerald-600 rounded-full flex items-center justify-center mx-auto text-xl font-bold">✓</div>
                         <h4 class="text-lg font-bold text-slate-900">Analysis Requested Successfully!</h4>
                         <p class="text-xs text-slate-500 max-w-sm mx-auto">We're pulling your property's market data. Your earnings breakdown is ready below.</p>
-                        <a id="analysis-link" href="#" class="hidden inline-flex items-center justify-center px-6 py-3 text-sm font-bold text-white bg-emerald-500 hover:bg-emerald-600 rounded-2xl transition-all shadow-lg shadow-emerald-200">
+                        <a id="analysis-link" href="#" class="hidden inline-flex items-center justify-center px-6 py-3 text-sm font-bold text-white bg-emerald-600 hover:bg-emerald-500 rounded-2xl transition-all shadow-lg shadow-emerald-900/30">
                             💰 View My Property's Earnings Report
                         </a>
                         <p class="text-xs text-slate-400">Want it now? Call or text the AI assistant: <a href="tel:+17579087121" class="font-semibold text-slate-600 hover:text-indigo-600">+1 (757) 908-7121</a> · <a href="sms:+17579087121?body=Hi%20Broom%20Service%2C%20I%27d%20like%20to%20book%20a%20cleaning." class="font-semibold text-slate-600 hover:text-indigo-600">Text</a></p>
@@ -639,13 +641,13 @@
     <section id="faq" class="py-20 bg-slate-50 border-t border-slate-200">
         <div class="max-w-4xl mx-auto px-4 sm:px-6 lg:px-8">
             <div class="text-center mb-12">
-                <h2 class="text-3xl font-extrabold tracking-tight text-slate-900">Frequently Asked Questions</h2>
+                <h2 class="text-3xl font-black tracking-tight text-slate-900">Frequently Asked Questions</h2>
                 <p class="mt-3 text-base text-slate-500">Everything you need to understand about our software integrations and ground service matrices.</p>
             </div>
 
             <div class="space-y-3">
-                <div class="bg-white border border-slate-200 rounded-xl overflow-hidden shadow-sm">
-                    <button type="button" class="faq-toggle w-full px-6 py-4 text-left flex items-center justify-between font-semibold text-slate-900 hover:bg-slate-50 focus:outline-none">
+                <div class="bg-white border border-slate-200 rounded-3xl overflow-hidden shadow-sm">
+                    <button type="button" class="faq-toggle w-full px-6 py-4 text-left flex items-center justify-between font-bold text-slate-900 hover:bg-slate-50 focus:outline-none">
                         <span>Do I need to secure an operational loan or setup line of credit for the cleaning service?</span>
                         <span class="text-xl text-slate-400 font-light">+</span>
                     </button>
@@ -656,8 +658,8 @@
                     </div>
                 </div>
 
-                <div class="bg-white border border-slate-200 rounded-xl overflow-hidden shadow-sm">
-                    <button type="button" class="faq-toggle w-full px-6 py-4 text-left flex items-center justify-between font-semibold text-slate-900 hover:bg-slate-50 focus:outline-none">
+                <div class="bg-white border border-slate-200 rounded-3xl overflow-hidden shadow-sm">
+                    <button type="button" class="faq-toggle w-full px-6 py-4 text-left flex items-center justify-between font-bold text-slate-900 hover:bg-slate-50 focus:outline-none">
                         <span>How does the Broom Service AI Voice Assistant support short-term rentals?</span>
                         <span class="text-xl text-slate-400 font-light">+</span>
                     </button>
@@ -672,7 +674,7 @@
     </section>
 
     <!-- Footer -->
-    <footer class="bg-slate-900 text-slate-400 py-12 border-t border-slate-800 text-sm">
+    <footer class="bg-slate-900 text-slate-400 py-14 border-t border-slate-800 text-sm">
         <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 flex flex-col sm:flex-row items-center justify-between gap-6">
             <div class="flex flex-col items-center gap-1 sm:items-start">
                 <div class="flex items-center gap-2">
@@ -682,8 +684,8 @@
                 <span class="text-xs text-slate-500">Short-Term Rental Cleaning &amp; Co-Hosting · Chesapeake, Virginia</span>
             </div>
             <p class="text-xs text-slate-500 text-center">Serving Hampton Roads &amp; Williamsburg, VA. &copy; 2026 Broom Service. All rights reserved. <a href="/legal" class="text-slate-400 hover:text-slate-200">Terms · Disclaimer · Privacy</a></p>
-            <a href="tel:+17579087121" class="text-sm font-semibold text-slate-300 hover:text-white transition-colors">☎ Call: +1 (757) 908-7121</a>
-            <a href="sms:+17579087121?body=Hi%20Broom%20Service%2C%20I%27d%20like%20to%20book%20a%20cleaning." class="text-sm font-semibold text-slate-300 hover:text-white transition-colors">✉ Text: +1 (757) 908-7121</a>
+            <a href="tel:+17579087121" class="text-sm font-semibold text-slate-300 hover:text-slate-200 transition-colors">☎ Call: +1 (757) 908-7121</a>
+            <a href="sms:+17579087121?body=Hi%20Broom%20Service%2C%20I%27d%20like%20to%20book%20a%20cleaning." class="text-sm font-semibold text-slate-300 hover:text-slate-200 transition-colors">✉ Text: +1 (757) 908-7121</a>
         </div>
     </footer>
     
@@ -695,7 +697,7 @@
         <div class="flex min-h-full items-center justify-center p-4">
             <div class="relative w-full max-w-lg bg-white rounded-3xl shadow-2xl border border-slate-200 p-6 sm:p-8">
                 <button type="button" id="calc-modal-close" class="absolute top-4 right-4 w-8 h-8 flex items-center justify-center rounded-full text-slate-400 hover:text-slate-700 hover:bg-slate-100" aria-label="Close">&times;</button>
-                <h3 id="calc-modal-title" class="text-2xl font-extrabold tracking-tight text-slate-900">Book Your Clean</h3>
+                <h3 id="calc-modal-title" class="text-2xl font-black tracking-tight text-slate-900">Book Your Clean</h3>
                 <p class="mt-1 text-sm text-slate-600">Your quote details are pre-filled below. Add your contact info to lock it in.</p>
 
                 <div id="calc-modal-summary" class="mt-5 rounded-xl bg-indigo-50 border border-indigo-100 p-4 text-sm text-indigo-900"></div>
@@ -732,7 +734,7 @@
                         <label class="block text-xs font-bold text-slate-700 uppercase tracking-wider mb-1">Property address <span class="font-normal normal-case text-slate-400">(optional)</span></label>
                         <input name="job_address" placeholder="Street, city" class="w-full rounded-xl border-slate-300 text-sm focus:ring-indigo-500 focus:border-indigo-500">
                     </div>
-                    <button type="submit" class="w-full px-5 py-3 text-sm font-bold text-white bg-indigo-600 hover:bg-indigo-700 rounded-xl">Book &amp; Get Payment Link</button>
+                    <button type="submit" class="w-full px-5 py-3 text-sm font-bold text-white bg-indigo-600 hover:bg-indigo-500 rounded-xl shadow-lg shadow-indigo-900/40">Book &amp; Get Payment Link</button>
                     <p class="text-xs text-slate-400 text-center">Questions? Call or text: <a href="tel:+17579087121" class="text-indigo-600 font-semibold">(757) 908-7121</a> · <a href="sms:+17579087121?body=Hi%20Broom%20Service%2C%20I%27d%20like%20to%20book%20a%20cleaning." class="text-indigo-600 font-semibold">Text</a></p>
                 </form>
             </div>
