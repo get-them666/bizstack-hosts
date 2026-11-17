@@ -5,7 +5,7 @@
     <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-12">
         <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-4 mb-8">
             <div>
-                <h1 class="text-3xl sm:text-4xl font-extrabold tracking-tight text-slate-900">Leads</h1>
+                <h1 class="text-3xl sm:text-4xl font-black tracking-tight text-slate-900">Leads</h1>
                 <p class="mt-2 text-slate-600">Prospects only. Anyone who converts moves over to <a href="/hosts" class="font-semibold text-indigo-600 hover:underline">Hosts</a>.</p>
             </div>
             <div class="flex items-center gap-3">
@@ -49,7 +49,7 @@
         <!-- Referral Programs -->
         <div class="bg-white rounded-3xl border border-slate-200 shadow-xl shadow-slate-100 overflow-hidden mb-10">
             <div class="p-6 border-b border-slate-100 flex items-center gap-3">
-                <div class="w-10 h-10 rounded-xl bg-violet-50 flex items-center justify-center text-violet-600 font-bold">🔗</div>
+                <div class="w-10 h-10 rounded-xl bg-indigo-50 flex items-center justify-center text-indigo-600 font-bold">🔗</div>
                 <div>
                     <h2 class="text-lg font-bold text-slate-900">Referral Programs</h2>
                     <p class="text-xs text-slate-500">Share these links — every lead who uses one is attributed here automatically</p>
@@ -69,7 +69,7 @@
                         {% for h in host_accounts %}<option data-type="host" value="{{ h.id }}">{{ h.name }} (host)</option>{% endfor %}
                     </select>
                     <input name="label" placeholder="Label (e.g. John's bank, Jane's listing)" class="px-4 py-3 rounded-xl bg-slate-50 border border-slate-200 text-sm focus:outline-none focus:ring-2 focus:ring-indigo-500">
-                    <button type="submit" class="px-6 py-3 text-sm font-bold text-white bg-violet-600 hover:bg-violet-700 rounded-xl transition-all uppercase tracking-wider whitespace-nowrap">Generate Link</button>
+                    <button type="submit" class="px-6 py-3 text-sm font-bold text-white bg-indigo-600 hover:bg-indigo-700 rounded-xl transition-all uppercase tracking-wider whitespace-nowrap">Generate Link</button>
                 </form>
 
                 {% if referral_codes %}
@@ -100,9 +100,9 @@
                                     <a href="/?ref={{ rc.code }}&src=referral" target="_blank" rel="noopener" class="text-indigo-600 hover:text-indigo-800 font-semibold">Open ↗</a>
                                 </td>
                                 <td class="px-4 py-3 text-xs flex items-center gap-2">
-                                    <button data-copy-link data-url="/?ref={{ rc.code }}&src=referral" class="text-slate-400 hover:text-violet-600 font-semibold">Copy link</button>
+                                    <button data-copy-link data-url="/?ref={{ rc.code }}&src=referral" class="text-slate-400 hover:text-indigo-600 font-semibold">Copy link</button>
                                     {% if rc.ref_type == 'partner' and rc.ref_id %}
-                                    <button data-regen-ref="{{ rc.id }}" class="text-slate-400 hover:text-violet-600 font-semibold">Refresh</button>
+                                    <button data-regen-ref="{{ rc.id }}" class="text-slate-400 hover:text-indigo-600 font-semibold">Refresh</button>
                                     {% endif %}
                                     <button data-cancel-ref data-cancel-ref="{{ rc.id }}" class="text-slate-400 hover:text-red-600 font-semibold">Delete</button>
                                 </td>
@@ -220,7 +220,7 @@
                     <button id="btn-enrich-selected" class="px-4 py-2 text-sm font-bold text-white bg-indigo-600 hover:bg-indigo-700 rounded-xl transition-colors disabled:opacity-50" disabled>
                         🔍 Enrich Selected
                     </button>
-                    <button id="btn-enrich-all-missing" class="px-4 py-2 text-sm font-bold text-white bg-violet-600 hover:bg-violet-700 rounded-xl transition-colors">
+                    <button id="btn-enrich-all-missing" class="px-4 py-2 text-sm font-bold text-white bg-indigo-600 hover:bg-indigo-700 rounded-xl transition-colors">
                         🔍 Enrich All Missing Phone/Website
                     </button>
                     <div id="enrich-progress" class="hidden ml-auto flex items-center gap-2 text-sm text-slate-600">

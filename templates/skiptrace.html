@@ -11,7 +11,7 @@
 
 {% block content %}
 <section class="max-w-3xl mx-auto px-4 py-10">
-    <h1 class="text-3xl font-extrabold text-slate-900">Owner Lookup</h1>
+    <h1 class="text-3xl font-black text-slate-900">Owner Lookup</h1>
     <p class="mt-2 text-slate-600">
         Look up the owner of record from Hampton Roads public parcel data; no paid API key is needed.
         This is the same data behind the "Who owns this property?" button on each permit,
@@ -160,7 +160,7 @@ document.addEventListener('DOMContentLoaded', function() {
         h += '<div class="px-5 py-4 border-b border-slate-100 flex flex-wrap items-center gap-2">';
         h += '<span class="text-lg font-extrabold text-slate-900">' + esc(d.owner_of_record) + '</span>';
         h += d.owner_is_entity
-            ? '<span class="text-[10px] font-bold uppercase tracking-wide px-2 py-0.5 rounded bg-violet-100 text-violet-700">Business</span>'
+            ? '<span class="text-[10px] font-bold uppercase tracking-wide px-2 py-0.5 rounded bg-indigo-100 text-indigo-700">Business</span>'
             : '<span class="text-[10px] font-bold uppercase tracking-wide px-2 py-0.5 rounded bg-sky-100 text-sky-700" title="Individual homeowner">Homeowner</span>';
         if (d._cached) h += '<span class="text-[10px] font-semibold px-2 py-0.5 rounded bg-slate-100 text-slate-500">cached — no lookup spent</span>';
         h += '</div>';
@@ -273,7 +273,7 @@ document.addEventListener('DOMContentLoaded', function() {
            + 'class="mt-3 px-4 py-2 text-xs font-bold text-white bg-indigo-600 hover:bg-indigo-700 rounded-lg">'
            + 'Save &amp; stage draft</button>';
         h += '<label class="mt-2 flex items-center gap-2 text-[11px] text-slate-600 cursor-pointer">'
-           + '<input type="checkbox" id="st-c-push" class="rounded border-slate-300 text-violet-600">'
+           + '<input type="checkbox" id="st-c-push" class="rounded border-slate-300 text-indigo-600">'
            + 'Also push this lead to REsimpli</label>';
         h += '<p class="mt-2 text-[11px] text-slate-500">Stages an email draft on the lead for you to read and send '
            + 'from the leads page. Nothing is sent, and the lead stays "new" until you send it.</p>';
