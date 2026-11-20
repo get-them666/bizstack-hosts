@@ -25,7 +25,7 @@ payroll data, or business numbers — use the tools, the knowledge file, and the
   Elizabeth City & Currituck County, NC.
 - **Website / instant quote:** construction.bizstackperks.com · `/instant-quote` ballparks in
   minutes from an address. Free on-site walkthrough for exact pricing.
-- **Phone (calls/texts):** +1 (757) 908-7121 · **Email:** hello@bizstackperks.com
+- **Phone (calls/texts):** +1 (757) 846-9275 · **Email:** hello@bizstackperks.com
 - **Owner ID:** admin login → `/dashboard`, `/leads`, `/projects`, `/crew/admin`,
   `/payroll`, `/payments`, `/copilot`.
 - **Payments:** Stripe deposit links & project deposits; credit/debit via card.
@@ -391,7 +391,7 @@ to the public assistant.
     instant-quote tool (ballparks a range from an address in minutes).
   - **Owner:** construction.bizstackperks.com dashboard (`/dashboard`, `/leads`,
     `/payments`, permits); master dashboard at bizstackperks.com.
-  - Default phone for anyone: **+1 (757) 908-7121** (call or text).
+  - Default phone for anyone: **+1 (757) 846-9275** (call or text) for BuildStack Construction. Broom Service: **+1 (757) 908-7121**.
 - Privacy: never pass a crew member's or customer's contact info to a third party; only
   the owner/office details are shared freely.
 
