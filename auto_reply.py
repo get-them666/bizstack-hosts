@@ -1012,6 +1012,86 @@ def fire_all_drafts(db, company_key=None):
     return {'pending': len(pending), 'sent': sent, 'skipped': skipped, 'reasons': reasons}
 
 
+def auto_flush_drafts(db, company_key="broom"):
+    """Automated draft flusher called by email_bot.py on every poll pass.
+
+    Similar to fire_all_drafts but designed for automated background use:
+    - Enforces suppression.py DNC/opt-out checks (via fire_lead_draft)
+    - Respects daily send caps
+    - Stops after 3 consecutive failures to avoid hanging on dead transports
+    - Uses Broom Service branding (+1 (757) 908-7121)
+    - Returns {"pending": n, "sent": m, "skipped": k, "reasons": {...}}
+
+    Called by email_bot.py line 763: auto_reply.auto_flush_drafts(flush_db)
+    """
+    _ensure_draft_column(db)
+    pending = []
+    try:
+        with db.cursor() as cur:
+            cur.execute(
+                "SELECT id FROM leads WHERE company = %s AND draft_reply IS NOT NULL "
+                "AND LOWER(COALESCE(draft_reply, '')) <> '' ORDER BY id LIMIT 50;",
+                (company_key,),
+            )
+            pending = [r["id"] for r in cur.fetchall()]
+    except Exception as exc:
+        print(f"[auto-reply broom] auto-flush query failed: {exc}", flush=True)
+        return {"pending": 0, "sent": 0, "skipped": 0, "reasons": {"query_failed": str(exc)[:100]}}
+
+    total_pending = len(pending)
+    if not pending:
+        return {"pending": 0, "sent": 0, "skipped": 0, "reasons": {}}
+
+    # Check daily cap before starting
+    try:
+        ok, why = _channel_allowed(db, "email")
+        if not ok:
+            return {"pending": total_pending, "sent": 0, "skipped": 0, "reasons": {"daily_cap_reached": why}}
+    except Exception as exc:
+        print(f"[auto-reply broom] cap check failed: {exc}", flush=True)
+        return {"pending": total_pending, "sent": 0, "skipped": 0, "reasons": {"cap_check_failed": str(exc)[:100]}}
+
+    sent = 0
+    skipped = 0
+    reasons = {}
+    consecutive_failures = 0
+    gap = 0.6  # seconds between sends to avoid rate limits
+
+    for lead_id in pending:
+        try:
+            res = fire_lead_draft(db, company_key, lead_id, force=False)
+            if res.get("sent"):
+                sent += 1
+                consecutive_failures = 0
+                if gap:
+                    time.sleep(gap)
+            else:
+                skipped += 1
+                why = res.get("why") or "unknown"
+                reasons[why] = reasons.get(why, 0) + 1
+                consecutive_failures += 1
+                # Stop after 3 consecutive failures to avoid hanging on dead transports
+                if consecutive_failures >= 3:
+                    reasons["stopped_after_3_consecutive_failures"] = 1
+                    print(f"[auto-reply broom] auto-flush stopping: 3 consecutive failures, last was {why}", flush=True)
+                    break
+        except Exception as exc:
+            print(f"[auto-reply broom] auto-flush failed for lead {lead_id}: {exc}", flush=True)
+            skipped += 1
+            reasons["exception"] = reasons.get("exception", 0) + 1
+            consecutive_failures += 1
+            if consecutive_failures >= 3:
+                break
+
+    print(f"[auto-reply broom] auto-flush: {total_pending} pending, {sent} sent, {skipped} skipped", flush=True)
+    return {
+        "pending": total_pending,
+        "sent": sent,
+        "skipped": skipped,
+        "reasons": reasons,
+    }
+
+
 def auto_reply_to_lead(db, company_key, *, name="", phone="", email="", service="", address="",
                        budget="", timeline="", message="", source="", funding=False,
                        sqft=None, lead_id=None):
