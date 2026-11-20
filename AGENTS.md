@@ -1,0 +1,42 @@
+# Master Architecture & Rules: Broom Service
+
+> **MANDATORY FIRST STEP:** Every AI session MUST read `SESSIONS.md` before starting any work, and MUST append a dated entry after finishing. This is the single source of truth for what has been done, what is broken, and what is next. Never skip this step.
+
+## 1. Brand & Domain Mapping
+- **Domain 1 (`bizstackperks.com`):** **Broom Service** (Short-Term Rental Cleaning & Co-Hosting). Phone: `+1 (757) 908-7121`. Features: Flat-Rate Turnover Calculator, Rental Analysis Report, Passwordless Client Portal, Worker/Cleaner Dispatch App, AI Voice Assistant.
+- **Domain 2 (`construction.bizstackperks.com`):** **BuildStack Construction LLC** (General Contractor & STR Make-Ready). Phone: `+1 (757) 846-9275`, Email: `hello@bizstackperks.com`. Features: Free Estimate Form, Standard Scopes/Pricing, Client Portal, Owner/Admin Login, 24/7 AI Call/Text Assistant, Live Chat Widget.
+- **Cross-Brand Loop:** Investors moving from a BuildStack renovation into Broom Service STR management must share unified customer/property records in the backend.
+
+## 2. Strict Coding Rules
+- **No Mock Data or Stubs:** Every form submission, calculator quote, chat message, email trigger, and voice webhook must hit real database tables and live API endpoints.
+- **Isolation:** Fix one module at a time. Never rewrite working UI layouts when wiring backend logic.
+- **Verification:** Run `python3 -m py_compile` on every modified Python file after every phase. Do not mark a phase done until it compiles with zero errors.
+
+## 3. Brand Phone Isolation
+- **Broom Service:** +1 (757) 908-7121 — used in `bot_knowledge.md`, `main.py`, `auto_reply.py`, `signalwire_service.py`, all templates, and all voice/SMS/webhook responses.
+- **BuildStack Construction:** +1 (757) 846-9275 — used in `construction_knowledge.md`, `construction_main.py`, all construction templates and voice/SMS/webhook responses.
+- **Never mix them.** A Broom Service customer must never see the Construction number, and vice versa.
+
+## 4. Shared Inbox Classification
+- `hello@bizstackperks.com` is shared between both brands.
+- `_company_for_recipients()` in `main.py` classifies brand intent from subject/body content using keyword scoring.
+- Construction keywords: estimate, bid, roofing, kitchen, renovation, permit, contractor, etc.
+- Broom keywords: cleaning, turnover, booking, guest, STR, Airbnb, checkout, etc.
+
+## 5. Production Architecture
+- **Host:** DigitalOcean droplet `bizstack-prod` at `159.203.175.39`
+- **Container:** `bizstack-hosts-1` (Broom Service)
+- **Database:** Postgres `db-hosts`
+- **Deploy:** `rsync` + `docker compose up -d --build`
+- **Secrets:** `/opt/bizstack/hosts.env` (never committed to Git)
+
+## 6. Suppress & Log Everything
+- Every outbound email/SMS must pass `suppression.py` checks (DNC, opt-outs, federal blocks).
+- Every inbound/outbound communication must be logged to `comms_logs`.
+- Every transport send must be recorded in `transport_health`.
+- Fail closed: if the suppression table is unreachable, do not send.
+
+## 7. Copilot Memory
+- Every Copilot turn must be persisted to `copilot_messages` via `copilot_memory.py`.
+- History is replayed on every turn via `process_conversation()`.
+- Retention: 10 years for owner, 30 days for visitors.

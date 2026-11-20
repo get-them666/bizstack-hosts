@@ -1,0 +1,148 @@
+# Sessions Log — Broom Service
+
+> **Rule:** Every AI session must read this file before starting work and append a dated entry after finishing work. Never skip this step.
+
+---
+
+## 2026-11-20 — Full-Stack Audit & Automation (Session 1)
+
+### Production Architecture
+- **Host:** DigitalOcean droplet `bizstack-prod` at `159.203.175.39`
+- **Stack:** Docker Compose with Caddy reverse proxy
+- **Container:** `bizstack-hosts-1` — bizstackperks.com (Broom Service)
+- **Database:** Postgres `db-hosts`
+- **Deploy:** `rsync` + `docker compose up -d --build`
+- **Secrets:** `/opt/bizstack/hosts.env` (never committed to Git)
+
+### Strict Brand & Phone Isolation
+- **Broom Service** (bizstackperks.com / this repo)
+  - Phone: **+1 (757) 908-7121**
+  - Knowledge: `bot_knowledge.md`
+  - Features: STR cleaning/co-hosting tiers, turnover calculator, rental analysis
+- **BuildStack Construction** (construction.bizstackperks.com / `../bizstack-construction/`)
+  - Phone: **+1 (757) 846-9275**
+  - Knowledge: `construction_knowledge.md`
+  - Features: GC/STR make-ready estimates, scopes, free estimate forms
+- **Shared inbox:** `hello@bizstackperks.com` classifies brand intent automatically via `_company_for_recipients()` in `main.py`
+
+### Work Completed
+
+#### 1. Phone Number Cleanup
+- Updated `construction_knowledge.md` to use correct construction phone (846-9275)
+- Fixed construction CTA in `auto_reply.py` (908-7121 → 846-9275)
+- Clarified brand phone distinction across knowledge files
+
+#### 2. Email Pipeline Safety & Health
+- **Ported from Construction:**
+  - `transport_health.py` — Monitors SMS/email delivery health, alerts owner on failures
+  - `suppression.py` — DNC/opt-out enforcement, fail-closed suppression list
+  - `auto_flush_drafts()` — Autonomous background email flushing with suppression checks
+- **Wired into main.py:**
+  - SMS webhook: Added STOP/opt-out detection before AI reply, calls `suppression.honor_opt_out()`
+  - `signalwire_service.py`: Added `transport_health.record()` on every SMS send (success/failure)
+  - `auto_reply.py`: Added suppression check in `fire_lead_draft()` before sending
+- **Inbound email classification:** Enhanced `_company_for_recipients()` to classify brand intent from subject/body content (not just recipient address). Uses keyword scoring to distinguish construction vs Broom Service emails in shared inbox.
+
+#### 3. Copilot System Port
+- **Ported from Construction:**
+  - `copilot_memory.py` — Postgres-backed conversation memory (40-msg history, 10-year retention)
+  - `copilot_ops.py` — Operator tools (calculate, maps, calendar, search, tasks, contacts)
+  - `copilot_tasks.py` — Durable task memory with 1-year retention
+- **Upgraded `con_ai_agent.py`:**
+  - Added `ModelUnavailable` and `ToolBudgetExhausted` exception classes
+  - Added `process_conversation(history, message)` method with full context replay
+  - Proper error surfacing instead of silent fallbacks
+- **Wired into `main.py`:**
+  - Upgraded `/api/copilot` to use `process_conversation()` with history replay
+  - Added `/api/copilot/history` and `/api/copilot/reset` endpoints
+  - Added `_copilot_owner_email()` helper for session-scoped memory
+  - Added `purge_expired()` call on every write to enforce retention
+
+#### 4. Phone, Voice & SMS AI
+- **Ported from Construction:**
+  - `outbound_campaign.py` — Batch outbound AI calls with claim-based dedup, suppression checks, calling-hours gate, daily cap
+  - `scheduled_calls.py` — Durable scheduled callback queue with Postgres persistence
+- **Added routes to `main.py`:**
+  - `POST /api/outbound/call` — Place outbound AI call to a lead, logs to comms_logs and bot_calls
+  - `GET /api/outbound/status` — Check call status by CallSid
+  - `POST /api/scheduled-calls` — Schedule a callback at a specific time
+  - `GET /api/scheduled-calls` — List all pending scheduled callbacks
+- **Brand voice isolation verified:**
+  - Broom Service: 908-7121, STR cleaning knowledge, booking links
+  - Zero cross-contamination with Construction
+
+#### 5. Fixed Production Error
+- **Error:** `📧[emailbot] auto-flush failure: module 'auto_reply' has no attribute 'auto_flush_drafts'`
+- **Root cause:** `email_bot.py` line 763 calls `auto_reply.auto_flush_drafts(flush_db)` but function didn't exist
+- **Solution:** Implemented `auto_flush_drafts()` in `auto_reply.py` with:
+  - Suppression enforcement (DNC/opt-out checks via fire_lead_draft)
+  - Daily send caps (checks `_channel_allowed()` before starting)
+  - Failure resilience (stops after 3 consecutive failures)
+  - Rate limiting (0.6s gap between sends)
+  - Broom Service branding (+1 (757) 908-7121)
+  - Bounded batch (max 50 leads per call)
+
+#### 6. Environment Variable Audit
+- Scanned all `os.getenv()` calls (202 unique variables)
+- Created `.env` and `.env.example` files with all missing variables as empty placeholders
+- Organized by service category (Database, AI, Voice, SMS, Email, Payments, etc.)
+- Documented production secrets location: `/opt/bizstack/hosts.env`
+
+#### 7. Form & Booking Triggers
+- **Rental Analysis form** → `POST /submit-lead` → `email_bot.follow_up_new_lead()` → sends confirmation email + AI callback ✓
+- **Turnover Calculator "Book This Clean"** → `POST /submit-lead` → same flow ✓
+- All triggers hit real Postgres tables and live API endpoints (no stubs)
+
+### Files Modified
+- `main.py` — Added STOP handling, brand classification, Copilot memory, outbound call routes
+- `auto_reply.py` — Fixed construction CTA, added suppression checks, added `auto_flush_drafts()`
+- `signalwire_service.py` — Added transport_health recording
+- `con_ai_agent.py` — Added ModelUnavailable, ToolBudgetExhausted, process_conversation()
+- `construction_knowledge.md` — Fixed phone numbers
+
+### Files Copied from Construction
+- `transport_health.py` — Transport health monitoring
+- `suppression.py` — DNC/opt-out enforcement
+- `copilot_memory.py` — Postgres-backed conversation memory
+- `copilot_ops.py` — Operator tools
+- `copilot_tasks.py` — Durable task memory
+- `outbound_campaign.py` — Batch outbound AI calls
+- `scheduled_calls.py` — Scheduled callback queue
+
+### Compile Status
+- ✅ All Python files compile with zero errors
+- ✅ No import errors or missing dependencies
+
+### Git Commit
+- `83e972f` — "Prompt 1: Clean construction phone references"
+
+---
+
+## Remaining Optional Next Steps
+
+### High Priority
+1. **Enable RESEND_API_KEY fallback** — Currently `EMAIL_TRANSPORT=gmail` only. Add Resend as fallback for when Gmail API quota is exhausted.
+2. **Run live SignalWire SMS test** — Verify 10DLC registration is approved and SMS delivery works end-to-end.
+3. **Pull production .env from droplet** — Run `scp root@159.203.175.39:/opt/bizstack/hosts.env ~/.env.production-backup` to sync latest secrets.
+
+### Medium Priority
+4. **Add Broom Service client portal** — Currently only Construction has client portal. Broom Service hosts need portal access to booking history and invoices.
+5. **Add WebSocket live updates to inventory-tracker** — Currently polls on page load. Add WebSocket for real-time inventory changes.
+6. **Enable Google Maps billing** — Copilot maps tools are dead because GCP project `prismatic-will-507203-k8` has no billing enabled.
+
+### Low Priority
+7. **Set up RudderStack analytics** — Write keys are configured but data plane URL is invalid. Get valid credentials from RudderStack dashboard.
+8. **Enable Accurate Append** — Currently blocked (no subscription). Skip Sherpa covers the same ground, but Accurate Append at 100/month would double the contact lookup capacity.
+
+---
+
+## Session Rules
+
+1. **Always read SESSIONS.md before starting work** — Understand what was done previously
+2. **Append dated entry after finishing work** — Document what you did, files modified, compile status
+3. **Never modify .env files** — Production secrets live on the droplet only
+4. **Never commit .env to Git** — Already in .gitignore
+5. **Run compile checks after every change** — `python3 -m py_compile` for Python
+6. **Verify brand phone isolation** — Broom = 908-7121, Construction = 846-9275, never mix them
+7. **Test suppression before sending** — Every outbound email/SMS must pass suppression.py checks
+8. **Log everything to comms_logs** — Every inbound/outbound communication must be auditable
