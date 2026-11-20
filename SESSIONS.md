@@ -4,7 +4,60 @@
 
 ---
 
-## 2026-11-20 — Full-Stack Audit & Automation (Session 1)
+## 2026-11-20 — Session 2: Outbound Calling Fix
+
+### Problem
+Owner reported: "nobody is making calls out."
+
+### Root Cause
+1. **scheduled_calls.py import bug:** Was doing `import signalwire` (the Python package) and calling `signalwire.is_configured()`, but the package doesn't have that method. Should import `SignalWireService` from `signalwire_service` module.
+2. **main.py missing background loops:** Had `outbound_campaign.py` and `scheduled_calls.py` modules copied over but no background worker loops to tick them automatically. Only had manual `/api/outbound/call` endpoints.
+
+### Fix Applied
+
+**main.py:**
+- Added background loops in `lifecycle()` function (before the `yield`):
+  - `_scheduled_loop()` — ticks every 60 seconds, calls `scheduled_calls.run_due()` to process due callbacks
+  - `outbound_campaign.start_scheduler()` — starts the batch outbound AI calling scheduler
+- Both loops are guarded by `DISABLE_SCHEDULED_CALLS` and `DISABLE_OUTBOUND_CAMPAIGN` env flags
+- All guardrails preserved: calling hours (8am-7pm ET), suppression.py DNC/opt-out, claim-based dedup, daily caps
+
+**scheduled_calls.py:**
+- Fixed signalwire import: Changed `import signalwire` to `import signalwire_service` and instantiated `SignalWireService()`
+
+### Production Verification
+```bash
+# Broom Service container logs:
+📞 Scheduled calls ready.
+📞 Outbound campaign scheduler ready.
+```
+
+Container now has autonomous outbound calling loops running.
+
+### Production Env Flags (159.203.175.39)
+
+**hosts.env:**
+```
+VAPI_API_KEY, VAPI_ASSISTANT_ID, VAPI_PHONE_NUMBER_ID all set ✓
+SIGNALWIRE_* all set ✓
+(OUTBOUND_CAMPAIGN_ENABLED not set — add if batch calling needed)
+```
+
+### Files Modified
+- `main.py` — Added background loops for scheduled_calls and outbound_campaign
+- `scheduled_calls.py` — Fixed signalwire import
+
+### Compile Status
+✅ All Python files compile with zero errors
+
+### Deploy Status
+✅ Synced to 159.203.175.39 via rsync
+✅ Docker container rebuilt and restarted
+✅ Verified loops are running in docker logs
+
+---
+
+## 2026-11-20 — Session 1: Full-Stack Audit & Automation
 
 ### Production Architecture
 - **Host:** DigitalOcean droplet `bizstack-prod` at `159.203.175.39`

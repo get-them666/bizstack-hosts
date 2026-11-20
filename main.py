@@ -1670,6 +1670,45 @@ async def lifecycle(app: FastAPI):
         except Exception as e:
             print(f"⚠️ Lead source scheduler startup skipped: {e}")
 
+    # Scheduled AI callbacks and outbound campaign calling.
+    # These loops tick every 60-120 seconds to process due scheduled_calls and
+    # eligible outbound_campaign leads. All guardrails (calling hours, suppression,
+    # dedup, daily caps) are enforced inside the modules themselves.
+    if not _disabled("DISABLE_SCHEDULED_CALLS"):
+        try:
+            import scheduled_calls
+
+            def _run_scheduled_calls():
+                with psycopg.connect(db_url, row_factory=dict_row) as c:
+                    return scheduled_calls.run_due(c)
+
+            with psycopg.connect(db_url, row_factory=dict_row) as conn:
+                scheduled_calls.ensure_schema(conn)
+
+            def _scheduled_loop():
+                time.sleep(60)  # Initial delay
+                while True:
+                    try:
+                        res = _run_scheduled_calls()
+                        if res.get("due"):
+                            print(f"[scheduled-call] {res}", flush=True)
+                    except Exception as exc:
+                        print(f"[scheduled-call] pass failed: {exc}", flush=True)
+                    time.sleep(60)  # Tick every 60 seconds
+
+            threading.Thread(target=_scheduled_loop, daemon=True, name="scheduled-calls").start()
+            print("📞 Scheduled calls ready.", flush=True)
+        except Exception as exc:
+            print(f"[scheduled-call] could not start: {exc}", flush=True)
+
+    if not _disabled("DISABLE_OUTBOUND_CAMPAIGN"):
+        try:
+            import outbound_campaign
+            outbound_campaign.start_scheduler()
+            print("📞 Outbound campaign scheduler ready.", flush=True)
+        except Exception as exc:
+            print(f"📞[campaign] could not start: {exc}", flush=True)
+
     yield
 
 app = FastAPI(lifespan=lifecycle, docs_url="/swagger", redoc_url="/redoc")
