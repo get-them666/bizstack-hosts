@@ -109,7 +109,7 @@ def notify_owner_email(company_key, *, lead_id, name="", phone="", email="", ser
 
 COMPANIES = {
     "broom": {"name": "Broom Service", "cta": "Call or text us at (757) 908-7121 anytime."},
-    "construction": {"name": "Buildstack Construction", "cta": "Call or text us at (757) 908-7121 anytime."},
+    "construction": {"name": "BuildStack Construction", "cta": "Call or text us at (757) 846-9275 anytime."},
 }
 
 
@@ -901,6 +901,19 @@ def fire_lead_draft(db, company_key, lead_id, *, force=False):
                     note_withheld(db, lead_id, f"{channel} {why}")
                     print(f"[auto-reply {company_key}] lead #{lead_id} {channel} withheld — {why}", flush=True)
                     continue
+            # Suppression list gate: DNC, opt-outs, and internal blocks.
+            # Fail-closed: if the suppression table is unreachable, do not send.
+            try:
+                import suppression as _supp
+                supp_ok, supp_why = _supp.check_outbound(db, channel, recipient)
+                if not supp_ok:
+                    result["why"] = f"suppressed: {supp_why}"
+                    print(f"[auto-reply {company_key}] lead #{lead_id} {channel} suppressed — {supp_why}", flush=True)
+                    continue
+            except Exception as exc:
+                result["why"] = f"suppression check failed: {exc}"
+                print(f"[auto-reply {company_key}] suppression check failed for lead #{lead_id}: {exc}", flush=True)
+                continue
             if not force:
                 ok, why = _channel_allowed(db, "text" if channel == "text" else "email")
                 if not ok:

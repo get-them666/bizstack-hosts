@@ -2930,9 +2930,17 @@ def _inbound_secret_ok(request: Request, secret: str) -> bool:
 
 
 def _company_for_recipients(body) -> str:
-    """Pick the company key from the envelope recipients of an inbound batch."""
+    """Pick the company key from the envelope recipients of an inbound batch.
+
+    Both brands share hello@bizstackperks.com, so the recipient address alone
+    is not enough. This also inspects the subject and body for construction-
+    specific keywords (estimate, bid, roofing, kitchen, permit, etc.) vs.
+    cleaning/STR keywords (turnover, clean, booking, guest, STR, Airbnb).
+    """
     records = body if isinstance(body, list) else [body]
     addrs = []
+    subjects = []
+    bodies = []
     for rec in records:
         if not isinstance(rec, dict):
             continue
@@ -2942,12 +2950,39 @@ def _company_for_recipients(body) -> str:
             addrs.append(to.lower())
         elif isinstance(to, list):
             addrs.extend(str(x).lower() for x in to)
+        subj = (data.get("subject") or "").lower()
+        if subj:
+            subjects.append(subj)
+        txt = (data.get("text") or data.get("body") or "").lower()
+        if txt:
+            bodies.append(txt[:2000])
     blob = " ".join(addrs)
+    text_blob = " ".join(subjects + bodies)
     con_domain = (os.getenv("COMPANY_DOMAIN", "construction.bizstackperks.com") or "").lower()
     if con_domain and con_domain in blob:
         return "construction"
     if "construction" in blob or "buildstack" in blob:
         return "construction"
+    # Content-based classification for shared inbox (hello@bizstackperks.com)
+    _CONSTRUCTION_KEYWORDS = {
+        "estimate", "bid", "roofing", "kitchen", "bathroom", "renovation",
+        "remodel", "permit", "contractor", "construction", "buildstack",
+        "framing", "drywall", "flooring", "siding", "deck", "fence",
+        "addition", "hvac", "plumbing", "electrical", "foundation",
+        "free estimate", "quote", "project", "free walkthrough",
+    }
+    _BROOM_KEYWORDS = {
+        "cleaning", "turnover", "booking", "guest", "str", "airbnb",
+        "vrbo", "rental", "checkout", "check-in", "linen", "laundry",
+        "co-host", "cohost", "broom", "property management", "stay",
+        "house rules", "deep clean", "move-in", "move-out",
+    }
+    con_score = sum(1 for kw in _CONSTRUCTION_KEYWORDS if kw in text_blob)
+    broom_score = sum(1 for kw in _BROOM_KEYWORDS if kw in text_blob)
+    if con_score > broom_score and con_score >= 2:
+        return "construction"
+    if broom_score > con_score and broom_score >= 2:
+        return "broom"
     return "broom"
 
 
@@ -8399,12 +8434,39 @@ async def inbound_sms_webhook(
         cur.execute("INSERT INTO comms_logs (direction, channel, sender, recipient, message_body) VALUES ('inbound', 'sms', %s, %s, %s);", (From, OUTBOUND_SMS_TO, Body))
         db.commit()
 
+    # STOP / UNSUBSCRIBE: honour it before the bot gets a word in. Every lead
+    # with this phone is opted out; the only reply is the confirmation the
+    # carriers require. Ported from construction's SMS webhook.
+    import re as _re
+    _OPT_OUT = _re.compile(
+        r"^\s*(?:please\s+)?(?:stop(?:\s+(?:all|texting|emailing|contacting\s+me))?|unsubscribe|"
+        r"remove\s+me|take\s+me\s+off(?:\s+(?:your|the)\s+list)?|opt\s*out|do\s+not\s+contact(?:\s+me)?|"
+        r"no\s+thanks?|not\s+interested|cancel|quit|end)\s*[.!]*\s*$", _re.I)
+    if _OPT_OUT.match(Body or ""):
+        digits = _re.sub(r"\D", "", From or "")[-10:]
+        with db.cursor() as cur:
+            cur.execute("SELECT id FROM leads WHERE company = 'broom' AND regexp_replace(COALESCE(phone,''), '\\D', '', 'g') LIKE %s;", (f"%{digits}",))
+            ids = [r["id"] for r in cur.fetchall()]
+            db.commit()
+        for lid in ids:
+            try:
+                import suppression
+                suppression.honor_opt_out(db, lid, "sms", Body)
+            except Exception as exc:
+                print(f"[sms] opt-out suppression write failed for {lid}: {exc}", flush=True)
+        print(f"[sms] opt-out from {From}: {len(ids)} lead(s)", flush=True)
+        return Response(content=f"""<?xml version="1.0" encoding="UTF-8"?>
+<Response><Message to="{From}">You're unsubscribed from Broom Service messages and won't hear from us again. Reply START to re-subscribe.</Message></Response>""", media_type="application/xml")
+
     ai_reply = None
     try:
         agent = BusinessAIAgent(tool_handlers=build_tool_handlers(db, stripe_svc))
         ai_reply = agent.process_inbound_text(f"Inbound SMS from {From}: {Body}")
     except Exception as exc:
         print(f"[sms-inbound] agent failed for {From}: {exc}", flush=True)
+
+    if not ai_reply:
+        ai_reply = "Thanks for texting Broom Service! We'll get back to you shortly. Call (757) 908-7121 if it's urgent."
 
     sxml_payload = f"""<?xml version="1.0" encoding="UTF-8"?>
 <Response><Message to="{From}">{xml_escape(ai_reply)}</Message></Response>"""
