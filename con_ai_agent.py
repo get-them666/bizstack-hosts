@@ -6,6 +6,16 @@ from typing import Optional
 from openai import OpenAI
 
 
+class ToolBudgetExhausted(RuntimeError):
+    """A tool kept failing, so the request was stopped instead of grinding on."""
+    pass
+
+
+class ModelUnavailable(RuntimeError):
+    """The model API refused the request for a reason the owner must act on."""
+    pass
+
+
 class BusinessAIAgent:
     """Conversational assistant for Buildstack Construction Co.
 
@@ -481,3 +491,88 @@ TOOL USAGE RULES:
         except Exception as e:
             print(f"⚠️ AI agent fallback triggered: {e}")
             return fallback
+
+    def process_conversation(self, history: list, message: str) -> str:
+        """Process a conversation turn with history. Used by the Copilot with Postgres memory.
+
+        Args:
+            history: List of {"role": "user"|"assistant", "content": "..."} dicts
+            message: The new user message
+
+        Returns:
+            The assistant's reply text
+
+        Raises:
+            ModelUnavailable: If the OpenAI API key is invalid or rate limited
+            ToolBudgetExhausted: If tools keep failing
+        """
+        if not os.getenv("OPENAI_API_KEY"):
+            raise ModelUnavailable("OPENAI_API_KEY is not configured.")
+
+        # Build messages with history
+        messages = [{"role": "system", "content": self._build_system_prompt()}]
+        messages.extend(history)
+        messages.append({"role": "user", "content": message})
+
+        max_tokens = 800 if self._subset == "copilot" else 300
+        tool_failures = 0
+        max_tool_failures = 3
+
+        try:
+            for _ in range(6):
+                response = self.client.chat.completions.create(
+                    model=self._model,
+                    messages=messages,
+                    tools=self._tools() if self._tool_handlers else None,
+                    tool_choice="auto" if self._tool_handlers else None,
+                    max_tokens=max_tokens,
+                    temperature=0.7,
+                )
+                message_obj = response.choices[0].message
+
+                if not message_obj.tool_calls:
+                    return (message_obj.content or "").strip() or "I couldn't generate a response."
+
+                # Process tool calls
+                messages.append({
+                    "role": "assistant",
+                    "content": message_obj.content or "",
+                    "tool_calls": [
+                        {
+                            "id": tc.id,
+                            "type": "function",
+                            "function": {
+                                "name": tc.function.name,
+                                "arguments": tc.function.arguments,
+                            },
+                        }
+                        for tc in message_obj.tool_calls
+                    ],
+                })
+
+                for tc in message_obj.tool_calls:
+                    tool_output = self._execute_tool(tc.function.name, tc.function.arguments)
+                    if '"ok": false' in tool_output.lower() or '"error"' in tool_output.lower():
+                        tool_failures += 1
+                        if tool_failures >= max_tool_failures:
+                            raise ToolBudgetExhausted(
+                                f"Tool {tc.function.name} failed {tool_failures} times. Stopping."
+                            )
+                    messages.append({
+                        "role": "tool",
+                        "tool_call_id": tc.id,
+                        "content": tool_output,
+                    })
+
+            return "I reached the maximum number of tool calls. Please try again with a more specific request."
+
+        except Exception as e:
+            error_str = str(e).lower()
+            if "401" in error_str or "incorrect api key" in error_str or "unauthorized" in error_str:
+                raise ModelUnavailable(f"OpenAI API key is invalid or expired: {e}")
+            if "429" in error_str or "rate limit" in error_str:
+                raise ModelUnavailable(f"OpenAI rate limit exceeded: {e}")
+            if "insufficient_quota" in error_str or "balance" in error_str:
+                raise ModelUnavailable(f"OpenAI quota exhausted: {e}")
+            print(f"⚠️ AI agent error in process_conversation: {e}")
+            return f"Sorry, I encountered an error: {str(e)[:200]}"

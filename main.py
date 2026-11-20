@@ -9598,31 +9598,101 @@ async def copilot_page(request: Request, db=Depends(get_db)):
     if not is_authed:
         return RedirectResponse(url="/login", status_code=status.HTTP_303_SEE_OTHER)
     has_key = bool(os.getenv("OPENAI_API_KEY"))
-    return templates.TemplateResponse(request=request, name="copilot.html", context={
+    resp = templates.TemplateResponse(request=request, name="copilot.html", context={
         "user": {"email": user_email},
         "has_key": has_key,
     })
+    resp.headers["Cache-Control"] = "no-store, must-revalidate"
+    return resp
+
+
+def _copilot_owner_email(request: Request) -> str:
+    """Require an admin session and return its email as the memory scope key."""
+    require_admin(request)
+    actor = None
+    try:
+        import auth_service
+        payload = auth_service.verify_token(request.cookies.get(auth_service.SESSION_COOKIE))
+        if payload and payload.get("role") == "admin":
+            actor = payload
+    except Exception:
+        pass
+    email = (actor or {}).get("email") or (actor or {}).get("sub") or ""
+    email = str(email).strip()
+    if not email:
+        email = os.getenv("ADMIN_EMAIL", "").strip()
+    if not email:
+        from fastapi import HTTPException
+        raise HTTPException(status_code=400, detail="No owner email on session")
+    return email
+
 
 @app.post("/api/copilot")
 async def copilot_chat(request: Request, message: str = Form(...), db=Depends(get_db)):
-    require_admin(request)
+    owner_email = _copilot_owner_email(request)
     msg = (message or "").strip()
     if not msg:
         return JSONResponse({"reply": "Send me a message."})
     if not os.getenv("OPENAI_API_KEY"):
-        return JSONResponse({"reply": "OPENAI_API_KEY is not configured yet, so I can't respond."})
+        return JSONResponse(
+            status_code=503,
+            content={"error": "OPENAI_API_KEY is not configured.", "billing": True},
+        )
+
+    import copilot_memory
+    copilot_memory._ensure_schema(db)
+    history = copilot_memory.load_history(db, "copilot", owner_email)
+
     try:
-        agent = BusinessAIAgent(tool_handlers=_copilot_tool_handlers(db, stripe_svc),
-                                subset="copilot")
-        # Copilot tools are built without an unrestricted send path. Kept as a
-        # distinct helper so the Copilot can never be wired to the raw handlers
-        # by accident, which is what left this site exposed while construction
-        # had been protected since 2026-10-02.
-        reply = agent.process_inbound_text(msg)
+        from con_ai_agent import BusinessAIAgent, ToolBudgetExhausted, ModelUnavailable
+        agent = BusinessAIAgent(
+            knowledge_path="bot_knowledge.md",
+            tool_handlers=_copilot_tool_handlers(db, stripe_svc),
+            subset="copilot",
+        )
+        reply = agent.process_conversation(history, msg)
+    except ToolBudgetExhausted as exc:
+        print(f"🚨 Copilot tool budget exhausted: {exc}")
+        return JSONResponse(
+            status_code=502,
+            content={"error": str(exc), "tooling": True},
+        )
+    except ModelUnavailable as exc:
+        print(f"🚨 Copilot model unavailable: {exc}")
+        return JSONResponse(
+            status_code=503,
+            content={"error": str(exc), "billing": True},
+        )
     except Exception as e:
         print(f"⚠️ Copilot error: {e}")
-        reply = "Sorry — something tripped me up on that one. Try again, or use the dashboard directly."
-    return JSONResponse({"reply": reply or "No reply."})
+        return JSONResponse(
+            status_code=500,
+            content={"error": f"Something went wrong: {str(e)[:200]}"},
+        )
+
+    copilot_memory.append_turn(db, "copilot", owner_email, "user", msg)
+    copilot_memory.append_turn(db, "copilot", owner_email, "assistant", reply)
+    # Enforce retention on every write
+    copilot_memory.purge_expired(db)
+    return JSONResponse({"reply": reply})
+
+
+@app.get("/api/copilot/history")
+async def copilot_history(request: Request, db=Depends(get_db)):
+    """Replay the stored conversation so a refresh doesn't lose the thread."""
+    owner_email = _copilot_owner_email(request)
+    import copilot_memory
+    return JSONResponse(
+        content={"messages": copilot_memory.load_history(db, "copilot", owner_email, limit=200)}
+    )
+
+
+@app.post("/api/copilot/reset")
+async def copilot_reset(request: Request, db=Depends(get_db)):
+    """Forget this conversation. Stored tasks are untouched."""
+    owner_email = _copilot_owner_email(request)
+    import copilot_memory
+    return JSONResponse(content={"ok": True, "cleared": copilot_memory.clear_history(db, "copilot", owner_email)})
 
 # --- Training & onboarding ---
 
