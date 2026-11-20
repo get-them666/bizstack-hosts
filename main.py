@@ -8533,6 +8533,153 @@ async def voice_transcribe(request: Request, db=Depends(get_db)):
 
     return Response(content="", status_code=204)
 
+# --- Outbound AI calls (batch campaign + scheduled callbacks) ----------------
+# Ported from construction_main.py. Broom Service now supports scheduled
+# callbacks and batch outbound AI calls just like Construction.
+
+@app.post("/api/outbound/call")
+async def outbound_call_route(
+    request: Request,
+    lead_id: int = Form(...),
+    notes: str = Form(""),
+    db=Depends(get_db),
+):
+    """Place an outbound AI call to a lead. Returns the SignalWire CallSid."""
+    require_admin(request)
+    with db.cursor() as cur:
+        cur.execute("SELECT phone FROM leads WHERE id = %s;", (lead_id,))
+        row = cur.fetchone()
+    if not row:
+        raise HTTPException(status_code=404, detail="Lead not found")
+    phone = (row.get("phone") or "").strip()
+    if not phone:
+        raise HTTPException(status_code=400, detail="Lead has no phone number")
+
+    # E.164 normalization
+    digits = "".join(ch for ch in phone if ch.isdigit())
+    if len(digits) == 10:
+        to = "+1" + digits
+    elif len(digits) == 11 and digits.startswith("1"):
+        to = "+" + digits
+    elif digits.startswith("+"):
+        to = digits
+    else:
+        to = "+" + digits
+
+    if not signalwire.is_configured():
+        raise HTTPException(status_code=503, detail="SignalWire is not configured")
+
+    # Build SWML URL for the outbound call
+    base_url = os.getenv("APP_BASE_URL", "https://bizstackperks.com").rstrip("/")
+    twiml_url = f"{base_url}/comms/outbound-voice.swml?to={to}&lead_id={lead_id}"
+
+    try:
+        sid = signalwire.create_outbound_call(to, twiml_url)
+        if not sid:
+            raise HTTPException(status_code=500, detail="SignalWire call creation failed")
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Call placement failed: {e}")
+
+    # Log the call
+    with db.cursor() as cur:
+        cur.execute(
+            "INSERT INTO comms_logs (direction, channel, sender, recipient, message_body, lead_id) "
+            "VALUES ('outbound', 'voice', %s, %s, %s, %s);",
+            (signalwire.from_number, to, f"Outbound AI call: {notes or 'no notes'}", lead_id),
+        )
+        cur.execute(
+            "INSERT INTO bot_calls (call_sid, lead_id, direction, status) "
+            "VALUES (%s, %s, 'outbound', 'dialed') ON CONFLICT (call_sid) DO NOTHING;",
+            (sid, lead_id),
+        )
+        db.commit()
+
+    return JSONResponse(content={"ok": True, "call_sid": sid, "to": to})
+
+
+@app.get("/api/outbound/status")
+async def outbound_call_status(request: Request, call_sid: str, db=Depends(get_db)):
+    """Check the status of an outbound call by CallSid."""
+    require_admin(request)
+    if not signalwire.is_configured():
+        raise HTTPException(status_code=503, detail="SignalWire is not configured")
+    try:
+        call = signalwire.client.calls.get(call_sid)
+        return JSONResponse(content={
+            "call_sid": call_sid,
+            "status": call.status,
+            "duration": call.duration,
+            "direction": call.direction,
+            "from": call.from_,
+            "to": call.to,
+        })
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Status check failed: {e}")
+
+
+@app.post("/api/scheduled-calls")
+async def schedule_callback(
+    request: Request,
+    lead_id: int = Form(...),
+    due_at: str = Form(...),
+    reason: str = Form(""),
+    db=Depends(get_db),
+):
+    """Schedule a callback for a lead at a specific time."""
+    require_admin(request)
+    with db.cursor() as cur:
+        cur.execute("SELECT id, phone FROM leads WHERE id = %s;", (lead_id,))
+        row = cur.fetchone()
+    if not row:
+        raise HTTPException(status_code=404, detail="Lead not found")
+    if not row.get("phone"):
+        raise HTTPException(status_code=400, detail="Lead has no phone number")
+
+    try:
+        from datetime import datetime
+        due_dt = datetime.fromisoformat(due_at.replace("Z", "+00:00"))
+    except ValueError:
+        raise HTTPException(status_code=400, detail="Invalid due_at format. Use ISO 8601.")
+
+    try:
+        import scheduled_calls
+        scheduled_calls.ensure_schema(db)
+        call_id = scheduled_calls.schedule(db, lead_id, due_dt, reason[:200])
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Scheduling failed: {e}")
+
+    return JSONResponse(content={"ok": True, "scheduled_call_id": call_id, "due_at": due_at})
+
+
+@app.get("/api/scheduled-calls")
+async def list_scheduled_calls(request: Request, db=Depends(get_db)):
+    """List all pending scheduled callbacks."""
+    require_admin(request)
+    try:
+        import scheduled_calls
+        scheduled_calls.ensure_schema(db)
+        with db.cursor() as cur:
+            cur.execute(
+                "SELECT id, lead_id, due_at, reason, status, call_sid, note, created_at "
+                "FROM scheduled_calls WHERE status = 'pending' ORDER BY due_at ASC LIMIT 100;"
+            )
+            rows = cur.fetchall()
+        calls = []
+        for r in rows:
+            calls.append({
+                "id": r["id"],
+                "lead_id": r["lead_id"],
+                "due_at": r["due_at"].isoformat() if r.get("due_at") else None,
+                "reason": r.get("reason") or "",
+                "status": r["status"],
+                "call_sid": r.get("call_sid") or "",
+                "note": r.get("note") or "",
+            })
+        return JSONResponse(content={"scheduled_calls": calls})
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"List failed: {e}")
+
+
 # --- SWML live voice agent (SignalWire AI conversation with full site knowledge) ---
 
 VOICE_AGENT_PROMPT = """\
