@@ -19,6 +19,17 @@
             </div>
         </div>
 
+        {% if request.query_params.get('onboarding') %}
+        <div class="mb-6 rounded-xl bg-violet-50 border border-violet-200 px-4 py-3 text-sm text-violet-800">
+            ✉️ {{ request.query_params.get('onboarding') }}
+        </div>
+        {% endif %}
+        {% if request.query_params.get('error') %}
+        <div class="mb-6 rounded-xl bg-red-50 border border-red-200 px-4 py-3 text-sm text-red-700">
+            {{ request.query_params.get('error') }}
+        </div>
+        {% endif %}
+
         <!-- Stat Cards -->
         <div class="grid grid-cols-2 lg:grid-cols-4 gap-4 sm:gap-6 mb-10">
             <div class="bg-slate-900 text-white rounded-3xl p-6 shadow-lg shadow-slate-300">
@@ -78,6 +89,10 @@
                                     </div>
                                 </div>
                                 <div class="flex items-center gap-2 shrink-0">
+                                    <form method="POST" action="/api/calendar-events/{{ e['id'] }}/generate-agreement"
+                                          onsubmit="return confirm('Generate Service Agreement and email to client with signing link?\n\nThis will also create a client portal account if one does not exist.');">
+                                        <button type="submit" class="px-2 py-1 bg-violet-50 text-violet-700 text-[10px] font-semibold rounded-full hover:bg-violet-100">✉️ Send Agreement</button>
+                                    </form>
                                     {% if e['payment_status'] == 'paid' %}
                                     <span class="px-2 py-1 bg-emerald-50 text-emerald-700 text-[10px] font-semibold rounded-full">Paid ✓</span>
                                     {% else %}

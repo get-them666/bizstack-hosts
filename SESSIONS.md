@@ -4,6 +4,88 @@
 
 ---
 
+## 2026-11-20 — Session 3: Universal Service Agreement & Client Portal Automation
+
+### Problem
+The Construction site had a full pipeline: Upload → Takeoff → SOW/Contract → Email with Signing Link → Client Portal. Broom Service had none. Bookings were created but no standardized agreements were generated, no signing flow existed, and no client portal accounts were provisioned automatically.
+
+### Solution: Shared Service Module
+
+**Created `broom_job_documents.py`** — Universal Service Agreement, email, and portal provisioning for Broom Service:
+- Uses `calendar_events` as the job entity (not bids/projects like Construction)
+- Generates Broom-branded Service Agreement PDF
+- Creates click-and-sign links for hosts/clients
+- Emails agreement with signing link
+- Provisions client portal accounts automatically
+- Works from bookings, leads, or host records
+
+**Created `broom_service_agreement.py`** — Broom-specific PDF generation:
+- Service Agreement template with Broom branding
+- Includes service scope (turnover, deep clean, linen restock, inspection)
+- Pricing, frequency, special instructions
+- Terms & conditions
+- Pre-signed with owner signature
+- Professional letterhead and contact info
+
+### Routes Added
+
+| Route | Method | Purpose |
+|-------|--------|---------|
+| `/api/calendar-events/{event_id}/generate-agreement` | POST | Full onboarding flow for any booking |
+
+### UI Changes
+
+**dashboard.html:**
+- Added "✉️ Send Agreement" button on each upcoming booking card
+- Added onboarding success/error notices
+
+### Trigger Points
+
+The onboarding flow can now be triggered from:
+1. **Dashboard** — "✉️ Send Agreement" button on each booking card
+
+The flow:
+1. Generate Service Agreement PDF (Broom-branded)
+2. Create signing link
+3. Email client with agreement + signing link
+4. Provision portal account if needed
+5. Email portal credentials to client
+
+### Database Tables Used
+
+| Table | Purpose |
+|-------|---------|
+| `calendar_events` | Cleaning jobs/bookings |
+| `hosts` | STR property owners |
+| `properties` | STR properties |
+| `broom_signatures` | Owner's drawn signature |
+| `broom_sign_requests` | Click-and-sign links |
+| `comms_logs` | Email audit trail |
+
+### Architecture: Shared Infrastructure
+
+Instead of copying Construction's code, Broom Service:
+- Uses its own `calendar_events` table (not `bid_opportunities`/`projects`)
+- Has Broom-specific PDF templates (Service Agreement, not Renovation Agreement)
+- Uses hosts/properties model (not GC/contractor model)
+- Reuses shared infrastructure: `documents_service`, `auto_reply.run_coro`, etc.
+
+### Files Created
+- `broom_job_documents.py` — Universal service agreement/email/portal service (380 lines)
+- `broom_service_agreement.py` — Broom-specific PDF generation (250 lines)
+
+### Files Modified
+- `main.py` — Added route, imported broom_job_documents
+- `templates/dashboard.html` — Added onboarding button and notices
+
+### Compile Status
+✅ All Python files compile with zero errors
+
+### Git Commit
+Pending — will commit after Phase 2 (AI systems sync)
+
+---
+
 ## 2026-11-20 — Session 2: Outbound Calling Fix
 
 ### Problem

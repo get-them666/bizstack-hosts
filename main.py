@@ -48,6 +48,7 @@ import resimply_service
 import training_service
 import enrichment
 import auto_reply
+import broom_job_documents
 import materials_service
 import estimating_service
 import vision_quote
@@ -8262,6 +8263,77 @@ async def create_manual_booking(
         db.commit()
 
     return RedirectResponse(url="/dashboard?booked=1", status_code=303)
+
+
+@app.post("/api/calendar-events/{event_id}/generate-agreement")
+async def generate_service_agreement_route(event_id: int, request: Request, db=Depends(get_db)):
+    """Generate Service Agreement, email to client with signing link, provision portal.
+
+    This is the universal onboarding trigger for Broom Service bookings.
+    The flow: generate agreement → create signing link → email client → provision portal.
+    """
+    require_admin(request)
+
+    with db.cursor() as cur:
+        cur.execute(
+            "SELECT e.*, h.name AS host_name, h.email AS host_email, h.phone AS host_phone, "
+            "h.property_address, p.address AS property_address "
+            "FROM calendar_events e "
+            "LEFT JOIN hosts h ON h.id = e.host_id "
+            "LEFT JOIN properties p ON p.id = e.property_id "
+            "WHERE e.id = %s;",
+            (event_id,),
+        )
+        event = cur.fetchone()
+
+    if not event:
+        raise HTTPException(status_code=404, detail="Booking not found")
+
+    # Build host/property dicts
+    host = {
+        "name": event.get("host_name") or "",
+        "email": event.get("host_email") or "",
+        "phone": event.get("host_phone") or "",
+        "property_address": event.get("property_address") or "",
+    }
+    property = {
+        "address": event.get("property_address") or "",
+    }
+
+    # Build normalized job dict
+    import broom_job_documents
+    job = broom_job_documents._build_job_dict_from_event(dict(event), host, property)
+
+    try:
+        result = broom_job_documents.full_onboarding_flow(db, job)
+    except Exception as exc:
+        logger.warning("[broom] onboarding flow failed for event %s: %s", event_id, exc)
+        return RedirectResponse(
+            url=f"/dashboard?error=" + urllib.parse.quote(f"Onboarding failed: {exc}"[:200]),
+            status_code=status.HTTP_303_SEE_OTHER,
+        )
+
+    if result.get("errors"):
+        error_msg = "; ".join(result["errors"][:3])
+        return RedirectResponse(
+            url=f"/dashboard?error=" + urllib.parse.quote(error_msg[:200]),
+            status_code=status.HTTP_303_SEE_OTHER,
+        )
+
+    notice_parts = []
+    if result.get("email_sent"):
+        notice_parts.append(f"Agreement emailed to {job.get('customer_email')}")
+    if result.get("signing_link"):
+        notice_parts.append("signing link created")
+    if result.get("portal_created"):
+        notice_parts.append(f"portal account created for {result.get('portal_email')}")
+
+    notice = " · ".join(notice_parts) if notice_parts else "Onboarding completed"
+    return RedirectResponse(
+        url=f"/dashboard?onboarding=" + urllib.parse.quote(notice),
+        status_code=status.HTTP_303_SEE_OTHER,
+    )
+
 
 def _first_clean_coupon(db, event_id, customer_name, phone):
     """When the FIRSTCLEAN promo is armed and this is the customer's first-ever
