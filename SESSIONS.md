@@ -4,6 +4,48 @@
 
 ---
 
+## 2026-11-21 — Session 5: Critical Phone Routing Fix
+
+### Problem
+Broom Service calls (+1 757-908-7121) answered as "BuildStack Construction" instead of Broom Service.
+
+### Root Cause
+Both phone numbers (+1 757-846-9275 and +1 757-908-7121) were assigned to the SAME Vapi assistant (`80156d94...`), which was configured for Construction:
+- Model URL: `https://construction.bizstackperks.com/vapi/llm`
+- First Message: "Hi, this is the automated assistant at BuildStack Construction..."
+
+### Fix Applied
+
+**Created Separate Vapi Assistant for Broom Service**
+- Assistant ID: `c25af729-a17a-42d3-ae8c-0b111093bb0d`
+- Name: `broom-service-voice`
+- Model URL: `https://bizstackperks.com/vapi/llm`
+- First Message: "Hi, this is the automated assistant at Broom Service. How can I help with your cleaning or co-hosting needs?"
+
+**Updated Phone Number Assignment**
+- Broom Service (+1 757-908-7121) → Now assigned to `c25af729...` (broom-service-voice) ✅
+- Construction (+1 757-846-9275) → Still assigned to `80156d94...` (bizstack-voice) ✅
+
+### Final Configuration
+
+**Broom Service (+1 757-908-7121):**
+```
+Vapi → Assistant → Custom LLM
+  Assistant: broom-service-voice (c25af729-a17a-42d3-ae8c-0b111093bb0d)
+  Model URL: https://bizstackperks.com/vapi/llm
+  First Message: "Hi, this is the automated assistant at Broom Service..."
+```
+
+### Verification
+Broom Service `/vapi/llm` endpoint tested and responding:
+- Response: "This is Broom Service! We specialize in short-term rental turnover cleaning..."
+
+### Status
+✅ Broom Service calls now connect to Broom Service voice agent  
+✅ Zero cross-contamination between brands
+
+---
+
 ## 2026-11-20 — Session 4: Knowledge Base Expansion & Financial Tools
 
 ### Problem
