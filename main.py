@@ -6747,6 +6747,10 @@ async def settings_page(request: Request, db=Depends(get_db)):
             "auto_dispatch": _auto_dispatch_enabled(db),
             "auto_dispatch_worker_id": _get_setting(db, "auto_dispatch_worker_id", ""),
             "crews": crews,
+            "call_forwarding": {
+                "enabled": (_get_setting(db, "call_forwarding_enabled") or "").lower() in ("1", "true", "yes"),
+                "owner_cell": _get_setting(db, "owner_personal_cell") or "",
+            },
         },
     )
 
@@ -6907,6 +6911,41 @@ async def save_security_settings(request: Request, db=Depends(get_db)):
     else:
         _del_setting(db, "auto_dispatch_worker_id")
     return RedirectResponse(url="/settings?saved=1", status_code=status.HTTP_303_SEE_OTHER)
+
+
+@app.post("/api/settings/call-forwarding")
+async def save_call_forwarding_settings(request: Request,
+                                        call_forwarding_enabled: str = Form(""),
+                                        owner_personal_cell: str = Form(""),
+                                        db=Depends(get_db)):
+    """Store call forwarding preferences.
+
+    When enabled, inbound calls during business hours (8am-7pm ET, Mon-Sat) are
+    forwarded to the owner's personal cell. After hours, the AI assistant handles
+    all calls 24/7. The owner can toggle this on/off from the dashboard.
+    """
+    require_admin(request)
+    
+    # Parse forwarding enabled (checkbox sends "on" when checked, nothing when unchecked)
+    forwarding_enabled = (call_forwarding_enabled or "").lower() in ("1", "true", "yes", "on")
+    _set_setting(db, "call_forwarding_enabled", "true" if forwarding_enabled else "false")
+    
+    # Store owner's personal cell number (strip non-digits, ensure E.164 format)
+    cell_digits = "".join(ch for ch in (owner_personal_cell or "") if ch.isdigit())
+    if cell_digits:
+        if len(cell_digits) == 10:
+            cell_e164 = f"+1{cell_digits}"
+        elif len(cell_digits) == 11 and cell_digits.startswith("1"):
+            cell_e164 = f"+{cell_digits}"
+        else:
+            cell_e164 = f"+{cell_digits}"
+        _set_setting(db, "owner_personal_cell", cell_e164)
+    
+    status_msg = "enabled" if forwarding_enabled else "disabled"
+    return RedirectResponse(
+        url=f"/settings?saved=call-forwarding ({status_msg})#call-forwarding",
+        status_code=status.HTTP_303_SEE_OTHER,
+    )
 
 
 @app.post("/api/subscriptions/ingest")
@@ -9661,6 +9700,10 @@ async def vapi_llm(request: Request, db=Depends(get_db)):
 
     Runs the same voice prompt + tool harness as the SWML agent, so the brains
     stay entirely in this app. Vapi only supplies the transcript + audio.
+    
+    During business hours (8am-7pm ET, Mon-Sat), if call_forwarding is enabled
+    and the owner's personal cell is configured, the first message will instruct
+    the AI to transfer the call immediately.
     """
     try:
         payload = await request.json()
@@ -9668,6 +9711,34 @@ async def vapi_llm(request: Request, db=Depends(get_db)):
         payload = {}
     if not isinstance(payload, dict):
         payload = {}
+
+    # Check business hours and call forwarding for inbound calls
+    forwarding_transfer = None
+    try:
+        messages_in_payload = payload.get("messages", [])
+        # Only check forwarding on the first message of a call (when history is empty or minimal)
+        if len(messages_in_payload) <= 2:
+            with db.cursor() as cur:
+                cur.execute("SELECT value FROM app_settings WHERE key = 'call_forwarding_enabled';")
+                row = cur.fetchone()
+            forwarding_enabled = (row["value"] or "").lower() in ("1", "true", "yes") if row else False
+            
+            if forwarding_enabled:
+                from datetime import datetime
+                from zoneinfo import ZoneInfo
+                now_et = datetime.now(ZoneInfo("America/New_York"))
+                # Business hours: 8am-7pm, Mon-Sat (weekday() < 6)
+                is_business_hours = (8 <= now_et.hour < 19) and (now_et.weekday() < 6)
+                
+                if is_business_hours:
+                    cur.execute("SELECT value FROM app_settings WHERE key = 'owner_personal_cell';")
+                    row = cur.fetchone()
+                    owner_cell = (row["value"] or "").strip() if row else ""
+                    if owner_cell:
+                        forwarding_transfer = owner_cell
+                        print(f"[vapi/llm] Business hours forwarding to {owner_cell}", flush=True)
+    except Exception as exc:
+        print(f"[vapi/llm] Forwarding check failed: {exc}", flush=True)
 
     from openai import OpenAI
     # Voice gets its own base URL rather than sharing OPENAI_BASE_URL.
@@ -9689,6 +9760,43 @@ async def vapi_llm(request: Request, db=Depends(get_db)):
     model = os.getenv("OPENAI_VOICE_MODEL", "gpt-4o-mini")
     messages = _vapi_messages_to_openai(payload)
     tools = _voice_openai_tools() or None
+
+    # If business hours forwarding is active, inject transfer instruction
+    if forwarding_transfer:
+        transfer_instruction = {
+            "role": "system",
+            "content": f"IMPORTANT: This call is during business hours. You MUST immediately transfer this call to {forwarding_transfer} using the transfer_call tool. Do not ask any questions. Do not engage in conversation. Say 'Thank you for calling Broom Service. Connecting you now.' and then call the transfer_call tool with phoneNumber='{forwarding_transfer}'."
+        }
+        # Insert after the first system message
+        for i, msg in enumerate(messages):
+            if msg.get("role") == "system":
+                messages.insert(i + 1, transfer_instruction)
+                break
+        else:
+            messages.insert(0, transfer_instruction)
+        
+        # Add transfer tool if not present
+        if tools:
+            transfer_tool = {
+                "type": "function",
+                "function": {
+                    "name": "transfer_call",
+                    "description": "Transfer the call to the owner's personal cell phone",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "phoneNumber": {
+                                "type": "string",
+                                "description": f"Phone number to transfer to: {forwarding_transfer}"
+                            }
+                        },
+                        "required": ["phoneNumber"]
+                    }
+                }
+            }
+            # Check if transfer_call already exists
+            if not any(t.get("function", {}).get("name") == "transfer_call" for t in tools):
+                tools.append(transfer_tool)
 
     text = _vapi_assistant_text(client, model, messages, tools, db)
     completion_id = "chatcmpl-" + str(uuid.uuid4()).replace("-", "")
