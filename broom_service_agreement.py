@@ -19,14 +19,60 @@ COMPANY_WEBSITE = "bizstackperks.com"
 
 # Service descriptions
 SERVICE_DESCRIPTIONS = {
-    "turnover": "Short-Term Rental Turnover Cleaning",
-    "turnover_cleaning": "Short-Term Rental Turnover Cleaning",
+    "standard": "Standard / Recurring Residential Clean",
+    "recurring": "Standard / Recurring Residential Clean",
+    "turnover": "STR / Airbnb / Vrbo Turnover Clean",
+    "turnover_cleaning": "STR / Airbnb / Vrbo Turnover Clean",
+    "deep": "Deep Cleaning Service",
     "deep_clean": "Deep Cleaning Service",
     "deep_cleaning": "Deep Cleaning Service",
-    "linen_restock": "Linen Restock Service",
-    "linen": "Linen Restock Service",
-    "inspection": "Property Inspection Service",
+    "movein": "Move-In / Move-Out Vacant Clean",
+    "moveout": "Move-In / Move-Out Vacant Clean",
+    "move_in": "Move-In / Move-Out Vacant Clean",
+    "move_out": "Move-In / Move-Out Vacant Clean",
+    "postconstruction": "Post-Construction / Renovation Clean",
+    "post_construction": "Post-Construction / Renovation Clean",
+    "renovation": "Post-Construction / Renovation Clean",
+    "linen_restock": "Off-Site Linen Wash, Fold & Restock",
+    "linen": "Off-Site Linen Wash, Fold & Restock",
+    "inspection": "Pre/Post-Stay STR Inspection",
     "co_hosting": "Co-Hosting Management",
+    "cohosting": "Co-Hosting Management",
+}
+
+# Size-based pricing tables by service type
+PRICING_TABLES = {
+    "standard": {
+        (0, 800): 135, (800, 1600): 175, (1600, 2200): 225,
+        (2200, 3000): 285, (3000, 4000): 350, (4000, 99999): 425,
+    },
+    "turnover": {
+        (0, 800): 150, (800, 1600): 200, (1600, 2200): 275,
+        (2200, 3000): 350, (3000, 4000): 450, (4000, 99999): 550,
+    },
+    "deep": {
+        (0, 800): 250, (800, 1600): 325, (1600, 2200): 425,
+        (2200, 3000): 525, (3000, 4000): 675, (4000, 99999): 825,
+    },
+    "movein": {
+        (0, 800): 325, (800, 1600): 400, (1600, 2200): 500,
+        (2200, 3000): 625, (3000, 4000): 800, (4000, 99999): 950,
+    },
+    "postconstruction": {
+        (0, 800): 350, (800, 1600): 500, (1600, 2200): 675,
+        (2200, 3000): 850, (3000, 4000): 1050, (4000, 99999): 1250,
+    },
+    "inspection": {(0, 99999): 100},
+    "linen": {(0, 3000): 75, (3000, 99999): 100},
+}
+
+# Add-on pricing
+ADDON_PRICING = {
+    "oven": 45, "refrigerator": 45, "fridge": 45,
+    "windows_small": 65, "windows_large": 110,
+    "blinds": 45, "baseboards": 50, "patio": 40,
+    "bbq": 45, "grill": 45, "cabinets": 50,
+    "extra_bathroom": 40, "rush": 75,
 }
 
 # Frequency descriptions
@@ -151,11 +197,29 @@ def build_service_agreement(job: dict) -> bytes:
     pdf.ln(2)
 
     # Service details based on type
-    if "turnover" in service_type.lower() or "clean" in service_type.lower():
+    st = service_type.lower()
+    
+    if "standard" in st or "recurring" in st:
         pdf.set_font("Helvetica", "B", 10)
-        pdf.cell(0, 6, "Turnover Cleaning includes:", new_x="LMARGIN", new_y="NEXT")
+        pdf.cell(0, 6, "Standard Residential Clean includes:", new_x="LMARGIN", new_y="NEXT")
         pdf.set_font("Helvetica", "", 10)
+        tasks = [
+            "• Kitchen surfaces and sink cleaned and sanitized",
+            "• All bathrooms sanitized (toilets, showers, sinks, mirrors)",
+            "• Dusting of all accessible surfaces and furniture",
+            "• Vacuuming all carpets and rugs",
+            "• Mopping all hard floors",
+            "• Trash removal and bin lining",
+            "• Bed making and linen straightening",
+        ]
+        for task in tasks:
+            pdf.cell(5)
+            pdf.cell(0, 5, task, new_x="LMARGIN", new_y="NEXT")
 
+    elif "turnover" in st:
+        pdf.set_font("Helvetica", "B", 10)
+        pdf.cell(0, 6, "STR Turnover Clean includes:", new_x="LMARGIN", new_y="NEXT")
+        pdf.set_font("Helvetica", "", 10)
         tasks = [
             "• All linens stripped and remade with fresh linens",
             "• All surfaces cleaned, sanitized, and disinfected",
@@ -163,25 +227,87 @@ def build_service_agreement(job: dict) -> bytes:
             "• Kitchen cleaned (appliances, countertops, sink, microwave)",
             "• Floors vacuumed and mopped",
             "• Trash removed and bins lined",
-            "• Dusting of all accessible surfaces",
-            "• Photo verification of completed work",
+            "• Consumables restocked (toilet paper, soap, coffee, etc.)",
+            "• Damage check and inventory assessment",
+            "• Timestamped photo verification of every room",
         ]
-
         for task in tasks:
-            pdf.cell(5)  # Indent
+            pdf.cell(5)
             pdf.cell(0, 5, task, new_x="LMARGIN", new_y="NEXT")
 
-    elif "linen" in service_type.lower():
+    elif "deep" in st:
         pdf.set_font("Helvetica", "B", 10)
-        pdf.cell(0, 6, "Linen Restock includes:", new_x="LMARGIN", new_y="NEXT")
+        pdf.cell(0, 6, "Deep Cleaning includes (everything in Standard PLUS):", new_x="LMARGIN", new_y="NEXT")
+        pdf.set_font("Helvetica", "", 10)
+        tasks = [
+            "• Hand-wiped baseboards, doors, and frames",
+            "• Light switches, outlet covers, and ceiling fans",
+            "• Vent covers and window sills detailed",
+            "• Heavy shower/tub and grout scrubbing",
+            "• Cabinet fronts and drawer exteriors",
+            "• Behind/under movable furniture",
+            "• All Standard Clean tasks listed above",
+        ]
+        for task in tasks:
+            pdf.cell(5)
+            pdf.cell(0, 5, task, new_x="LMARGIN", new_y="NEXT")
+
+    elif "movein" in st or "moveout" in st or "move" in st:
+        pdf.set_font("Helvetica", "B", 10)
+        pdf.cell(0, 6, "Move-In / Move-Out Vacant Clean includes:", new_x="LMARGIN", new_y="NEXT")
+        pdf.set_font("Helvetica", "", 10)
+        tasks = [
+            "• Everything in Deep Cleaning (see above)",
+            "• Inside all empty cabinets and drawers",
+            "• Inside closets and pantry shelves",
+            "• Inside oven (standard inclusion)",
+            "• Inside refrigerator and freezer (standard inclusion)",
+            "• VRLTA deposit-ready photo documentation",
+        ]
+        for task in tasks:
+            pdf.cell(5)
+            pdf.cell(0, 5, task, new_x="LMARGIN", new_y="NEXT")
+
+    elif "postconstruction" in st or "renovation" in st or "post" in st:
+        pdf.set_font("Helvetica", "B", 10)
+        pdf.cell(0, 6, "Post-Construction / Renovation Clean includes:", new_x="LMARGIN", new_y="NEXT")
+        pdf.set_font("Helvetica", "", 10)
+        tasks = [
+            "• HEPA vacuuming fine drywall/sawdust from walls, ceilings, vents",
+            "• Cabinet interiors and exteriors wiped clean",
+            "• Fixture and hardware detailing",
+            "• Window track cleaning",
+            "• Sticker and paint speck removal",
+            "• Multi-pass floor detailing",
+        ]
+        for task in tasks:
+            pdf.cell(5)
+            pdf.cell(0, 5, task, new_x="LMARGIN", new_y="NEXT")
+
+    elif "linen" in st:
+        pdf.set_font("Helvetica", "B", 10)
+        pdf.cell(0, 6, "Off-Site Linen Service includes:", new_x="LMARGIN", new_y="NEXT")
         pdf.set_font("Helvetica", "", 10)
         pdf.multi_cell(0, 6, "• Fresh linen sets for all beds\n• Towel restock (bath, hand, washcloth)\n• Basic supplies restock (toilet paper, paper towels, soap)")
 
-    elif "inspection" in service_type.lower():
+    elif "inspection" in st:
         pdf.set_font("Helvetica", "B", 10)
         pdf.cell(0, 6, "Inspection includes:", new_x="LMARGIN", new_y="NEXT")
         pdf.set_font("Helvetica", "", 10)
         pdf.multi_cell(0, 6, "• Walk-through inspection of property\n• Photo report of condition\n• Written summary of any issues or maintenance needs")
+
+    # Add-ons section
+    add_ons = job.get("add_ons") or []
+    if add_ons:
+        pdf.ln(3)
+        pdf.set_font("Helvetica", "B", 10)
+        pdf.cell(0, 6, "Add-On Services:", new_x="LMARGIN", new_y="NEXT")
+        pdf.set_font("Helvetica", "", 10)
+        for addon in add_ons:
+            addon_name = addon.get("name", "")
+            addon_price = addon.get("price", 0)
+            pdf.cell(5)
+            pdf.cell(0, 5, f"• {addon_name}: {_money(addon_price)}", new_x="LMARGIN", new_y="NEXT")
 
     pdf.ln(3)
 

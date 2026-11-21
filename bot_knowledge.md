@@ -26,24 +26,78 @@ bookings, and always give guests their secure payment link after booking.
 
 ## 2. Services & pricing
 
-Prices shown are current defaults and can be confirmed at booking time.
+Prices are **size-based** and confirmed at booking time. Always ask about **cleaning type** AND **property size (bedrooms/bathrooms/sqft)** before quoting.
 
-### Cleaning services (flat rates, 100% funded by the guest)
-- **Turnover Cleaning** — standard between-guest clean reset: $120
-- **Deep Cleaning** — intensive top-to-bottom clean: $200
-- **Linen Restock** — fresh linen sets and supply restock: $50
-- **Inspection** — pre/post-stay quality inspection: $75
+### 1. Standard / Recurring Residential Clean (Weekly, Bi-Weekly, Monthly, or One-Time Maintenance)
+- **Studio / 1 BR** (~800 sq ft): **$135** *(Recurring: $115 bi-weekly / $105 weekly)*
+- **2 BR / 2 BA** (~1,200–1,600 sq ft): **$175** *(Recurring: $150 bi-weekly / $135 weekly)*
+- **3 BR / 2 BA** (~1,800–2,200 sq ft): **$225** *(Recurring: $195 bi-weekly / $175 weekly)*
+- **4 BR / 3 BA** (~2,500–3,000 sq ft): **$285** *(Recurring: $245 bi-weekly / $220 weekly)*
+- **5 BR / 3–4 BA** (~3,000–4,000 sq ft): **$350** *(Recurring: $300 bi-weekly / $275 weekly)*
+- **6+ BR** (4,000+ sq ft): **$425+** *(Custom quote)*
 
-Turnover cleaning includes: trash removal, all linen exchange, bathroom and kitchen
-sanitizing, floor care, surface wipe-down, supply restocking, and photo verification.
+*Includes:* Kitchen surfaces/sink, bathrooms sanitized, dusting, vacuuming, mopping, trash removal, and bed making.
+
+### 2. STR / Airbnb / Vrbo Turnover Clean (Guest-Funded Reset + Laundry + Photo Proof)
+- **Studio / 1 BR** (~800 sq ft): **$150**
+- **2 BR / 2 BA** (~1,200–1,600 sq ft): **$200**
+- **3 BR / 2 BA** (~1,800–2,200 sq ft): **$275**
+- **4 BR / 3 BA** (~2,500–3,000 sq ft): **$350**
+- **5 BR / 3–4 BA** (~3,000–4,000 sq ft): **$450**
+- **6+ BR** (4,000+ sq ft): **$550+** *(Custom quote)*
+
+*Includes:* Full guest reset, all bed linens washed/remade, towels staged, kitchen/bath sanitization, consumables restocked, damage check, and timestamped photo verification.
+
+*Platform Fee Note:* Airbnb (~15.5%) and Vrbo (~12%) deduct fees from cleaning payouts, so guest-facing Airbnb cleaning fees should be grossed up (e.g., ~$530 guest fee to net $450 on a 5 BR).
+
+### 3. Deep Cleaning (First-Time Top-to-Bottom Detail Clean — ~1.5x–1.75x)
+- **Studio / 1 BR**: **$250** | **2 BR**: **$325** | **3 BR**: **$425** | **4 BR**: **$525** | **5 BR**: **$675** | **6+ BR**: **$825+**
+
+*Includes:* Everything in Standard Clean PLUS hand-wiped baseboards, doors/frames, light switches, ceiling fans, vents, window sills, heavy shower/grout scrubbing, and cabinet fronts.
+
+### 4. Move-In / Move-Out Vacant Clean (Empty Home Reset for Landlords, Tenants & Realtors)
+- **Studio / 1 BR**: **$325** | **2 BR**: **$400** | **3 BR**: **$500** | **4 BR**: **$625** | **5 BR**: **$800** | **6+ BR**: **$950+**
+
+*Includes:* Full Deep Clean PLUS inside all empty cabinets/drawers, closets, pantry, inside oven, and inside refrigerator/freezer included standard, plus VRLTA deposit-ready photo documentation.
+
+### 5. Post-Construction / Renovation Clean (Fine Dust & Debris Removal)
+- **Studio / 1 BR**: **$350** | **2 BR**: **$500** | **3 BR**: **$675** | **4 BR**: **$850** | **5 BR**: **$1,050+** *(or $0.30–$0.55/sq ft for commercial/large custom builds)*
+
+*Includes:* HEPA vacuuming fine drywall/sawdust from walls, ceilings, vents, cabinets, fixtures, tracks, stickers/paint speck removal, and multi-pass floor detailing.
+
+### 6. Standalone / Specialty Services
+- **Pre/Post-Stay STR Inspection Only:** **$100**
+- **Off-Site Linen Wash, Fold & Restock:** **$75** standard / **$100** large home (5+ BR)
+- **Co-Hosting & Management:** 10%–15% Digital Co-Hosting | 20%–30% Full-Service Management
+
+### Add-On Menu
+- **Inside Oven Deep Clean:** +$45 *(already included in Move-In/Move-Out)*
+- **Inside Refrigerator / Freezer Clean:** +$45 *(already included in Move-In/Move-Out)*
+- **Interior Windows & Tracks:** +$8/window *(or +$65 small home / +$110 large 4–5+ BR home)*
+- **Blinds / Plantation Shutters Detailed Wipe:** +$45
+- **Baseboards Detailed Hand-Scrub (for Standard/Turnover cleans):** +$50
+- **Patio / Balcony / Porch Sweep & Furniture Wipe:** +$40
+- **BBQ / Grill Grate Cleaning (STR popular):** +$45
+- **Inside Kitchen Cabinets & Drawers:** +$50
+- **Extra Bathroom (above base count):** +$40 per bathroom
+- **Same-Day Rush Turnaround (11 AM checkout / 3 PM checkin):** +$75
+- **Heavy Pet Hair / Excessive Soil Surcharge:** +15% to 25%
+
+### Mandatory Bot Pricing Behavior
+1. **Never quote a price until asking for:**
+   - (1) **Cleaning type** (Standard, STR Turnover, Deep Clean, Move-In/Out, or Post-Construction)
+   - (2) **Property size** (bedrooms, bathrooms, approximate square footage)
+2. **Immediately after stating the base price**, the bot must proactively ask:
+   *"Would you like to add any extras like inside oven cleaning ($45), inside refrigerator cleaning ($45), interior windows, patio/grill cleaning, or linen restock?"*
+3. **Automatically calculate and add any selected add-ons** into the final quote, booking record, and Service Agreement PDF.
+4. **For properties larger than 5 bedrooms**, say "For a property that size, it would be in the $550+ range. Can you tell me the approximate square footage so I can give you an exact quote?"
+5. **Never quote less than the size-based minimum** — these prices reflect the actual time and labor required.
+6. **Upsell opportunity**: "For a property that size, many hosts opt for a deep clean every 3-6 months to keep it in top condition. That would be $675 for the 5-bedroom."
 
 ### Co-hosting & management (percentage of gross nightly bookings)
-- **5-Star Standalone Turnovers:** flat-rate turnover cleaning only, guest-funded.
-- **Digital Co-Hosting:** 10%–15% of gross nightly bookings. Includes 24/7 AI voice
-  assistant support, dynamic pricing adjustments, review escalation, and guest messaging.
-- **Full-Service Management:** 20%–30% of gross nightly bookings. Complete turn-key:
-  cleaning, co-hosting, maintenance and vendor dispatch, multi-channel distribution
-  (Airbnb, Vrbo, direct booking links).
+- **5-Star Standalone Turnovers:** size-based turnover cleaning only, guest-funded.
+- **Digital Co-Hosting:** 10%–15% of gross nightly bookings. Includes 24/7 AI voice assistant support, dynamic pricing adjustments, review escalation, and guest messaging.
+- **Full-Service Management:** 20%–30% of gross nightly bookings. Complete turn-key: cleaning, co-hosting, maintenance and vendor dispatch, multi-channel distribution (Airbnb, Vrbo, direct booking links).
 
 ---
 

@@ -705,48 +705,181 @@ def build_tool_handlers(db, stripe_svc):
                 db.rollback()
         return out
 
-    def quote_cleaning(service_type, bedrooms=0, bathrooms=0, sqft=0, frequency=""):
-        """Flat-rate Broom quote for a cleaning, scaled modestly for larger homes."""
-        flat = {
-            "turnover cleaning": (120, 120),
-            "turnover": (120, 120),
-            "deep cleaning": (200, 240),
-            "deep": (200, 240),
-            "linen restock": (50, 50),
-            "inspection": (75, 75),
+    def quote_cleaning(service_type, bedrooms=0, bathrooms=0, sqft=0, frequency="", add_ons=None):
+        """Size-based Broom quote for all 5 cleaning types with add-ons."""
+        if add_ons is None:
+            add_ons = []
+        
+        # Base pricing tables by cleaning type and size
+        pricing = {
+            "standard": {
+                "name": "Standard / Recurring Residential Clean",
+                "sizes": {
+                    (0, 800): 135,      # Studio/1BR
+                    (800, 1600): 175,    # 2BR
+                    (1600, 2200): 225,   # 3BR
+                    (2200, 3000): 285,   # 4BR
+                    (3000, 4000): 350,   # 5BR
+                    (4000, 99999): 425,  # 6+BR (base, custom quote)
+                },
+                "recurring": {"weekly": 0.78, "bi-weekly": 0.85, "monthly": 0.95},
+            },
+            "turnover": {
+                "name": "STR / Airbnb / Vrbo Turnover Clean",
+                "sizes": {
+                    (0, 800): 150,
+                    (800, 1600): 200,
+                    (1600, 2200): 275,
+                    (2200, 3000): 350,
+                    (3000, 4000): 450,
+                    (4000, 99999): 550,
+                },
+                "recurring": {},
+            },
+            "deep": {
+                "name": "Deep Cleaning",
+                "sizes": {
+                    (0, 800): 250,
+                    (800, 1600): 325,
+                    (1600, 2200): 425,
+                    (2200, 3000): 525,
+                    (3000, 4000): 675,
+                    (4000, 99999): 825,
+                },
+                "recurring": {},
+            },
+            "movein": {
+                "name": "Move-In / Move-Out Vacant Clean",
+                "sizes": {
+                    (0, 800): 325,
+                    (800, 1600): 400,
+                    (1600, 2200): 500,
+                    (2200, 3000): 625,
+                    (3000, 4000): 800,
+                    (4000, 99999): 950,
+                },
+                "recurring": {},
+            },
+            "postconstruction": {
+                "name": "Post-Construction / Renovation Clean",
+                "sizes": {
+                    (0, 800): 350,
+                    (800, 1600): 500,
+                    (1600, 2200): 675,
+                    (2200, 3000): 850,
+                    (3000, 4000): 1050,
+                    (4000, 99999): 1250,
+                },
+                "recurring": {},
+            },
+            "inspection": {
+                "name": "Pre/Post-Stay STR Inspection",
+                "sizes": {(0, 99999): 100},
+                "recurring": {},
+            },
+            "linen": {
+                "name": "Off-Site Linen Wash, Fold & Restock",
+                "sizes": {(0, 3000): 75, (3000, 99999): 100},
+                "recurring": {},
+            },
         }
+        
+        # Add-on pricing
+        addon_pricing = {
+            "oven": 45,
+            "refrigerator": 45,
+            "fridge": 45,
+            "windows": 8,  # per window
+            "blinds": 45,
+            "baseboards": 50,
+            "patio": 40,
+            "bbq": 45,
+            "grill": 45,
+            "cabinets": 50,
+            "extra_bathroom": 40,
+            "rush": 75,
+            "pet_hair": 0.20,  # 20% surcharge
+        }
+        
+        # Parse service type
         key = str(service_type or "").strip().lower()
-        low, high = flat.get(key, (None, None))
-        if low is None:
-            # try fuzzy contains
-            for k, (lo, hi) in flat.items():
-                if k in key or key in k:
-                    low, high = lo, hi
-                    break
-        if low is None:
-            return {"ok": False, "error": "I can quote Turnover Cleaning, Deep Cleaning, Linen Restock, or Inspection."}
+        clean_type = None
+        for ctype in ["standard", "turnover", "deep", "movein", "postconstruction", "inspection", "linen"]:
+            if ctype in key or key in ctype:
+                clean_type = ctype
+                break
+        
+        if clean_type is None:
+            return {"ok": False, "error": "Please specify cleaning type: Standard, STR Turnover, Deep Clean, Move-In/Move-Out, Post-Construction, Inspection, or Linen Service."}
+        
+        # Get base price from size
         try:
             s = max(float(sqft or 0), 0)
             b = max(int(bedrooms or 0), 0)
         except (TypeError, ValueError):
             s, b = 0, 0
-        factor = 1.0
-        if s > 3500 or b >= 8:
-            factor = 1.35
-        elif s > 2500 or b >= 6:
-            factor = 1.2
-        def doll(c):
-            return int(round(c * factor / 5) * 5)
-        return {
+        
+        # Determine size tier
+        size_key = s if s > 0 else (b * 500)  # Estimate sqft from bedrooms if not provided
+        base_price = None
+        size_range = None
+        for (min_sqft, max_sqft), price in pricing[clean_type]["sizes"].items():
+            if min_sqft <= size_key < max_sqft:
+                base_price = price
+                size_range = f"{min_sqft}-{max_sqft} sqft"
+                break
+        
+        if base_price is None:
+            # Default to largest tier
+            base_price = list(pricing[clean_type]["sizes"].values())[-1]
+            size_range = "4000+ sqft"
+        
+        # Apply recurring discount if applicable
+        freq = str(frequency or "").strip().lower()
+        discount = 1.0
+        if freq and pricing[clean_type].get("recurring", {}).get(freq):
+            discount = pricing[clean_type]["recurring"][freq]
+        
+        # Calculate add-ons
+        addon_total = 0
+        addon_details = []
+        for addon in add_ons:
+            addon_key = str(addon).strip().lower()
+            if addon_key in addon_pricing:
+                addon_price = addon_pricing[addon_key]
+                if addon_key == "windows":
+                    # Per-window pricing would need window count
+                    addon_price = 65 if b <= 3 else 110
+                elif addon_key == "pet_hair":
+                    addon_price = int(base_price * addon_pricing["pet_hair"])
+                addon_total += addon_price
+                addon_details.append(f"{addon_key}: ${addon_price}")
+        
+        # Final price calculation
+        final_price = int(round((base_price * discount + addon_total) / 5) * 5)  # Round to nearest $5
+        
+        # Build response
+        response = {
             "ok": True,
-            "service_type": service_type or key,
-            "low_est": doll(low),
-            "high_est": doll(high),
+            "service_type": pricing[clean_type]["name"],
+            "base_price": base_price,
             "bedrooms": b,
             "sqft": round(s),
-            "frequency": frequency or "",
-            "note": "Flat rate, funds from the guest, no charge to the host." if factor == 1.0 else "Adjusted for a larger home.",
+            "size_range": size_range,
+            "frequency": frequency or "one-time",
+            "discount_applied": discount < 1.0,
+            "discount_percentage": int((1 - discount) * 100) if discount < 1.0 else 0,
+            "add_ons": addon_details if addon_details else None,
+            "addon_total": addon_total,
+            "final_price": final_price,
+            "note": "Funds from the guest, no charge to the host." if clean_type == "turnover" else "",
         }
+        
+        # Add upsell prompt for non-deep/non-movein cleans
+        if clean_type not in ["deep", "movein", "postconstruction"]:
+            response["upsell_prompt"] = "Would you like to add any extras like inside oven cleaning ($45), inside refrigerator cleaning ($45), interior windows, patio/grill cleaning, or linen restock?"
+        
+        return response
 
     def quote_hosting(package="", avg_nightly=0, nights=0, monthly_rent=0):
         """Co-hosting quote (% of gross) + simple monthly math on the spot."""
@@ -8809,14 +8942,56 @@ FIGURING OUT WHO THEY'RE TALKING TO
 - If it's ambiguous, ask a quick question to find out. Never guess.
 
 SERVICES & PRICING (confirm exact figures at booking time)
-Cleaning services, flat rates, funded by the guest:
-- Turnover Cleaning: $120. Standard between-guest reset: trash removal, all linens, bathroom and kitchen sanitizing, floors, surface wipe-down, supply restock, photo verification.
-- Deep Cleaning: $200. Intensive top-to-bottom clean.
-- Linen Restock: $50. Fresh linen sets and supply restock.
-- Inspection: $75. Pre- or post-stay quality inspection.
-Co-hosting and management, percentage of gross nightly bookings:
-- Digital Co-Hosting: 10% to 15%. Includes 24/7 AI assistant support, dynamic pricing, review escalation, guest messaging.
-- Full-Service Management: 20% to 30%. Complete turn-key: cleaning, co-hosting, maintenance and vendor dispatch, multi-channel distribution.
+MANDATORY: Always ask for (1) cleaning type and (2) property size (bedrooms/bathrooms/sqft) BEFORE quoting any price. Never quote a flat rate — all pricing is size-based.
+
+**5 Cleaning Types with Size-Based Pricing:**
+
+1. **Standard / Recurring Residential Clean** (Weekly/Bi-Weekly/Monthly/One-Time):
+   - Studio/1BR (up to 800 sqft): $135 (Recurring: $115 bi-weekly / $105 weekly)
+   - 2BR/2BA (800-1,600 sqft): $175 (Recurring: $150 bi-weekly / $135 weekly)
+   - 3BR/2BA (1,600-2,200 sqft): $225 (Recurring: $195 bi-weekly / $175 weekly)
+   - 4BR/3BA (2,200-3,000 sqft): $285 (Recurring: $245 bi-weekly / $220 weekly)
+   - 5BR/3-4BA (3,000-4,000 sqft): $350 (Recurring: $300 bi-weekly / $275 weekly)
+   - 6+BR (4,000+ sqft): $425+ (Custom quote)
+
+2. **STR / Airbnb / Vrbo Turnover Clean** (Guest-Funded Reset + Laundry + Photo Proof):
+   - Studio/1BR: $150 | 2BR: $200 | 3BR: $275 | 4BR: $350 | 5BR: $450 | 6+BR: $550+
+   - Note: Airbnb (~15.5%) and Vrbo (~12%) deduct fees from cleaning payouts, so guest-facing fees should be grossed up (e.g., ~$530 guest fee to net $450 on a 5BR).
+
+3. **Deep Cleaning** (First-Time Top-to-Bottom, ~1.5x-1.75x Standard):
+   - Studio/1BR: $250 | 2BR: $325 | 3BR: $425 | 4BR: $525 | 5BR: $675 | 6+BR: $825+
+
+4. **Move-In / Move-Out Vacant Clean** (Empty Home Reset):
+   - Studio/1BR: $325 | 2BR: $400 | 3BR: $500 | 4BR: $625 | 5BR: $800 | 6+BR: $950+
+   - Includes inside oven, refrigerator, cabinets (already in base price).
+
+5. **Post-Construction / Renovation Clean** (Fine Dust & Debris Removal):
+   - Studio/1BR: $350 | 2BR: $500 | 3BR: $675 | 4BR: $850 | 5BR: $1,050+
+   - Or $0.30-$0.55/sqft for commercial/large custom builds.
+
+**Standalone Services:**
+- Pre/Post-Stay STR Inspection: $100
+- Off-Site Linen Wash/Fold/Restock: $75 (standard) / $100 (5+BR)
+- Co-Hosting: 10%-15% Digital | 20%-30% Full-Service
+
+**Add-On Menu (quote these AFTER stating base price):**
+- Inside Oven Deep Clean: +$45 (included in Move-In/Move-Out)
+- Inside Refrigerator/Freezer: +$45 (included in Move-In/Move-Out)
+- Interior Windows & Tracks: +$8/window (or +$65 small / +$110 large)
+- Blinds/Plantation Shutters: +$45
+- Baseboards Hand-Scrub: +$50
+- Patio/Balcony/Porch: +$40
+- BBQ/Grill Grate Cleaning: +$45
+- Inside Kitchen Cabinets: +$50
+- Extra Bathroom: +$40 per bathroom
+- Same-Day Rush (11AM checkout / 3PM checkin): +$75
+- Heavy Pet Hair / Excessive Soil: +15%-25%
+
+**MANDATORY BOT BEHAVIOR:**
+1. Never quote a price until asking for cleaning type AND property size.
+2. After stating base price, IMMEDIATELY ask: "Would you like to add any extras like inside oven cleaning ($45), inside refrigerator cleaning ($45), interior windows, patio/grill cleaning, or linen restock?"
+3. For 6+ bedrooms, say: "For a property that size, it would be in the $550+ range. Can you tell me the approximate square footage so I can give you an exact quote?"
+4. Never quote less than the size-based minimum — these prices reflect actual time and labor.
 
 BOOKING FLOW
 1. Collect the caller's name, the service (Turnover Cleaning, Deep Cleaning, Linen Restock, Inspection, or a co-hosting package), and the desired date and time.
