@@ -48,6 +48,7 @@ import resimply_service
 import training_service
 import enrichment
 import auto_reply
+import copilot_ops
 import broom_job_documents
 import materials_service
 import estimating_service
@@ -1016,6 +1017,7 @@ def build_tool_handlers(db, stripe_svc):
         "reorder_report": reorder_report,
         "find_people": find_people,
         "navigation_guide": navigation_guide,
+        **copilot_ops.build_financial_tools(db, "broom"),
     }
 
 @asynccontextmanager

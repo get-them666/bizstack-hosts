@@ -4,6 +4,66 @@
 
 ---
 
+## 2026-11-20 — Session 4: Knowledge Base Expansion & Financial Tools
+
+### Problem
+The AI systems (Vapi Voice, Copilot, Email) lacked deep domain expertise in:
+- Broom Service cleaning chemistry, surface care protocols
+- Virginia STR law, local zoning, transient occupancy taxes
+- Broom Service banking, payment flows, profit margins
+
+And the Copilot lacked financial tools for booking invoice lookup and expense logging.
+
+### Solution: Expanded Knowledge Base + Financial Tools
+
+**Broom Service (`bot_knowledge.md`) — Added 3 sections:**
+
+- **Section 12: Cleaning Chemistry & Surface Care**
+  - Surface-safe protocols (quartz, granite, hardwood, LVP, stainless steel, tile)
+  - Stain & odor remediation (blood, wine, grease, mold, pet urine, ink)
+  - Bio-safe vs commercial disinfectants
+  - Post-construction deep cleans (3-phase process)
+
+- **Section 13: Virginia STR Law & Local Rules**
+  - VRLTA (security deposits, turnover documentation, notice requirements)
+  - Chesapeake / Virginia Beach / Norfolk STR zoning rules
+  - Transient occupancy taxes (5-6.5% by city)
+  - Licensing, bonding & insurance requirements
+  - Co-hosting agreements (digital 10-15%, full-service 20-30%)
+
+- **Section 14: Broom Service Banking & Transactions**
+  - Automated booking payment links (Stripe checkout flow)
+  - Recurring billing for regular hosts
+  - Security deposit / damage billing
+  - Co-hosting owner payout splits (monthly ACH)
+  - Cleaner per-job payouts (weekly ACH)
+  - Supply cost tracking (supplies_inventory table)
+  - Per-turnover profit margins (48.7% for turnover, 39.5% for deep clean, 61.6% for co-hosting)
+
+**Financial Tools Added:**
+
+Broom Service (`copilot_ops.py`):
+- `lookup_booking_invoice(event_id)` — Check payment status, amount, worker payout for a booking
+- `log_expense(event_id, category, description, amount_cents, vendor)` — Log supply receipts, job expenses
+
+**Security Guardrails:**
+- Financial tools only available in Copilot (admin-only context)
+- Never expose raw bank account/routing numbers or API keys
+- Internal P&L, margin, worker payout rates restricted to authenticated owner sessions
+
+### Files Modified
+- `bot_knowledge.md` — Added 3 sections (cleaning chemistry, VA STR law, banking)
+- `copilot_ops.py` — Added `build_financial_tools()` with `lookup_booking_invoice` and `log_expense`
+- `main.py` — Imported `copilot_ops`, wired financial tools into `build_tool_handlers()`
+
+### Compile Status
+✅ All Python files compile with zero errors
+
+### Git Commit
+Pending
+
+---
+
 ## 2026-11-20 — Session 3: Universal Service Agreement & Client Portal Automation
 
 ### Problem

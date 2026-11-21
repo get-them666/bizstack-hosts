@@ -109,6 +109,82 @@ def calculate(expression: str = "") -> dict:
     return {"ok": True, "expression": expression.strip(), "result": value}
 
 
+def build_financial_tools(db, company: str = "broom"):
+    """Return financial tool handlers for booking invoice lookup and expense logging.
+
+    These tools are admin-only (Copilot context). They query the calendar_events
+    and ledger_entries tables without exposing bank details or API keys.
+    """
+    def lookup_booking_invoice(event_id: int = 0) -> dict:
+        """Check payment status, amount, and worker payout for a booking."""
+        if not event_id:
+            return {"ok": False, "error": "Provide event_id (booking id)."}
+        try:
+            with db.cursor() as cur:
+                cur.execute(
+                    "SELECT e.id, e.customer_name, e.service_type, e.amount_cents, "
+                    "e.payment_status, e.stripe_session_id, e.worker_pay_cents, "
+                    "w.name AS worker_name "
+                    "FROM calendar_events e LEFT JOIN workers w ON w.id = e.worker_id "
+                    "WHERE e.id = %s;",
+                    (event_id,),
+                )
+                event = cur.fetchone()
+            if not event:
+                return {"ok": False, "error": f"Booking #{event_id} not found."}
+            amount = float(event.get("amount_cents") or 0) / 100
+            worker_pay = float(event.get("worker_pay_cents") or 0) / 100
+            margin = amount - worker_pay if worker_pay else 0
+            return {
+                "ok": True,
+                "event_id": event_id,
+                "customer_name": event.get("customer_name") or "",
+                "service_type": event.get("service_type") or "",
+                "amount": f"${amount:.2f}",
+                "payment_status": event.get("payment_status") or "unpaid",
+                "stripe_session_id": event.get("stripe_session_id") or "",
+                "worker_name": event.get("worker_name") or "",
+                "worker_pay": f"${worker_pay:.2f}" if worker_pay else "$0.00",
+                "margin": f"${margin:.2f}" if worker_pay else "N/A (no worker assigned)",
+            }
+        except Exception as exc:
+            return {"ok": False, "error": f"Booking invoice lookup failed: {exc}"}
+
+    def log_expense(event_id: int = 0, category: str = "supplies",
+                    description: str = "", amount_cents: int = 0, vendor: str = "") -> dict:
+        """Log a supply receipt or job expense to a booking."""
+        if not event_id:
+            return {"ok": False, "error": "Provide event_id (booking id)."}
+        if amount_cents <= 0:
+            return {"ok": False, "error": "Amount must be positive (in cents)."}
+        try:
+            with db.cursor() as cur:
+                cur.execute(
+                    "INSERT INTO ledger_entries (tx_type, ref_type, ref_id, description, amount_cents) "
+                    "VALUES ('expense', 'calendar_event', %s, %s, %s) RETURNING id;",
+                    (event_id, f"{category}: {description}" if description else category, amount_cents),
+                )
+                entry_id = cur.fetchone()["id"]
+            db.commit()
+            return {
+                "ok": True,
+                "entry_id": entry_id,
+                "event_id": event_id,
+                "category": category,
+                "description": description,
+                "amount": f"${amount_cents / 100:.2f}",
+                "vendor": vendor,
+                "message": f"Expense logged to booking #{event_id}.",
+            }
+        except Exception as exc:
+            return {"ok": False, "error": f"Expense logging failed: {exc}"}
+
+    return {
+        "lookup_booking_invoice": lookup_booking_invoice,
+        "log_expense": log_expense,
+    }
+
+
 # Search models, cheapest first. `OPENAI_SEARCH_MODEL` overrides the whole list.
 #
 # `gpt-4o-mini-search-preview` and `web_search_preview` are what this used to
