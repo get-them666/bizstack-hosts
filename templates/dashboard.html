@@ -85,7 +85,7 @@
                                     </div>
                                     <div class="min-w-0">
                                         <p class="text-sm font-bold text-slate-800 truncate">{{ e['customer_name'] }}</p>
-                                        <p class="text-xs text-slate-500">{{ e['start_time'].strftime('%b %d at %I:%M %p') }} · {{ e['service_type'] }}</p>
+                                        <p class="text-xs text-slate-500">{{ e['start_time']|format_eastern("%b %-d at %-I:%M %p") }} · {{ e['service_type'] }}</p>
                                     </div>
                                 </div>
                                 <div class="flex items-center gap-2 shrink-0">

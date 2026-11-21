@@ -166,7 +166,7 @@
                                     {% if lead['referral_code'] %}<a href="/hosts?source=referral" class="ml-1 text-[10px] font-mono text-indigo-600 hover:underline">@{{ lead['referral_code'] }}</a>{% endif %}
                                 </td>
                                 <td class="px-6 py-4 text-slate-500 max-w-[150px] truncate">{{ lead['listing_url'] or '—' }}</td>
-                                <td class="px-6 py-4 text-slate-500">{{ lead['created_at'].strftime('%b %d, %Y') }}</td>
+                                <td class="px-6 py-4 text-slate-500">{{ lead['created_at']|format_eastern("%b %-d, %Y") }}</td>
                                 <td class="px-6 py-4">
                                     {% if lead['status'] == 'host' %}
                                     <span class="px-2 py-1 bg-emerald-50 text-emerald-700 text-[10px] font-semibold rounded-full">Converted to host</span>
