@@ -4,6 +4,35 @@
 
 ---
 
+## 2026-11-21 — Session 7: Call Forwarding System
+
+### Problem
+Owner couldn't receive OTP calls (Yelp, Google, etc.) on business lines because the AI assistant was intercepting all inbound calls 24/7.
+
+### Solution: Business Hours Call Forwarding
+
+**Implemented for both business lines:**
+- **Construction:** +1 757-846-9275 (SignalWire → voice.swml endpoint)
+- **Broom Service:** +1 757-908-7121 (Vapi → /vapi/llm endpoint)
+
+**How it works:**
+1. During business hours (8am-7pm ET, Mon-Sat): Calls forward to owner's personal cell (+1 252-665-5891)
+2. After hours (7pm-8am ET, Sun): AI assistant answers 24/7
+3. Dashboard toggle: Owner can enable/disable forwarding from Settings page
+
+### Files Modified
+- `main.py` — Modified /vapi/llm endpoint, added /api/settings/call-forwarding route
+- `templates/settings.html` — Added call forwarding section
+
+### Database
+- `call_forwarding_enabled`: "true"
+- `owner_personal_cell`: "+12526655891"
+
+### Git Commit
+**Broom Service:** `a5ee3e7` — "Add call forwarding: business hours routing to owner's personal cell, dashboard toggle"
+
+---
+
 ## 2026-11-21 — Session 6: Global Timestamp Fix & Call Log Cleanup
 
 ### Problem
