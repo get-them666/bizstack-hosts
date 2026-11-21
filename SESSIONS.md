@@ -4,6 +4,81 @@
 
 ---
 
+## 2026-11-21 — Session 6: Global Timestamp Fix & Call Log Cleanup
+
+### Problem
+All timestamps across the UI were displaying in raw UTC format (`2026-11-21 01:12:48+00:00`), making evening calls after 7:00 PM EST appear as tomorrow's date. Additionally, the Phone Bot call log "What was said" column was showing raw system prompts (`[session ...] System: LEGAL REQUIRED BEHAVIOUR...`) instead of actual caller/AI dialogue.
+
+### Solution
+
+**1. Created `format_eastern` Jinja2 Filter**
+- Added to `main.py`
+- Converts UTC timestamps to Eastern Time (America/New_York)
+- Formats as clean human-readable strings: `Nov 21, 2026 • 8:12 PM EST`
+- Handles datetime objects, ISO strings, and timezone-aware/naive datetimes
+- Falls back gracefully if conversion fails
+
+**2. Updated Templates to Use Filter**
+
+- `comms.html` — All communication logs use `|format_eastern` with system prompt filtering
+- `leads.html` — Lead creation timestamps use `|format_eastern`
+- `dashboard.html` — Booking timestamps use `|format_eastern`
+
+**System prompt filtering:** Call log "What was said" column strips `[session ...] System:` prefixes, showing only actual dialogue
+
+**3. Backend Scheduling Verification**
+- App already uses `APP_TZ = ZoneInfo("America/New_York")` for all scheduling
+- Outbound campaign calling hours (8am-7pm Eastern) ✅
+- Scheduled callbacks ✅
+- Lead follow-up timing ✅
+- All date/time comparisons ✅
+
+### Files Modified
+
+- `main.py` — Added `format_eastern` Jinja2 filter function
+- `templates/comms.html` — Updated timestamps, filtered system prompts
+- `templates/leads.html` — Updated timestamps
+- `templates/dashboard.html` — Updated timestamps
+
+### Deployment
+- Synced updated files to production via rsync
+- Rebuilt and restarted container (`hosts`)
+- Verified container is healthy and running
+
+### Result
+
+**Before:**
+```
+2026-11-21 01:12:48+00:00  (UTC, shows as tomorrow)
+```
+
+**After:**
+```
+Nov 21 • 8:12 PM EST  (clean Eastern Time)
+```
+
+**Call log preview:**
+```
+Before: [session abc123] System: LEGAL REQUIRED BEHAVIOUR FOR THIS OUTBOUND CALL...
+After:  Hi, this is the automated assistant at Broom Service...
+```
+
+### Git Commit
+
+**Broom Service:** `c414d06` — "Global timestamp fix: add format_eastern Jinja2 filter, convert UTC to Eastern Time, filter system prompts from call logs"
+- 4 files changed, 53 insertions, 4 deletions
+
+Pushed to `origin/main`.
+
+### Status
+✅ All timestamps display in Eastern Time with clean formatting  
+✅ System prompts filtered from call log previews  
+✅ Backend scheduling already uses America/New_York  
+✅ Container rebuilt and restarted  
+✅ All changes committed and pushed
+
+---
+
 ## 2026-11-21 — Session 5: Critical Phone Routing Fix
 
 ### Problem
