@@ -40,6 +40,13 @@ Cross-brand session run from the Broom repo against the BuildStack Construction 
 ✅ Copilot 500 resolved
 ⚠️ Droplet construction repo is behind GitHub `origin/main` (2716c91 vs 9381ebd); a full sync is still pending
 
+## 2026-11-22 — Session 10: Vendor Cold Outreach (construction)
+
+- 5 cold vendor emails sent: Lawson Realty (mfeehery@lawsoncompanies.com, Procurement), Keyrenter (info@keyrenterhamptonroads.com), PMI Virginia (patti@pmivirginia.com), Osprey PM (info@ospreypm.com), VBCDC (adminservices@vbcdc.org).
+- Sent via `documents_service.send_email` after `suppression.check_outbound`; all 5 logged to `comms_logs` (external_id `vendor-outreach-1..5`).
+- First drafts saved locally at `~/bizstack-vendor-outreach/` (`emails.json`, `firstservice_facility_solutions.md`, `README.txt`).
+- Caveats: no DPOR license number is on file; no W-9/COI scans exist on the droplet — see the local README.
+
 ---
 
 ## 2026-11-22 — Session 8: Owner Alerts & Tracerfy Integration
