@@ -4,6 +4,44 @@
 
 ---
 
+## 2026-11-22 — Session 9: Construction Permit Outreach & Copilot 500 Fix
+
+### Scope
+Cross-brand session run from the Broom repo against the BuildStack Construction production app.
+
+### Work Completed
+
+**1. Permit-owner email outreach (construction)**
+- 61 uncontacted (`status='new'`) construction leads had a real email address.
+- Sent 60 personalized first-touch emails (one shared address deduplicated); every send passed `suppression_list`, the contact policy, daily caps, and wrote `comms_logs`.
+- 60 leads moved to `contacted`; all drafts cleared.
+- Lead #2416 replied "Unsubscribe" within two minutes. Opt-out recorded (`suppression_list` #15), `do_not_contact=true`, pending draft and `next_action` cleared.
+- Excluded 1,246 `@lead.local` placeholders and all federal `.gov`/`.mil` contacts.
+
+**2. Broom Service leads**
+- 83 `status='new'` rows have an email, but none is deliverable: 40 are `sam-gov` federal contacts (policy-blocked) and 43 are `@lead.local` placeholders.
+
+**3. Copilot 500**
+- `/api/copilot` on construction was returning 500: `copilot_ops` had no `build_financial_tools`.
+- Added the function to the deployed `/opt/bizstack/construction/copilot_ops.py`, hot-copied it into the container, restarted, and verified 57 Copilot handlers build.
+- GitHub `origin/main` already contains this function; the droplet was running an older commit.
+
+### Files Modified
+- `/opt/bizstack/construction/copilot_ops.py` (production hotfix)
+- `/opt/bizstack/construction/SESSIONS.md`
+- `SESSIONS.md` (this entry)
+
+### Compile Status
+✅ `python3 -m py_compile copilot_ops.py` — zero errors
+
+### Status
+✅ 60/60 outreach emails delivered
+✅ 1 unsubscribe honored
+✅ Copilot 500 resolved
+⚠️ Droplet construction repo is behind GitHub `origin/main` (2716c91 vs 9381ebd); a full sync is still pending
+
+---
+
 ## 2026-11-22 — Session 8: Owner Alerts & Tracerfy Integration
 
 ### Problem
