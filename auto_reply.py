@@ -131,6 +131,9 @@ _NOT_A_PERSON = {
     # permit_service._seed_demo writes this as contractor_name and it reaches
     # leads.name, where it printed "Hi Self,".
     "self", "owner", "homeowner", "owner-builder", "property owner", "n/a",
+    # Company suffixes that shouldn't be greeted as a person
+    "llc", "l.l.c", "inc", "incorporated", "corp", "corporation", "company", "co",
+    "lp", "l.p", "llp", "l.l.p", "ltd", "limited", "partners", "group", "holdings",
 }
 
 
@@ -192,11 +195,11 @@ def _build_message(company_key, co_name, quote=None, **ctx):
     if source == "permit_finder":
         lines = [
             greeting,
-            f"We noticed a recent permit for work at {address}" if address else "We came across your project recently,"
-            + (f" ({service})" if service else ""),
-            "Buildstack Construction is available for an estimate"
+            f"A building permit was recently filed for {address}" if address else "We're reaching out to property owners in your area,"
+            + (f" for {service} work" if service else "") + ".",
+            f"{co_name} is a local contractor serving the Hampton Roads area."
             + quote_line
-            + " We'd love to walk through it with you this week. Free, no obligation.",
+            + " If you're considering bids for the project, we'd be happy to provide a free estimate.",
         ]
         return " ".join(lines) + footer
 
@@ -207,7 +210,7 @@ def _build_message(company_key, co_name, quote=None, **ctx):
             "We are reviewing the requirements and intend to submit a response"
             + (f" for {service}" if service else "")
             + ". Please let us know if additional documentation or a site visit is needed to complete our bid.",
-            "Our team is available at (757) 908-7121 to coordinate next steps.",
+            f"Our team is available at {COMPANIES[company_key]['cta'].split('at ')[1].split(' anytime')[0]} to coordinate next steps.",
         ]
         return " ".join(lines) + footer
 
