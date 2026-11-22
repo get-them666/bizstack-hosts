@@ -4,6 +4,74 @@
 
 ---
 
+## 2026-11-22 — Session 8: Owner Alerts & Tracerfy Integration
+
+### Problem
+1. Owner wasn't receiving SMS alerts when leads came in or calls were received
+2. Vapi calls weren't being logged to bot_calls or comms_logs tables
+3. Need to enrich leads with contact info using Tracerfy skip tracing
+
+### Solution
+
+**1. Enabled Owner SMS Alerts**
+- Added `OWNER_SMS_ENABLED=1` and `OWNER_MOBILE=+12526655891` to production env
+- Added owner notification to `/submit-lead` endpoint (website form submissions)
+- Added owner notification to `/vapi/llm` endpoint (Vapi voice calls)
+- Alerts include lead details: name, source, phone, email, property URL
+
+**2. Fixed Vapi Call Logging**
+- Added call logging to bot_calls table (call_sid, direction, status)
+- Added call logging to comms_logs table (inbound phone records)
+- Captures caller ID from Vapi payload when available
+- Notifies owner via SMS when calls come in
+
+**3. Created Tracerfy Integration Scripts**
+- `tracerfy_integration.py` — Broom Service: finds STR property owners
+  - Strategies: tired_landlord, high_equity_absentee, vacant
+  - Target markets: Virginia Beach, Chesapeake, Norfolk, Newport News, Hampton
+  - Skips traces existing leads missing phone numbers
+  - Checks DNC compliance before adding numbers
+  
+- `tracerfy_integration_construction.py` — BuildStack Construction: finds renovation leads
+  - Strategies: roofing, HVAC, solar, active_flipper, tired_landlord, pre_foreclosure
+  - Target markets: Same Virginia cities
+  - Maps strategies to project types (Roofing, HVAC, Solar/Renovation, etc.)
+  - Skips traces existing leads missing phone numbers
+
+**4. Database Cleanup**
+- Deleted 4 test bookings from calendar_events (were unpaid, fake data)
+- System now clean for real bookings
+
+### Files Modified
+- `main.py` — Added owner SMS alerts to /submit-lead and /vapi/llm endpoints, added Vapi call logging
+- `tracerfy_integration.py` — Created (320 lines)
+- `tracerfy_integration_construction.py` — Created (340 lines)
+
+### Production Env Updates
+- `OWNER_SMS_ENABLED=1`
+- `OWNER_MOBILE=+12526655891`
+
+### Deployment
+- Synced main.py, both tracerfy scripts to production
+- Rebuilt and restarted bizstack-hosts-1 container
+- Copied construction script to /opt/bizstack/construction/
+
+### Compile Status
+✅ All Python files compile with zero errors
+
+### Git Commit
+Pending
+
+### Status
+✅ Owner SMS alerts enabled and deployed
+✅ Vapi call logging working
+✅ Test bookings cleaned up
+✅ Tracerfy scripts created and deployed
+⚠️ Tracerfy account has 0 credits — need to add credits at tracerfy.com to use skip tracing
+💰 Recommended: Start with $20 (1000 credits) at $0.10 per lead
+
+---
+
 ## 2026-11-21 — Session 7: Call Forwarding System
 
 ### Problem

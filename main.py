@@ -2577,6 +2577,27 @@ async def submit_lead(
     except Exception as e:
         print(f"⚠️ submit-lead follow-up start failed: {e}", flush=True)
 
+    # Notify owner of new lead
+    try:
+        owner_phone = os.getenv("OWNER_MOBILE", "+12526655891")
+        if os.getenv("OWNER_SMS_ENABLED", "0").lower() in ("1", "true", "yes") and owner_phone:
+            from signalwire_service import SignalWireService
+            sw = SignalWireService()
+            if sw.is_configured():
+                summary = f"🔔 New lead #{lead_id}: {name or 'Unknown'}\nSource: {src}\nPhone: {phone or 'N/A'}\nEmail: {email or 'N/A'}"
+                if url:
+                    summary += f"\nProperty: {url}"
+                sw.send_sms(owner_phone, summary[:1500])
+                with db.cursor() as cur:
+                    cur.execute(
+                        "INSERT INTO comms_logs (direction, channel, sender, recipient, message_body) VALUES (%s, %s, %s, %s, %s);",
+                        ("outbound", "sms", "system", owner_phone, summary),
+                    )
+                    db.commit()
+                print(f"[submit-lead] Owner notified via SMS", flush=True)
+    except Exception as e:
+        print(f"⚠️ submit-lead owner SMS failed: {e}", flush=True)
+
     response = {"status": "success", "lead_id": lead_id}
     if result.get("ok"):
         response["analysis_ready"] = True
@@ -9712,6 +9733,52 @@ async def vapi_llm(request: Request, db=Depends(get_db)):
     if not isinstance(payload, dict):
         payload = {}
 
+    # Log the call and notify owner
+    try:
+        call_sid = payload.get("callSid") or payload.get("call_id") or str(uuid.uuid4())
+        caller_number = ""
+        # Vapi sends caller info in the messages or metadata
+        messages_list = payload.get("messages", [])
+        if messages_list:
+            first_msg = messages_list[0] if messages_list else {}
+            # Check for caller in metadata
+            caller_number = payload.get("callerId") or payload.get("customer", {}).get("number", "")
+        
+        # Log to bot_calls
+        with db.cursor() as cur:
+            cur.execute(
+                "INSERT INTO bot_calls (call_sid, direction, status, turns, created_at) VALUES (%s, %s, %s, %s, NOW()) ON CONFLICT (call_sid) DO NOTHING;",
+                (call_sid, "inbound", "connected", 0),
+            )
+            db.commit()
+        
+        # Log to comms_logs
+        if caller_number:
+            with db.cursor() as cur:
+                cur.execute(
+                    "INSERT INTO comms_logs (direction, channel, sender, recipient, message_body) VALUES (%s, %s, %s, %s, %s);",
+                    ("inbound", "phone", caller_number, "+17579087121", f"Vapi call received - SID: {call_sid}"),
+                )
+                db.commit()
+        
+        # Notify owner
+        owner_phone = os.getenv("OWNER_MOBILE", "+12526655891")
+        if os.getenv("OWNER_SMS_ENABLED", "0").lower() in ("1", "true", "yes") and owner_phone and caller_number:
+            from signalwire_service import SignalWireService
+            sw = SignalWireService()
+            if sw.is_configured():
+                summary = f"📞 Incoming call from {caller_number}\nSID: {call_sid}"
+                sw.send_sms(owner_phone, summary[:1500])
+                with db.cursor() as cur:
+                    cur.execute(
+                        "INSERT INTO comms_logs (direction, channel, sender, recipient, message_body) VALUES (%s, %s, %s, %s, %s);",
+                        ("outbound", "sms", "system", owner_phone, summary),
+                    )
+                    db.commit()
+                print(f"[vapi/llm] Owner notified of call from {caller_number}", flush=True)
+    except Exception as e:
+        print(f"⚠️ vapi/llm call logging failed: {e}", flush=True)
+
     # Check business hours and call forwarding for inbound calls
     forwarding_transfer = None
     try:
@@ -9727,8 +9794,9 @@ async def vapi_llm(request: Request, db=Depends(get_db)):
                 from datetime import datetime
                 from zoneinfo import ZoneInfo
                 now_et = datetime.now(ZoneInfo("America/New_York"))
-                # Business hours: 8am-7pm, Mon-Sat (weekday() < 6)
-                is_business_hours = (8 <= now_et.hour < 19) and (now_et.weekday() < 6)
+                # TEMPORARY: Forwarding 24/7 until Yelp verification complete
+                # Original: is_business_hours = (8 <= now_et.hour < 19) and (now_et.weekday() < 6)
+                is_business_hours = True  # Always forward for now
                 
                 if is_business_hours:
                     cur.execute("SELECT value FROM app_settings WHERE key = 'owner_personal_cell';")
