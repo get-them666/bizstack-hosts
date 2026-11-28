@@ -209,6 +209,10 @@ def skip_trace(address: str) -> dict:
 
     Returns {} when no provider key is set. This is the only path that produces
     a homeowner name and phone; Google's APIs do not return either.
+
+    A 401/402/403/429 means the provider will refuse every remaining call in
+    this pass (bad key, unpaid balance, or rate limit), so it is reported as
+    ``quota_blocked`` and the caller stops paying that round-trip per lead.
     """
     providers = _skip_trace_providers()
     if not providers or not address:
@@ -236,6 +240,8 @@ def skip_trace(address: str) -> dict:
             data = json.loads(resp.read().decode())
     except urllib.error.HTTPError as exc:
         print(f"[lead-research] {provider} skip-trace HTTP {exc.code} for {cleaned}", flush=True)
+        if exc.code in (401, 402, 403, 429):
+            return {"quota_blocked": True, "status": exc.code, "provider": provider}
         return {}
     except Exception as exc:
         print(f"[lead-research] {provider} skip-trace failed for {cleaned}: {exc}", flush=True)
@@ -250,8 +256,13 @@ def skip_trace(address: str) -> dict:
 
 # --- top level --------------------------------------------------------------
 
-def research_address(address: str) -> dict:
-    """Everything discoverable about one address, from every available source."""
+def research_address(address: str, *, allow_skip_trace: bool = True) -> dict:
+    """Everything discoverable about one address, from every available source.
+
+    ``allow_skip_trace=False`` keeps the free Google half and skips the paid
+    provider, which is how one quota error stops the rest of a batch from
+    repeating the same failed call.
+    """
     result = {"address": address, "resolved": False, "owner_name": "", "phone": "",
               "website": "", "sources": [], "parts": {}}
     if not address:
@@ -273,14 +284,23 @@ def research_address(address: str) -> dict:
         result["owner_name"] = result["owner_name"] or business.get("name", "")
         result["sources"].append("google-places")
 
-    traced = skip_trace(address)
-    if traced:
-        result["owner_name"] = result["owner_name"] or traced.get("owner_name", "")
-        result["phone"] = result["phone"] or traced.get("phone", "")
-        result["sources"].append(f"skiptrace:{traced.get('provider')}")
+    if allow_skip_trace:
+        traced = skip_trace(address)
+        if traced.get("quota_blocked"):
+            result["quota_blocked"] = True
+            result["sources"].append("skiptrace:blocked")
+        elif traced:
+            result["owner_name"] = result["owner_name"] or traced.get("owner_name", "")
+            result["phone"] = result["phone"] or traced.get("phone", "")
+            result["sources"].append(f"skiptrace:{traced.get('provider')}")
+    else:
+        result["sources"].append("skiptrace:skipped-quota")
 
     if not result["phone"] and not result["website"]:
-        result["why"] = result.get("why") or "no business or owner found at this address"
+        result["why"] = result.get("why") or (
+            "skip trace skipped: provider out of credits"
+            if result.get("quota_blocked") or not allow_skip_trace
+            else "no business or owner found at this address")
     return result
 
 
@@ -290,8 +310,15 @@ def research_leads(db, company_key: str, limit: int = 50) -> dict:
     Only fills empty fields, never overwrites an existing contact, and records
     the attempt in leads.notes so unresolved leads are auditable instead of
     looking untouched.
+
+    A lead that already has a real email is deliberately excluded by the query
+    below: it is already reachable, so the paid provider must not be spent on
+    it, and the email bot's own sweep stages/sends its first touch without any
+    lookup. A zero-credit error from the provider stops further paid calls for
+    this pass only; the free Google half and the email sweep keep running.
     """
-    counts = {"examined": 0, "enriched": 0, "unresolved": 0, "skipped_contactable": 0, "errors": 0}
+    counts = {"examined": 0, "enriched": 0, "unresolved": 0,
+              "skipped_contactable": 0, "quota_skipped": 0, "errors": 0}
     with db.cursor() as cur:
         cur.execute(
             # email is selected and tested below: a lead that already has a real
@@ -309,18 +336,26 @@ def research_leads(db, company_key: str, limit: int = 50) -> dict:
         )
         rows = cur.fetchall()
 
+    quota_blocked = False
     for row in rows:
         counts["examined"] += 1
         address = guess_address(row.get("name") or "", row.get("address") or "")
         if not address:
             counts["unresolved"] += 1
             continue
+        skipped_paid = quota_blocked
         try:
-            found = research_address(address)
+            found = research_address(address, allow_skip_trace=not skipped_paid)
         except Exception as exc:
             counts["errors"] += 1
             print(f"[lead-research] lead {row['id']} failed: {exc}", flush=True)
             continue
+        if skipped_paid:
+            counts["quota_skipped"] += 1
+        if found.get("quota_blocked"):
+            quota_blocked = True
+            print(f"[lead-research] {company_key}: paid lookup out of credits; "
+                  f"remaining leads this pass use the free sources only", flush=True)
 
         updates = {}
         if not (row.get("phone") or "").strip() and found.get("phone"):

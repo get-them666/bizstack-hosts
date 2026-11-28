@@ -856,13 +856,35 @@ def ensure_lead_reply(db, company_key, *, name="", phone="", email="", service="
     return {"sent": sent, "staged": staged, "msg": msg}
 
 
-def fire_lead_draft(db, company_key, lead_id, *, force=False):
+def fire_lead_draft(db, company_key, lead_id, *, force=False, skip_channels=None):
     """Send a staged draft reply for a lead (the owner 'Send this reply' action).
 
     Reads the draft stored on the lead, sends via the best channel, logs it, marks
-    the lead contacted, and clears the draft. Manual fire still honors the daily
-    caps and address scrub, but returns per-channel reasons when blocked."""
-    result = {"sent": False, "why": ""}
+    the lead contacted, and clears the draft. With ``force=False`` it also honors
+    the daily caps and the cadence policy. ``force=True`` is the owner's manual
+    override: only suppression and the transport gates still apply.
+
+    ``skip_channels`` is used by a batch sweep to drop only the channels whose
+    transport has already failed repeatedly. A text draft that also has a real
+    email still falls through to the healthy email leg.
+
+    ``result["attempts"]`` records every channel the function actually tried:
+    ``{"channel", "ok", "transport", "why"}``. ``transport`` is true only for a
+    transport/config fault that will repeat for the next draft; policy holds
+    (suppression, cadence, daily cap) are false so a batch circuit-breaker never
+    counts them.
+    """
+    result = {"sent": False, "why": "", "attempts": []}
+    skip = {str(c).strip().lower() for c in (skip_channels or ())}
+
+    def _note(channel, ok, transport=False, why=""):
+        result["attempts"].append({
+            "channel": channel,
+            "ok": bool(ok),
+            "transport": bool(transport),
+            "why": str(why or "")[:200],
+        })
+
     if not lead_id:
         result["why"] = "no lead id"
         return result
@@ -881,6 +903,12 @@ def fire_lead_draft(db, company_key, lead_id, *, force=False):
         body = draft.split("\n", 1)[1] if "\n" in draft else draft
         candidate_channel = "text" if draft.startswith("[BOT DRAFT REPLY – text") else "email"
         candidate_channels = ["text", "email"] if candidate_channel == "text" else ["email", "text"]
+        candidate_channels = [c for c in candidate_channels if c not in skip]
+        if not candidate_channels:
+            result["why"] = "every draft channel is circuit-broken for this sweep"
+            print(f"[auto-reply {company_key}] lead #{lead_id} skipped — "
+                  f"no healthy channel left", flush=True)
+            return result
         # A lead who has replied is out of the automated cadence; the owner
         # restarts it manually.
         if not force and _lead_replied(db, lead_id):
@@ -892,15 +920,18 @@ def fire_lead_draft(db, company_key, lead_id, *, force=False):
             if channel == "email":
                 recipient = (lead.get("email") or "").strip()
                 if not _smoke_recipient_email(recipient):
+                    result["why"] = result["why"] or "no usable email address"
                     continue
             else:
                 recipient = _phone_e164(lead.get("phone"))
                 if not _valid_phone(recipient):
+                    result["why"] = result["why"] or "no usable phone number"
                     continue
             if not force:
                 ok, why = contact_policy_allows(db, recipient, channel, lead_id)
                 if not ok:
                     result["why"] = why
+                    _note(channel, False, why=why)
                     note_withheld(db, lead_id, f"{channel} {why}")
                     print(f"[auto-reply {company_key}] lead #{lead_id} {channel} withheld — {why}", flush=True)
                     continue
@@ -908,19 +939,25 @@ def fire_lead_draft(db, company_key, lead_id, *, force=False):
             # Fail-closed: if the suppression table is unreachable, do not send.
             try:
                 import suppression as _supp
-                supp_ok, supp_why = _supp.check_outbound(db, channel, recipient)
+                # suppression.py speaks "sms", not "text". Passing "text" left
+                # phone="" so a DNC phone entry was never consulted for a text.
+                supp_channel = "sms" if channel == "text" else channel
+                supp_ok, supp_why = _supp.check_outbound(db, supp_channel, recipient)
                 if not supp_ok:
                     result["why"] = f"suppressed: {supp_why}"
+                    _note(channel, False, why=result["why"])
                     print(f"[auto-reply {company_key}] lead #{lead_id} {channel} suppressed — {supp_why}", flush=True)
                     continue
             except Exception as exc:
                 result["why"] = f"suppression check failed: {exc}"
+                _note(channel, False, why=result["why"])
                 print(f"[auto-reply {company_key}] suppression check failed for lead #{lead_id}: {exc}", flush=True)
                 continue
             if not force:
                 ok, why = _channel_allowed(db, "text" if channel == "text" else "email")
                 if not ok:
                     result["why"] = why
+                    _note(channel, False, why=why)
                     print(f"[auto-reply {company_key}] manual fire blocked \u2014 {why}", flush=True)
                     continue
             else:
@@ -935,16 +972,19 @@ def fire_lead_draft(db, company_key, lead_id, *, force=False):
                     cfg = documents_service.smtp_config_from_env()
                     if not documents_service.smtp_configured(cfg):
                         result["why"] = "email not configured"
+                        _note(channel, False, transport=True, why=result["why"])
                         continue
                     subject = (draft.split("\n", 1)[0] or "Thanks for reaching out")
                     delivered = run_coro(documents_service.send_email(cfg, recipient, subject.replace("To: ", ""), body.replace("\n", "<br>")))
                     if not delivered:
                         print(f"[auto-reply {company_key}] fire email to {recipient} not delivered (provider returned False)", flush=True)
                         result["why"] = "transport refused"
+                        _note(channel, False, transport=True, why=result["why"])
                         continue
                 except Exception as exc:
                     print(f"[auto-reply {company_key}] fire email failed: {exc}", flush=True)
                     result["why"] = str(exc)[:200]
+                    _note(channel, False, transport=True, why=result["why"])
                     continue
             else:
                 to = recipient
@@ -953,14 +993,25 @@ def fire_lead_draft(db, company_key, lead_id, *, force=False):
                     sw = signalwire_service.SignalWireService()
                     if not sw.is_configured():
                         result["why"] = "text not configured"
+                        _note(channel, False, transport=True, why=result["why"])
                         continue
-                    sw.send_sms(to, body)
+                    # send_sms swallows the provider error and returns False.
+                    # Ignoring it marked the lead contacted on a text nobody
+                    # received, and a failed SMS never reached the circuit
+                    # breaker this sweep depends on.
+                    if not sw.send_sms(to, body):
+                        print(f"[auto-reply {company_key}] fire sms to {to} not delivered (provider returned False)", flush=True)
+                        result["why"] = "text transport refused (see SignalWire error above)"
+                        _note(channel, False, transport=True, why="text transport refused")
+                        continue
                 except Exception as exc:
                     print(f"[auto-reply {company_key}] fire sms failed: {exc}", flush=True)
                     result["why"] = str(exc)[:200]
+                    _note(channel, False, transport=True, why=result["why"])
                     continue
             sent = _fire_sent_effect(db, lead_id, company_key, channel, recipient, body)
             if sent:
+                _note(channel, True)
                 result["sent"] = True
                 result["channel"] = channel
                 result["why"] = ""
@@ -968,6 +1019,8 @@ def fire_lead_draft(db, company_key, lead_id, *, force=False):
     except Exception as exc:
         result["why"] = f"fire failed: {exc}"[:300]
         print(f"[auto-reply {company_key}] fire draft failed for lead {lead_id}: {exc}", flush=True)
+    if not result["attempts"] and not result["why"]:
+        result["why"] = "no usable recipient for the remaining draft channel(s)"
     return result
 
 
@@ -975,8 +1028,11 @@ def fire_all_drafts(db, company_key=None):
     """Owner action: fire every staged review draft for a company at once.
 
     Loops over leads with a draft_reply set, sends each via fire_lead_draft
-    (which re-checks caps + scrub per lead), and reports sent/skipped. Returns
-    {"pending": n, "sent": m, "skipped": k, "reasons": {reason: count}}."""
+    (which re-checks caps + scrub per lead), and reports sent/skipped. Channel
+    transports are circuit-broken independently: three consecutive SMS failures
+    stop further SMS attempts in this sweep but leave email drafts running.
+    Returns {"pending": n, "sent": m, "skipped": k, "reasons": {...},
+    "circuit_broken": [...]}."""
     company_key = company_key if company_key in COMPANIES else None
     _ensure_draft_column(db)
     pending = []
@@ -988,7 +1044,10 @@ def fire_all_drafts(db, company_key=None):
                     "AND LOWER(COALESCE(draft_reply, '')) <> '' ORDER BY id;",
                     (company_key,),
                 )
-                pending = [r["id"] for r in cur.fetchall()]
+                # Pairs, always. This branch used to append bare ids while the
+                # loop unpacked a pair, so a company-scoped call raised
+                # "cannot unpack non-sequence int" before sending anything.
+                pending = [(company_key, r["id"]) for r in cur.fetchall()]
             else:
                 for ck in COMPANIES:
                     cur.execute(
@@ -1003,16 +1062,34 @@ def fire_all_drafts(db, company_key=None):
     sent = 0
     skipped = 0
     reasons = {}
+    consecutive = {"text": 0, "email": 0}
+    broken = set()
     for ck, lead_id in pending:
-        res = fire_lead_draft(db, ck, lead_id, force=True)
+        res = fire_lead_draft(db, ck, lead_id, force=True, skip_channels=broken)
+        attempts = res.get("attempts") or []
         if res.get("sent"):
             sent += 1
         else:
             skipped += 1
             why = res.get("why") or "unknown"
             reasons[why] = reasons.get(why, 0) + 1
-    print(f"[auto-reply] fire-all: {len(pending)} pending, {sent} sent, {skipped} skipped", flush=True)
-    return {'pending': len(pending), 'sent': sent, 'skipped': skipped, 'reasons': reasons}
+        for att in attempts:
+            channel = att.get("channel")
+            if channel not in consecutive:
+                continue
+            if att.get("ok"):
+                consecutive[channel] = 0
+            elif att.get("transport"):
+                consecutive[channel] += 1
+                if consecutive[channel] >= 3 and channel not in broken:
+                    broken.add(channel)
+                    label = f"{channel} transport down — remaining {channel} drafts skipped"
+                    reasons[label] = reasons.get(label, 0) + 1
+                    print(f"[auto-reply] fire-all circuit-breaker: {label}", flush=True)
+    print(f"[auto-reply] fire-all: {len(pending)} pending, {sent} sent, "
+          f"{skipped} skipped, broken={sorted(broken) or 'none'}", flush=True)
+    return {'pending': len(pending), 'sent': sent, 'skipped': skipped,
+            'reasons': reasons, 'circuit_broken': sorted(broken)}
 
 
 def auto_flush_drafts(db, company_key="broom"):
@@ -1020,10 +1097,11 @@ def auto_flush_drafts(db, company_key="broom"):
 
     Similar to fire_all_drafts but designed for automated background use:
     - Enforces suppression.py DNC/opt-out checks (via fire_lead_draft)
-    - Respects daily send caps
-    - Stops after 3 consecutive failures to avoid hanging on dead transports
+    - Respects the daily send caps per channel
+    - Circuit-breaks a dead transport per channel, never the whole sweep
     - Uses Broom Service branding (+1 (757) 908-7121)
-    - Returns {"pending": n, "sent": m, "skipped": k, "reasons": {...}}
+    - Returns {"pending": n, "sent": m, "skipped": k, "reasons": {...},
+      "circuit_broken": [...]}
 
     Called by email_bot.py line 763: auto_reply.auto_flush_drafts(flush_db)
     """
@@ -1045,53 +1123,69 @@ def auto_flush_drafts(db, company_key="broom"):
     if not pending:
         return {"pending": 0, "sent": 0, "skipped": 0, "reasons": {}}
 
-    # Check daily cap before starting
+    # Do not abort the whole sweep when only email is capped: text drafts have
+    # their own budget and their own gate inside fire_lead_draft. The old early
+    # return let one channel's cap silence the other.
     try:
         ok, why = _channel_allowed(db, "email")
         if not ok:
-            return {"pending": total_pending, "sent": 0, "skipped": 0, "reasons": {"daily_cap_reached": why}}
+            print(f"[auto-reply broom] email cap reached; text drafts can still run — {why}", flush=True)
     except Exception as exc:
         print(f"[auto-reply broom] cap check failed: {exc}", flush=True)
-        return {"pending": total_pending, "sent": 0, "skipped": 0, "reasons": {"cap_check_failed": str(exc)[:100]}}
 
     sent = 0
     skipped = 0
     reasons = {}
-    consecutive_failures = 0
+    consecutive = {"text": 0, "email": 0}
+    broken = set()
     gap = 0.6  # seconds between sends to avoid rate limits
 
     for lead_id in pending:
         try:
-            res = fire_lead_draft(db, company_key, lead_id, force=False)
-            if res.get("sent"):
-                sent += 1
-                consecutive_failures = 0
-                if gap:
-                    time.sleep(gap)
-            else:
-                skipped += 1
-                why = res.get("why") or "unknown"
-                reasons[why] = reasons.get(why, 0) + 1
-                consecutive_failures += 1
-                # Stop after 3 consecutive failures to avoid hanging on dead transports
-                if consecutive_failures >= 3:
-                    reasons["stopped_after_3_consecutive_failures"] = 1
-                    print(f"[auto-reply broom] auto-flush stopping: 3 consecutive failures, last was {why}", flush=True)
-                    break
+            res = fire_lead_draft(db, company_key, lead_id, force=False,
+                                  skip_channels=broken)
         except Exception as exc:
             print(f"[auto-reply broom] auto-flush failed for lead {lead_id}: {exc}", flush=True)
             skipped += 1
             reasons["exception"] = reasons.get("exception", 0) + 1
-            consecutive_failures += 1
-            if consecutive_failures >= 3:
-                break
+            # An unexpected exception has no channel attribution, so it must
+            # not be charged to either transport breaker.
+            continue
+        attempts = res.get("attempts") or []
+        if res.get("sent"):
+            sent += 1
+        else:
+            skipped += 1
+            why = res.get("why") or "unknown"
+            reasons[why] = reasons.get(why, 0) + 1
+        # Score every attempt, win or lose. A text refusal that email rescued
+        # is still a dead text transport.
+        for att in attempts:
+            channel = att.get("channel")
+            if channel not in consecutive:
+                continue
+            if att.get("ok"):
+                consecutive[channel] = 0
+            elif att.get("transport"):
+                # Policy holds (cadence, cap, suppression) are not transport
+                # faults and must never trip a breaker.
+                consecutive[channel] += 1
+                if consecutive[channel] >= 3 and channel not in broken:
+                    broken.add(channel)
+                    label = f"{channel} transport down — remaining {channel} drafts skipped"
+                    reasons[label] = reasons.get(label, 0) + 1
+                    print(f"[auto-reply broom] auto-flush circuit-breaker: {label}", flush=True)
+        if res.get("sent") and gap:
+            time.sleep(gap)
 
-    print(f"[auto-reply broom] auto-flush: {total_pending} pending, {sent} sent, {skipped} skipped", flush=True)
+    print(f"[auto-reply broom] auto-flush: {total_pending} pending, {sent} sent, "
+          f"{skipped} skipped, broken={sorted(broken) or 'none'}", flush=True)
     return {
         "pending": total_pending,
         "sent": sent,
         "skipped": skipped,
         "reasons": reasons,
+        "circuit_broken": sorted(broken),
     }
 
 

@@ -219,6 +219,7 @@ def skip_trace_existing_leads():
     
     print(f"Found {len(leads)} leads to skip trace")
     
+    import urllib.error
     import urllib.request
     
     for lead in leads:
@@ -291,6 +292,13 @@ def skip_trace_existing_leads():
                 # Rate limit: 500 lookups per minute
                 time.sleep(0.12)
         
+        except urllib.error.HTTPError as e:
+            if e.code in (401, 402, 403, 429):
+                print(f"✗ Tracerfy refused further lookups (HTTP {e.code}) — "
+                      f"out of credits or rate-limited. Stopping this pass; "
+                      f"email outreach is unaffected.")
+                break
+            print(f"✗ Failed to trace lead #{lead['id']}: {e}")
         except Exception as e:
             print(f"✗ Failed to trace lead #{lead['id']}: {e}")
 
