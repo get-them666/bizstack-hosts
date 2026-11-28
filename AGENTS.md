@@ -42,3 +42,11 @@
 - Every Copilot turn must be persisted to `copilot_messages` via `copilot_memory.py`.
 - History is replayed on every turn via `process_conversation()`.
 - Retention: 10 years for owner, 30 days for visitors.
+
+## 8. Outbound Channel Isolation
+- `auto_reply.fire_lead_draft` records one `attempts` entry per channel it tries (`channel`, `ok`, `transport`, `why`). `fire_all_drafts` and `auto_flush_drafts` circuit-break each transport **independently**: three consecutive transport failures stop that channel for the sweep only, and queued drafts for the healthy channel keep sending.
+- Policy holds (suppression, cadence, daily cap, replied) are not transport failures. They are reported as `transport=False` and must never trip a breaker.
+- A lead with a real email is never put through the paid lookup. `lead_research.research_leads` excludes it, and `email_bot.email_outstanding_leads` stages/sends its first touch independently of any enrichment.
+- A 401/402/403/429 from a paid lookup short-circuits that provider for the rest of the pass. It must never stop the free Google half or the email sweep.
+- `suppression.py` speaks `sms`, not `text`; map the channel before calling `check_outbound` or a DNC phone entry is never consulted.
+- Regression coverage: `test_email_isolation.py`.

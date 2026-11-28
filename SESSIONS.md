@@ -4,6 +4,82 @@
 
 ---
 
+## 2026-11-28 — Session 11: Channel-Isolated Fire-All + Free Email Lane
+
+Owner asked to port the construction email-isolation fixes (construction
+Session 35) so a dead SMS transport and a zero-credit paid lookup can no longer
+hold back Broom email outreach. Code and tests only: no live message was sent
+and no production row was written.
+
+### 1. Fire all drafts / auto-flush: one circuit breaker per channel
+
+- `auto_reply.fire_lead_draft` now returns `attempts`
+  (`channel`, `ok`, `transport`, `why`) and accepts `skip_channels`.
+- `fire_all_drafts` and `auto_flush_drafts` (the worker called by `email_bot`
+  every poll) track consecutive **transport** failures per channel. Three open
+  a breaker for that channel only; the sweep keeps running for the other one.
+- Policy holds (suppression, cadence, daily cap) are `transport=False` and
+  never trip a breaker.
+- Four latent defects fixed in this path:
+  - The company-scoped `fire_all_drafts` branch built bare ids while the loop
+    unpacked a pair, so `fire_all_drafts(db, "broom")` raised
+    "cannot unpack non-sequence int" before sending anything. It now builds
+    pairs.
+  - The SMS leg ignored `send_sms()`'s False return and marked the lead
+    contacted on a text nobody received. It now records a transport refusal.
+  - Suppression was checked with the channel string `text`, but
+    `suppression.py` speaks `sms`, so a DNC phone entry was never consulted for
+    a text. It is now mapped.
+  - `auto_flush_drafts` returned early when the **email** daily cap was
+    reached, which also silenced text drafts. Each draft/channel now gates
+    itself; one channel's cap no longer stops the other.
+
+### 2. Daily research pass: quota short-circuit, free email lane untouched
+
+- `lead_research.research_leads` already excludes leads with a real email
+  (`email IS NULL OR @lead.local`), so an existing-email lead never enters the
+  paid lookup. The docstring now says so and a test pins the SQL.
+- `skip_trace` reports a 401/402/403/429 as `quota_blocked`.
+  `research_address(allow_skip_trace=False)` keeps the free Google
+  geocode/Places half, and `research_leads` stops paid calls for the rest of
+  the pass after the first quota error (`quota_skipped`).
+- `tracerfy_integration.py` stops the run on the same status codes instead of
+  repeating the failed lookup per lead.
+- The email sweep (`email_bot.email_outstanding_leads` →
+  `auto_reply.auto_reply_to_lead`) does not consult any lookup. A regression
+  test proves an existing-email lead is still sent after a quota-blocked
+  research pass.
+
+### 3. Tests
+
+- New `test_email_isolation.py` (11): fire-all SMS failures leave email
+  drafts running; policy holds never trip a breaker; scoped fire-all sends
+  pairs; auto-flush keeps cadence checks and survives a dead SMS leg; the
+  email cap does not stop text; a refused SMS is not booked as a touch; 402 is
+  `quota_blocked`; later research leads skip the paid call; the research query
+  excludes real emails; the daily email sweep still sends an existing-email
+  lead after a zero-credit pass.
+- `./venv/bin/python test_lead_research.py`: 34 passed, 0 failed.
+
+### 4. Verification
+
+- `./venv/bin/python -m pytest -q`: **352 passed, 4 failed**. The 4 failures
+  are the pre-existing `test_vapi_materials.py` mismatch
+  (`_vapi_catalog_search_plan` and `_vapi_assistant_text(tool_choice=...)`
+  do not exist in Broom's `main.py`); they are present on clean HEAD before
+  this session and are unrelated to email. No new failures.
+- `py_compile` clean on the changed modules; pyflakes has no undefined
+  name/syntax error.
+- Brand check: no construction number in `templates/`; the Broom CTA remains
+  `(757) 908-7121`.
+- **Not deployed.** The Broom worker sends email every poll; deploying would
+  send live messages, which this session was told not to do. Production
+  remains clean at `0d6d3aa`. Deploy on explicit approval.
+
+### 5. Git
+
+- Code commit `fc1e66e` (auto_reply, lead_research, tracerfy_integration,
+  test_email_isolation). Session log follows.
 ## 2026-11-22 — Session 9: Construction Permit Outreach & Copilot 500 Fix
 
 ### Scope
