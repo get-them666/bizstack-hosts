@@ -29,7 +29,8 @@
 - **Host:** DigitalOcean droplet `bizstack-prod` at `159.203.175.39`
 - **Container:** `bizstack-hosts-1` (Broom Service)
 - **Database:** Postgres `db-hosts`
-- **Deploy:** `rsync` + `docker compose up -d --build`
+- **Deploy dir:** `/opt/bizstack/hosts` — a plain **rsync target, not a git checkout**. Sync from `~/bizstack-hosts` with `rsync`, then rebuild `bizstack-hosts-1`; never `git pull` in the deploy dir.
+- **Deploy:** `rsync -a --exclude .env ~/bizstack-hosts/ /opt/bizstack/hosts/`, then `docker compose up -d --build hosts`.
 - **Secrets:** `/opt/bizstack/hosts.env` (never committed to Git)
 
 ## 6. Suppress & Log Everything
@@ -50,3 +51,8 @@
 - A 401/402/403/429 from a paid lookup short-circuits that provider for the rest of the pass. It must never stop the free Google half or the email sweep.
 - `suppression.py` speaks `sms`, not `text`; map the channel before calling `check_outbound` or a DNC phone entry is never consulted.
 - Regression coverage: `test_email_isolation.py`.
+
+## 9. Test Fixture Privacy
+- **Never** use a real person's name, email address, phone number, street address, or account number in a unit test fixture.
+- Use generic placeholders: `Test Customer`, `owner@example.com`, `customer@example.com`, `+15555550100`, `123 Main St`.
+- Real owner and customer details belong in env vars or the secret store, never in the test suite. Historical fixtures may exist; do not add new ones and anonymise them when touched.

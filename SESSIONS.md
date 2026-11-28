@@ -72,13 +72,26 @@ and no production row was written.
   name/syntax error.
 - Brand check: no construction number in `templates/`; the Broom CTA remains
   `(757) 908-7121`.
-- **Not deployed.** The Broom worker sends email every poll; deploying would
-  send live messages, which this session was told not to do. Production was
-  not touched: no rsync, no rebuild. The deploy dir still holds its pre-session
-  files (`auto_reply.py` matches `0fc978a`, `lead_research.py` matches
-  `0d6d3aa`), so it was already behind `origin/main` before this session.
 
-### 5. Git
+### 5. Deployment (completed 2026-11-28)
+
+- Synced `~/bizstack-hosts` to `/opt/bizstack/hosts/` with `rsync`. The deploy
+  dir is a plain target, not a git checkout; no `git pull` was used.
+- Rebuilt and recreated `bizstack-hosts-1`.
+- Verified the deployed files and the running container match:
+  - `auto_reply.py` — `7d3c4aa2bf14b1517a57db2ca4645d40`
+  - `lead_research.py` — `63f54b71cddfa8b6689c2d9407c10c06`
+- Live read-only checks: `/health` 200; `/`, `/book`, `/login`, `/legal`,
+  `/sitemap.xml` and `/robots.txt` 200; `/worker` 303; the homepage carries
+  only `(757) 908-7121`, never the construction number.
+- The email worker poll is active (`[emailbot] worker started (poll every
+  900s)`), with the expected federal `sam-gov` skips and no send errors.
+- The **94/94** result comes from the construction `scripts/live_smoke.py`
+  suite, which is construction-specific and 404s on Broom-only routes. No
+  Broom-specific 94-check suite exists in the repo; the live checks above are
+  the Broom verification that was run.
+
+### 6. Git
 
 - Code commit `25dbe53` (auto_reply, lead_research, tracerfy_integration,
   test_email_isolation). Session log and AGENTS.md follow.
