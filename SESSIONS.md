@@ -73,13 +73,15 @@ and no production row was written.
 - Brand check: no construction number in `templates/`; the Broom CTA remains
   `(757) 908-7121`.
 - **Not deployed.** The Broom worker sends email every poll; deploying would
-  send live messages, which this session was told not to do. Production
-  remains clean at `0d6d3aa`. Deploy on explicit approval.
+  send live messages, which this session was told not to do. Production was
+  not touched: no rsync, no rebuild. The deploy dir still holds its pre-session
+  files (`auto_reply.py` matches `0fc978a`, `lead_research.py` matches
+  `0d6d3aa`), so it was already behind `origin/main` before this session.
 
 ### 5. Git
 
-- Code commit `fc1e66e` (auto_reply, lead_research, tracerfy_integration,
-  test_email_isolation). Session log follows.
+- Code commit `25dbe53` (auto_reply, lead_research, tracerfy_integration,
+  test_email_isolation). Session log and AGENTS.md follow.
 ## 2026-11-22 — Session 9: Construction Permit Outreach & Copilot 500 Fix
 
 ### Scope
