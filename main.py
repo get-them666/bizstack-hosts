@@ -7171,6 +7171,11 @@ def _thumbtack_lead_fields(payload) -> dict:
         or ""
     ).strip()
     email = str(_tt_dig(contact, "email", "emailAddress") or _tt_dig(payload, "email") or "").strip()
+    reply_to = str(
+        _tt_dig(contact, "replyTo", "reply_to", "replyEmail")
+        or _tt_dig(payload, "replyTo", "reply_to", "customerReplyTo", "replyEmail")
+        or ""
+    ).strip()
     phone = str(
         _tt_dig(contact, "phone", "phoneNumber", "mobilePhone")
         or _tt_dig(payload, "phone", "phoneNumber")
@@ -7201,6 +7206,7 @@ def _thumbtack_lead_fields(payload) -> dict:
         ).strip(),
         "name": name,
         "email": email,
+        "reply_to": reply_to,
         "phone": phone,
         "street": street,
         "city": city,
@@ -7210,6 +7216,29 @@ def _thumbtack_lead_fields(payload) -> dict:
         "description": description,
         "project_type": category[:120],
     }
+
+
+def _usable_lead_email(*candidates, body: str = "", exclude_domain: str = "") -> str:
+    """First real (non no-reply) address, else the first real one in the body.
+
+    Thumbtack notifications arrive from do-not-reply@pro.thumbtack.com and may
+    carry the customer's address in a Reply-To header or the body. Never store
+    the system address on the lead: an empty result becomes a @lead.local
+    placeholder, which keeps email outreach off and lets the SMS leg run when a
+    phone is present. ``exclude_domain`` drops body matches from the sender's
+    own domain (e.g. support@thumbtack.com), which is never the customer.
+    """
+    for cand in candidates:
+        addr = str(cand or "").strip().strip("<>").strip().lower()
+        if "@" in addr and not auto_reply.is_no_reply(addr):
+            return addr
+    for addr in _re.findall(r"[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}", body or ""):
+        addr = addr.strip(".,;:<>()[]").lower()
+        domain = addr.rsplit("@", 1)[-1]
+        if (not auto_reply.is_no_reply(addr)
+                and not (exclude_domain and domain.endswith(exclude_domain))):
+            return addr
+    return ""
 
 
 def _thumbtack_enrich_lead(db, lead_id: int, fields: dict) -> None:
@@ -7394,7 +7423,26 @@ async def leads_ingest(request: Request, db=Depends(get_db)):
             )
             seen = cur.fetchone()
             name = str(item.get("name") or "Thumbtack job").strip()[:250]
-            email = str(item.get("email") or "").strip() or f"{vendor.lower()}-{ext[:32]}@lead.local"
+            raw_email = str(item.get("email") or "").strip()
+            exclude_domain = ""
+            try:
+                if raw_email and auto_reply.is_no_reply(raw_email):
+                    dom = raw_email.rsplit("@", 1)[-1].lower().strip(".")
+                    labels = [p for p in dom.split(".") if p]
+                    exclude_domain = ".".join(labels[-2:]) if len(labels) >= 2 else dom
+            except Exception:
+                exclude_domain = ""
+            email = _usable_lead_email(
+                raw_email,
+                item.get("reply_to"), item.get("reply-to"), item.get("replyTo"),
+                item.get("customer_email"), item.get("customerEmail"),
+                body=str(item.get("body") or item.get("description") or ""),
+                exclude_domain=exclude_domain,
+            )
+            if not email:
+                email = f"{vendor.lower()}-{ext[:32]}@lead.local"
+                if raw_email:
+                    print(f"[leads-ingest] ignored no-reply address for {vendor}/{ext}", flush=True)
             address = str(item.get("address") or "").strip()[:255]
             zipc = str(item.get("zip") or "").strip()[:10]
             if not zipc:
@@ -7467,7 +7515,18 @@ async def thumbtack_webhook(request: Request, db=Depends(get_db), background_tas
     if company not in auto_reply.COMPANIES:
         company = next(iter(auto_reply.COMPANIES))
     name = fields["name"] or "Thumbtack job"
-    email = fields["email"] or f"thumbtack-{ext[:32]}@lead.local"
+    raw_email = fields["email"]
+    exclude_domain = ""
+    if raw_email and auto_reply.is_no_reply(raw_email):
+        dom = raw_email.rsplit("@", 1)[-1].lower().strip(".")
+        labels = [p for p in dom.split(".") if p]
+        exclude_domain = ".".join(labels[-2:]) if len(labels) >= 2 else dom
+    email = _usable_lead_email(
+        fields["email"], fields.get("reply_to"), body=fields.get("description"),
+        exclude_domain=exclude_domain,
+    ) or f"thumbtack-{ext[:32]}@lead.local"
+    if raw_email and raw_email.lower() != email.lower() and auto_reply.is_no_reply(raw_email):
+        print(f"[thumbtack] ignored no-reply address for negotiation {ext}", flush=True)
 
     with db.cursor() as cur:
         cur.execute(

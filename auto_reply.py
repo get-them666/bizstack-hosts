@@ -442,6 +442,11 @@ def contact_policy_allows(db, recipient: str, channel: str, lead_id=None) -> tup
     max_touches = _max_touches()
     if max_touches <= 0:
         return False, "automated contact disabled (LEAD_MAX_TOUCHES=0)"
+    # Absolute address check, before any DB read: a system notification
+    # mailbox is not a person. This must also block callers that reach the
+    # send path without going through blocked_reason (fire_lead_draft does).
+    if (channel or "").strip().lower() == "email" and is_no_reply(recipient):
+        return False, "no-reply address"
     if not recipient or db is None:
         return False, "no recipient"
     try:
@@ -606,6 +611,30 @@ def _blocked_sources() -> set:
     return {p.strip().lower() for p in raw.split(",") if p.strip()}
 
 
+_NO_REPLY_LOCALS = {
+    "no-reply", "noreply", "do-not-reply", "donotreply", "notifications",
+    "notification", "mailer-daemon", "postmaster", "bounce", "bounces",
+    "automated", "automailer",
+}
+
+
+def is_no_reply(email: str) -> bool:
+    """True for a mailbox that must never receive an automated reply.
+
+    System notifications (Thumbtack's do-not-reply@pro.thumbtack.com, Proton's
+    no-reply@mail.proton.me, bounce handlers) are not people and have no
+    conversation to continue. A reply to one is either lost or answered by a
+    robot, and it burns the address's one automated touch.
+    """
+    addr = (email or "").strip().lower()
+    if not addr or "@" not in addr:
+        return False
+    local = addr.split("@", 1)[0]
+    return (local in _NO_REPLY_LOCALS
+            or local.startswith(("no-reply", "noreply", "do-not-reply",
+                                 "donotreply", "mailer-daemon", "postmaster")))
+
+
 def blocked_reason(email: str, source: str = "") -> str:
     """Why this lead/address must not be auto-contacted, or "" if it may be.
 
@@ -616,6 +645,8 @@ def blocked_reason(email: str, source: str = "") -> str:
     if (source or "").strip().lower() in _blocked_sources():
         return f"source '{source}' is blocked from automated email"
     addr = (email or "").strip().lower()
+    if is_no_reply(addr):
+        return "no-reply address"
     domain = addr.rsplit("@", 1)[-1] if "@" in addr else ""
     if (os.getenv("BLOCK_GOV_MIL_EMAIL", "1") or "1").lower() in ("1", "true", "yes", "on"):
         if _is_federal_domain(domain):
@@ -763,6 +794,12 @@ def ensure_lead_reply(db, company_key, *, name="", phone="", email="", service="
     company_key = company_key if company_key in COMPANIES else "broom"
     email = (email or "").strip()
     service = (service or "").strip()
+    if email and is_no_reply(email):
+        # Never stage or send an email draft to a system notification address.
+        # Clear the channel here so the SMS branch below can still run.
+        print(f"[auto-reply {company_key}] withheld email — no-reply address", flush=True)
+        note_withheld(db, lead_id, "no-reply address")
+        email = ""
 
     quote, est = _auto_quote(company_key, service, sqft)
     if est and company_key == "construction" and lead_id:
@@ -1024,6 +1061,21 @@ def fire_lead_draft(db, company_key, lead_id, *, force=False, skip_channels=None
     return result
 
 
+def _row_id(row):
+    """The `id` column from a dict-row or a plain tuple row.
+
+    The web app connects with dict_row, but CLI scripts call fire_all_drafts
+    with a standard psycopg cursor, which returns tuples. Supporting both here
+    keeps a manual sweep from dying on "tuple indices must be integers".
+    """
+    if hasattr(row, "get"):
+        return row.get("id")
+    try:
+        return row[0]
+    except (TypeError, IndexError):
+        return None
+
+
 def fire_all_drafts(db, company_key=None):
     """Owner action: fire every staged review draft for a company at once.
 
@@ -1047,7 +1099,7 @@ def fire_all_drafts(db, company_key=None):
                 # Pairs, always. This branch used to append bare ids while the
                 # loop unpacked a pair, so a company-scoped call raised
                 # "cannot unpack non-sequence int" before sending anything.
-                pending = [(company_key, r["id"]) for r in cur.fetchall()]
+                pending = [(company_key, _row_id(r)) for r in cur.fetchall()]
             else:
                 for ck in COMPANIES:
                     cur.execute(
@@ -1055,7 +1107,7 @@ def fire_all_drafts(db, company_key=None):
                         "AND LOWER(COALESCE(draft_reply, '')) <> '' ORDER BY id;",
                         (ck,),
                     )
-                    pending += [(ck, r["id"]) for r in cur.fetchall()]
+                    pending += [(ck, _row_id(r)) for r in cur.fetchall()]
     except Exception as exc:
         print(f"[auto-reply] fire-all query failed: {exc}", flush=True)
         return {"pending": 0, "sent": 0, "skipped": 0, "errors": [f"query failed: {exc}"]}
@@ -1197,7 +1249,13 @@ def auto_reply_to_lead(db, company_key, *, name="", phone="", email="", service=
     if os.getenv("AUTO_REPLY_ENABLED", "1").lower() not in ("1", "true", "yes"):
         return None
     blocked = blocked_reason(email, source)
-    if blocked:
+    if blocked == "no-reply address":
+        # The mailbox is unusable, but the lead may still have a phone. Drop
+        # only the email leg and let ensure_lead_reply try SMS.
+        print(f"[auto-reply {company_key}] withheld email — no-reply address", flush=True)
+        note_withheld(db, lead_id, blocked)
+        email = ""
+    elif blocked:
         print(f"[auto-reply {company_key}] withheld — {blocked}", flush=True)
         note_withheld(db, lead_id, blocked)
         return None

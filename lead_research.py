@@ -304,6 +304,24 @@ def research_address(address: str, *, allow_skip_trace: bool = True) -> dict:
     return result
 
 
+_RESEARCH_COLUMNS = ("id", "name", "address", "phone", "email", "listing_url", "status")
+
+
+def _as_row(row) -> dict:
+    """Normalize a dict-row or a plain psycopg tuple row to a dict.
+
+    CLI callers connect without dict_row; this module is also driven from the
+    worker with dict_row. research_leads must work with both and never raise
+    "'tuple' object has no attribute 'get'".
+    """
+    if hasattr(row, "get"):
+        return row
+    try:
+        return dict(zip(_RESEARCH_COLUMNS, row))
+    except TypeError:
+        return {}
+
+
 def research_leads(db, company_key: str, limit: int = 50) -> dict:
     """Research unresolved leads and write back whatever is genuinely found.
 
@@ -334,7 +352,7 @@ def research_leads(db, company_key: str, limit: int = 50) -> dict:
             "ORDER BY id DESC LIMIT %s;",
             (company_key, limit),
         )
-        rows = cur.fetchall()
+        rows = [_as_row(r) for r in cur.fetchall()]
 
     quota_blocked = False
     for row in rows:
@@ -391,8 +409,14 @@ def research_leads(db, company_key: str, limit: int = 50) -> dict:
             try:
                 with db.cursor() as cur:
                     cur.execute("SELECT COALESCE(notes, '') AS n FROM leads WHERE id = %s;", (row["id"],))
-                    got = cur.fetchone() or {}
-                    already = marker in (got.get("n") or "")
+                    got = cur.fetchone()
+                    if hasattr(got, "get"):
+                        notes = got.get("n") or ""
+                    elif got:
+                        notes = got[0] or ""
+                    else:
+                        notes = ""
+                    already = marker in notes
             except Exception:
                 already = False
             if already:

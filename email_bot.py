@@ -97,6 +97,16 @@ def _parse_inbound(raw: bytes) -> tuple:
 def _should_skip(sender: str, subject: str) -> bool:
     if not IMAP_USER or sender == IMAP_USER.lower():
         return True
+    try:
+        import auto_reply
+        if auto_reply.is_no_reply(sender):
+            # Thumbtack's do-not-reply@pro.thumbtack.com (and every other
+            # system notification address) must never get an AI reply. The
+            # lead autopilot extracts any real Reply-To/body address through
+            # the ingest endpoint instead.
+            return True
+    except Exception:
+        pass
     if "@" in sender:
         domain = sender.split("@")[1].lower()
         if domain in OUTREACH_DOMAINS:
