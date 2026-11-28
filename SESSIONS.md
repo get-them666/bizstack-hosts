@@ -4,6 +4,81 @@
 
 ---
 
+## 2026-11-28 — Session 13: Day Summary, Hardening & Production Verification
+
+Consolidated record of today's Broom email work. This documentation pass sent
+no live message and changed no production data; production facts below were
+verified read-only.
+
+### Root causes resolved
+
+1. **Global fire-all counter** — the sweep aborted on the third SignalWire SMS
+   failure before queued email drafts ran. Fixed with per-channel breakers
+   (`consecutive["text"]` / `consecutive["email"]`, `transport=False` policy
+   holds).
+2. **Daily research skipped existing-email leads** — `lead_research.research_leads`
+   only took address-only, no-contact rows. Leads with a real email are now
+   handled by the email sweep independently of any paid lookup, and a
+   401/402/403/429 short-circuits further paid calls for that pass.
+3. **Prod flags** — `/opt/bizstack/hosts.env` now has
+   `BOT_AUTO_SEND_EMAIL=true` and `LEAD_SOURCE_AUTO_EMAIL=1` (verified).
+   `LEAD_AUTO_SEND=0` is still set, so `_review_mode()` is on and Broom stages
+   drafts instead of auto-sending. The new startup warnings now make that
+   visible at boot.
+4. **Fixtures** — no real names/emails/phones added; Broom tests use
+   `Test Customer` / `owner@example.com`.
+
+### Permanent guardrails added today
+
+- `auto_reply.is_no_reply` now blocks **every** `*@pro.thumbtack.com` sender as
+  well as `do-not-reply@*`, `noreply@*`, `no-reply@*`, `mailer-daemon@*`,
+  `postmaster@*`. `blocked_reason`, `contact_policy_allows`,
+  `ensure_lead_reply`, and `auto_reply_to_lead` all refuse the email leg;
+  `email_bot._should_skip` drops the inbound notification before the AI reply.
+- `email_bot.startup_warnings()` prints `[startup-warning]` when
+  `BOT_AUTO_SEND_EMAIL` is false, `LEAD_SOURCE_AUTO_EMAIL=0`, or
+  `LEAD_AUTO_SEND` is not on (review mode). It runs at `start_email_bot()`
+  before any early-return.
+- `fire_all_drafts` and `research_leads` accept both `dict_row` and plain
+  psycopg tuple cursors (`_row_id`, `_as_row`, tuple-aware `fetchone`).
+- `test_email_isolation.py`: 21 tests, including the `*@pro.thumbtack.com`
+  block, startup warnings, no-reply send suppression, and tuple-cursor runs.
+
+### Live production verification (2026-11-28)
+
+- `bizstack-hosts-1` is up; its files match `/opt/bizstack/hosts`:
+  `auto_reply.py` `7d3c4aa2bf14b1517a57db2ca4645d40`,
+  `lead_research.py` `63f54b71cddfa8b6689c2d9407c10c06`.
+  This is the **previous** rsync build; the `1fa8b81` no-reply fix and
+  `124db8a` hardening are not deployed yet.
+- Env verified: `BOT_AUTO_SEND_EMAIL=true`, `LEAD_SOURCE_AUTO_EMAIL=1`,
+  `LEAD_AUTO_SEND=0`.
+- Email sweep active; **49 unique `sam-gov` addresses** skipped by policy
+  (89 `sam-gov` rows including duplicates).
+- No live message was sent by this documentation pass; the last outbound was
+  before this work began.
+
+### Remaining owner-side items
+
+1. Reactivate Meta ad account `2951098035230260` to restore inbound website
+   leads.
+2. Reply to the SignalWire 10DLC ticket with the corrected Broom number in the
+   samples to restore SMS.
+3. Top up Tracerfy credits when ready to resume paid phone/email enrichment on
+   new permit leads.
+4. Decide whether to set `LEAD_AUTO_SEND=1` (unattended sends) or keep review
+   mode.
+
+### Verification
+
+- `pytest -q`: **362 passed, 4 failed** — the same pre-existing
+  `test_vapi_materials.py` failures, unchanged.
+- `py_compile` clean; pyflakes reports only the pre-existing `main.py`
+  `logger` undefined name in the onboarding error handler (untouched).
+- Hardening commit `124db8a`.
+
+---
+
 ## 2026-11-28 — Session 12: No-Reply Guards + Tuple-Row Resilience
 
 Two follow-up fixes requested today. No live message was sent and nothing was
