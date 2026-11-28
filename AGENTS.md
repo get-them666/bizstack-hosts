@@ -50,9 +50,15 @@
 - A lead with a real email is never put through the paid lookup. `lead_research.research_leads` excludes it, and `email_bot.email_outstanding_leads` stages/sends its first touch independently of any enrichment.
 - A 401/402/403/429 from a paid lookup short-circuits that provider for the rest of the pass. It must never stop the free Google half or the email sweep.
 - `suppression.py` speaks `sms`, not `text`; map the channel before calling `check_outbound` or a DNC phone entry is never consulted.
+- No-reply/system notification addresses are **absolute blocks**: `auto_reply.is_no_reply` rejects `do-not-reply@*`, `noreply@*`, `no-reply@*`, `mailer-daemon@*`, `postmaster@*` (including `do-not-reply@pro.thumbtack.com`) in `blocked_reason`, `contact_policy_allows`, and `ensure_lead_reply`. Never stage or send an email to one. Drop only the email leg and let SMS run when a phone exists; with no phone, skip cleanly.
+- Thumbtack ingest must use a real Reply-To/body address or a `@lead.local` placeholder, never the system sender.
 - Regression coverage: `test_email_isolation.py`.
 
 ## 9. Test Fixture Privacy
 - **Never** use a real person's name, email address, phone number, street address, or account number in a unit test fixture.
 - Use generic placeholders: `Test Customer`, `owner@example.com`, `customer@example.com`, `+15555550100`, `123 Main St`.
 - Real owner and customer details belong in env vars or the secret store, never in the test suite. Historical fixtures may exist; do not add new ones and anonymise them when touched.
+
+## 10. Row-Shape Resilience
+- Batch and CLI entry points (`fire_all_drafts`, `research_leads`, research loops) must accept **both** `dict_row` rows and plain tuple rows. Normalize with a helper before calling `.get()` or indexing `["id"]`.
+- The worker uses `dict_row`, but a CLI script may pass a standard `psycopg.connect()` cursor; neither shape may raise `tuple indices must be integers` or `'tuple' object has no attribute 'get'`.

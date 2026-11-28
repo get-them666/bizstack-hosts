@@ -4,6 +4,59 @@
 
 ---
 
+## 2026-11-28 — Session 12: No-Reply Guards + Tuple-Row Resilience
+
+Two follow-up fixes requested today. No live message was sent and nothing was
+deployed in this session.
+
+### 1. No-reply/system notification addresses are absolute blocks
+
+- New `auto_reply.is_no_reply()` recognises `do-not-reply@*`, `noreply@*`,
+  `no-reply@*`, `mailer-daemon@*`, `postmaster@*`, `bounce*`,
+  `notifications`, and `automated` — including
+  `do-not-reply@pro.thumbtack.com`.
+- `blocked_reason` returns `"no-reply address"`. `contact_policy_allows`
+  rejects the email channel before any DB read. `ensure_lead_reply` clears the
+  email and continues to the phone/SMS branch. `auto_reply_to_lead` drops only
+  the email leg instead of returning early. With no phone, nothing is staged or
+  sent.
+- `email_bot._should_skip` drops a no-reply sender before the inbound AI reply
+  path, so a Thumbtack notification is never answered.
+- Thumbtack ingest/webhook: new `_usable_lead_email` prefers a real
+  `reply_to` / `customer_email` / body address, excludes the sender's own
+  domain (e.g. `support@thumbtack.com`), and falls back to a `@lead.local`
+  placeholder. `_thumbtack_lead_fields` now carries `reply_to`.
+- Tests in `test_email_isolation.py`: no-reply addresses blocked by
+  `blocked_reason` / `contact_policy_allows`; `ensure_lead_reply` never emails
+  but still texts when a phone exists; no-phone skips with no draft; inbound
+  `_should_skip`; `_usable_lead_email` real/placeholder behaviour.
+
+### 2. Tuple-row resilience
+
+- `fire_all_drafts` uses `_row_id(row)` for both company-scoped and
+  all-companies queries.
+- `research_leads` normalizes fetched rows with `_as_row(row)` and reads the
+  notes `fetchone()` as either a dict or a tuple. CLI callers with a standard
+  psycopg cursor no longer raise `tuple indices must be integers` or
+  `'tuple' object has no attribute 'get'`.
+- Tests: `test_fire_all_accepts_plain_tuple_rows`,
+  `test_research_leads_accepts_plain_tuple_rows`.
+
+### 3. Verification
+
+- `test_email_isolation.py`: **19 passed**.
+- Full `pytest -q`: **360 passed, 4 failed**. The four are the same
+  pre-existing `test_vapi_materials.py` `_vapi_catalog_search_plan` /
+  `tool_choice` failures, unchanged by this work.
+- `py_compile` clean on the changed modules; pyflakes reports only the
+  pre-existing `main.py` `logger` undefined name in the broom onboarding error
+  handler (untouched).
+- Not deployed. Production still runs the previous rsync build; this session's
+  commit is local/remote only.
+- Commit `1fa8b81`.
+
+---
+
 ## 2026-11-28 — Session 11: Channel-Isolated Fire-All + Free Email Lane
 
 Owner asked to port the construction email-isolation fixes (construction
