@@ -408,11 +408,36 @@ def test_no_reply_addresses_are_blocked():
         "no-reply@example.com",
         "mailer-daemon@example.com",
         "postmaster@example.com",
+        "support@pro.thumbtack.com",
+        "notifications@pro.thumbtack.com",
     ):
         assert auto_reply.is_no_reply(addr), addr
         assert auto_reply.blocked_reason(addr) == "no-reply address", addr
     assert not auto_reply.is_no_reply("owner@example.com")
     assert auto_reply.blocked_reason("owner@example.com") == ""
+
+
+def test_startup_warns_when_email_automation_is_disabled(monkeypatch, capsys):
+    monkeypatch.setenv("BOT_AUTO_SEND_EMAIL", "false")
+    monkeypatch.setenv("LEAD_SOURCE_AUTO_EMAIL", "0")
+    monkeypatch.setenv("LEAD_AUTO_SEND", "0")
+
+    warnings = email_bot.startup_warnings()
+    out = capsys.readouterr().out
+
+    assert any("BOT_AUTO_SEND_EMAIL" in w for w in warnings)
+    assert any("LEAD_SOURCE_AUTO_EMAIL" in w for w in warnings)
+    assert any("LEAD_AUTO_SEND" in w for w in warnings)
+    assert out.count("[startup-warning]") == len(warnings)
+
+
+def test_startup_is_quiet_when_email_automation_is_enabled(monkeypatch, capsys):
+    monkeypatch.setenv("BOT_AUTO_SEND_EMAIL", "true")
+    monkeypatch.setenv("LEAD_SOURCE_AUTO_EMAIL", "1")
+    monkeypatch.setenv("LEAD_AUTO_SEND", "1")
+
+    assert email_bot.startup_warnings() == []
+    assert "[startup-warning]" not in capsys.readouterr().out
 
 
 def test_contact_policy_refuses_a_no_reply_address_before_any_db_read():

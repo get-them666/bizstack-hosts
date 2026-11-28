@@ -629,6 +629,10 @@ def is_no_reply(email: str) -> bool:
     addr = (email or "").strip().lower()
     if not addr or "@" not in addr:
         return False
+    # Thumbtack's notification infrastructure uses pro.thumbtack.com for every
+    # system sender, not only the do-not-reply local part.
+    if addr.endswith("@pro.thumbtack.com"):
+        return True
     local = addr.split("@", 1)[0]
     return (local in _NO_REPLY_LOCALS
             or local.startswith(("no-reply", "noreply", "do-not-reply",

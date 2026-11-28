@@ -795,6 +795,44 @@ def _google_connected() -> bool:
         return False
 
 
+def _flag_off(name: str) -> bool:
+    """True only when the flag is explicitly falsy.
+
+    Unset is not false: an absent env var may be supplied by the deployment
+    platform or defaulted elsewhere, and warning on it would be noise.
+    """
+    return (os.getenv(name, "") or "").strip().lower() in (
+        "0", "false", "no", "off", "disabled")
+
+
+def _flag_on(name: str) -> bool:
+    return (os.getenv(name, "") or "").strip().lower() in (
+        "1", "true", "yes", "on")
+
+
+def startup_warnings() -> list:
+    """Print a loud line when email automation is disabled.
+
+    These flags used to sit in production env with no signal in the logs, so
+    "no emails are going out" looked like a transport failure. Emit one
+    `[startup-warning]` per disabled switch at boot. Returns the messages so a
+    test can assert them without scraping stdout.
+    """
+    warnings = []
+    if _flag_off("BOT_AUTO_SEND_EMAIL"):
+        warnings.append("BOT_AUTO_SEND_EMAIL is false — automated email is disabled")
+    if _flag_off("LEAD_SOURCE_AUTO_EMAIL"):
+        warnings.append("LEAD_SOURCE_AUTO_EMAIL is 0 — new-source email outreach is disabled")
+    if not _flag_on("LEAD_AUTO_SEND"):
+        # This is the switch auto_reply._review_mode actually reads: when it is
+        # not on, drafts are staged for the owner and nothing is sent.
+        warnings.append("LEAD_AUTO_SEND is not 1 — auto-reply is in review mode "
+                        "(drafts staged, not sent)")
+    for message in warnings:
+        print(f"[startup-warning] {message}", flush=True)
+    return warnings
+
+
 def start_email_bot() -> None:
     global _started
     if _started:
@@ -803,6 +841,9 @@ def start_email_bot() -> None:
         if _started:
             return
         _started = True
+    # Loud at boot, before any early-return: a disabled automation flag in the
+    # env must be visible in the container logs, not silent.
+    startup_warnings()
     # Mail is on Google now, so a connected Google account is a valid reason to
     # run. The old check required a Zoho IMAP user, and that account is disabled
     # ("You are yet to enable IMAP"), which meant the whole worker loop — and
