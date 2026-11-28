@@ -95,6 +95,7 @@ and no production row was written.
 
 - Code commit `25dbe53` (auto_reply, lead_research, tracerfy_integration,
   test_email_isolation). Session log and AGENTS.md follow.
+
 ## 2026-11-22 — Session 9: Construction Permit Outreach & Copilot 500 Fix
 
 ### Scope
