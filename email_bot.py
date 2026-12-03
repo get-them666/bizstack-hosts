@@ -559,6 +559,11 @@ def _poll_inbox() -> list:
             raw = msg_data[0][1] if isinstance(msg_data[0][1], bytes) else bytes(msg_data[0][1])
             res = _process_message(raw)
             results.append(res)
+            try:
+                import thumbtack_autosend
+                thumbtack_autosend.queue_from_raw(db, raw)
+            except Exception as exc:  # noqa: BLE001 - never break the poll
+                print(f"📧[emailbot] thumbtack queue failure: {exc}", flush=True)
             highest = max(highest, uid)
 
         if highest > last_uid:
@@ -820,6 +825,18 @@ def _worker_loop() -> None:
             for r in results:
                 if r["status"] != "skipped":
                     print(f"📧[emailbot] {r['status']} -> {r['sender']}")
+            try:
+                import thumbtack_autosend
+                tt_db = psycopg.connect(os.environ["DATABASE_URL"])
+                try:
+                    tt = thumbtack_autosend.drain(tt_db, limit=2)
+                    if tt.get("processed"):
+                        print(f"🧾[thumbtack] {tt['processed']} processed, "
+                              f"live={tt['live']}", flush=True)
+                finally:
+                    tt_db.close()
+            except Exception as exc:  # noqa: BLE001
+                print(f"🧾[thumbtack] worker failure: {exc}", flush=True)
             sent = email_outstanding_leads()
             if sent:
                 print(f"📧[emailbot] lead sweep emailed {sent} new leads", flush=True)
