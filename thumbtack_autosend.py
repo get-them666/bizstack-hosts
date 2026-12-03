@@ -204,13 +204,7 @@ def _run_browser(lead_url: str, message: str, live: bool, state: Optional[dict])
             page = ctx.new_page()
             page.goto(lead_url, wait_until="domcontentloaded", timeout=45000)
             page.wait_for_timeout(2500)
-            page.screenshot(path=shot, full_page=True)
-            if not live:
-                browser.close()
-                return f"dry-run screenshot {shot}"
 
-            # Selector candidates are intentionally broad; the dry-run screenshot
-            # is what tells us which one this page actually uses.
             box = None
             for sel in ('textarea[placeholder*="message" i]',
                         'textarea[aria-label*="message" i]',
@@ -219,13 +213,30 @@ def _run_browser(lead_url: str, message: str, live: bool, state: Optional[dict])
                 if loc.count():
                     box = loc
                     break
+
+            # Dry-run fills the box so the screenshot proves the selectors, but
+            # never clicks Send.
+            if box is not None:
+                try:
+                    box.click()
+                    if box.evaluate("el => el.tagName === 'TEXTAREA'"):
+                        box.fill(message)
+                    else:
+                        box.type(message)
+                    page.wait_for_timeout(800)
+                except Exception:
+                    pass
+
+            page.screenshot(path=shot, full_page=True)
+
+            if not live:
+                browser.close()
+                return (f"dry-run screenshot {shot}"
+                        if box is not None else f"dry-run, no message box; screenshot {shot}")
+
             if box is None:
                 browser.close()
                 return f"no message box found; screenshot {shot}"
-
-            box.click()
-            box.fill(message) if box.evaluate("el => el.tagName === 'TEXTAREA'") else box.type(message)
-            page.wait_for_timeout(800)
 
             sent = False
             for sel in ('button:has-text("Send")', 'button:has-text("Send quote")',
@@ -253,7 +264,7 @@ def drain(db, limit: int = 3) -> dict:
             "WHERE status = 'pending' ORDER BY id LIMIT %s;", (limit,))
         rows = cur.fetchall()
 
-    state = load_state(db) if live else None
+    state = load_state(db)
     if live and not state:
         print("[thumbtack] live mode but no saved session — staying dry", flush=True)
         live = False
