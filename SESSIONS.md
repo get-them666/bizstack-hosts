@@ -68,10 +68,19 @@ Lead: *BC — House Cleaning, Chesapeake, 2 bed / 2 bath*.
   message and the enabled CTA.
 - Dry-run never clicks it.
 
-### Pending
+### Live (2026-12-03)
 
-- Flip `THUMBTACK_AUTO_SEND=1` when the owner is ready. The price sent is the
-  **low end** of the estimate and the copy says "starting price".
+- `THUMBTACK_AUTO_SEND=1`; session loaded; drain reports `live: True`.
+- First live send went to **Betty C. (BC), House Cleaning, Chesapeake** — a
+  $150 starting quote plus the 381-char message. Status `sent`.
+- After sending, Thumbtack redirected to **Make a payment** (past-due balance);
+  the summary line reads `Send quote to Betty C. — $0.00`, i.e. sending itself
+  was free. The account shows $57.03 due, which the owner is disputing.
+
+### Notes
+
+- The live click needed a scroll + wait-for-enabled + DOM-click fallback; a
+  plain `click()` timed out on the re-rendered button.
 - Session cookies are session-scoped; if Thumbtack logs the browser out the
   worker stays dry until a fresh state is uploaded.
 
