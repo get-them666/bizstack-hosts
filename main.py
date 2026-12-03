@@ -1400,6 +1400,7 @@ async def lifecycle(app: FastAPI):
                 cur.execute("ALTER TABLE bookings ADD COLUMN IF NOT EXISTS price_cents INT;")
                 cur.execute("ALTER TABLE bookings ADD COLUMN IF NOT EXISTS source VARCHAR(40);")
                 cur.execute("ALTER TABLE bookings ADD COLUMN IF NOT EXISTS notes TEXT;")
+                cur.execute("ALTER TABLE bookings ADD COLUMN IF NOT EXISTS customer_phone VARCHAR(32);")
                 cur.execute("""
                 CREATE TABLE IF NOT EXISTS leads (
                     id SERIAL PRIMARY KEY,

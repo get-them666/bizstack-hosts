@@ -837,6 +837,18 @@ def _worker_loop() -> None:
                     tt_db.close()
             except Exception as exc:  # noqa: BLE001
                 print(f"🧾[thumbtack] worker failure: {exc}", flush=True)
+            try:
+                import reminders
+                rem_db = psycopg.connect(os.environ["DATABASE_URL"])
+                try:
+                    rem = reminders.drain(rem_db, limit=5)
+                    if rem.get("due"):
+                        print(f"⏰[reminders] due={rem['due']} sent={rem['sent']} "
+                              f"blocked={rem['blocked']} failed={rem['failed']}", flush=True)
+                finally:
+                    rem_db.close()
+            except Exception as exc:  # noqa: BLE001
+                print(f"⏰[reminders] failure: {exc}", flush=True)
             sent = email_outstanding_leads()
             if sent:
                 print(f"📧[emailbot] lead sweep emailed {sent} new leads", flush=True)
