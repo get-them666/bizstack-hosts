@@ -218,7 +218,9 @@ def _run_browser(lead_url: str, message: str, live: bool, state: Optional[dict],
                     price = page.locator('input[type="tel"]').first
                     if price.count():
                         price.click()
-                        price.fill(str(round(price_cents / 100)))
+                        # The field is masked; a one-shot fill drops the last
+                        # digit ("150" lands as "15"), so type it.
+                        price.type(str(round(price_cents / 100)), delay=120)
                         page.wait_for_timeout(500)
                 except Exception:
                     pass
@@ -237,10 +239,7 @@ def _run_browser(lead_url: str, message: str, live: bool, state: Optional[dict],
             if box is not None:
                 try:
                     box.click()
-                    if box.evaluate("el => el.tagName === 'TEXTAREA'"):
-                        box.fill(message)
-                    else:
-                        box.type(message)
+                    box.type(message, delay=1)
                     page.wait_for_timeout(800)
                 except Exception:
                     pass
