@@ -4,6 +4,55 @@
 
 ---
 
+## 2026-12-03 — Session 15: Thumbtack Browser Worker (dry-run)
+
+### Why a browser
+
+Thumbtack has no pro API, and the opportunity pages are only reachable from the
+notification email. Following a tracked `link.pro.thumbtack.com` link resolves to
+`https://www.thumbtack.com/dispatcher/invite?request_id=…&request_pk=…`, which is
+the job page.
+
+### What was added (`c81545d`, Dockerfile fixes after)
+
+- `thumbtack_autosend.py` — parses `Customer X needs SERVICE in CITY, ST`,
+  resolves the lead URL, builds a cleaning quote with the **same**
+  `auto_reply._auto_quote` logic, queues one row per URL in
+  `thumbtack_autosend`, and drives Chromium.
+- **Dry-run by default:** `THUMBTACK_AUTO_SEND=0` resolves, screenshots and logs
+  the exact text; it sends nothing. Live requires the flag **and** a saved
+  session, otherwise it stays dry.
+- Failures never mark a lead handled: missing Playwright, missing message box or
+  a browser error leave the row `pending`.
+- `scripts/thumbtack_login.py` — headed one-time login, saves a storage state for
+  upload into `thumbtack_session` (the container is headless and has no display).
+- Hooked into `email_bot`: new Thumbtack mail is queued during the IMAP poll and
+  two rows are drained per pass.
+- 10 tests in `test_thumbtack_autosend.py`; suite 382 passed (same 4 pre-existing
+  `test_vapi_materials` failures).
+
+### Image
+
+`playwright install` failed with exit 127 because the Playwright driver (a Node
+binary) links `libatomic.so.1`, which `python:3.12-slim` lacks — so it died
+before `--with-deps` could install anything. Dockerfile now installs
+`libatomic1` first, then `python -m playwright install --with-deps chromium`.
+
+### Verified
+
+- Image builds; Chromium launches inside the container (`chromium_ok`).
+- A real Thumbtack email was queued and drained: `dry-run`, screenshot written
+  to `/app/thumbtack-shots/`. The screenshot shows the **login wall**, as
+  expected with no session.
+
+### Pending
+
+1. Log in once via `scripts/thumbtack_login.py` and load the state into
+   `thumbtack_session`.
+2. Re-run the dry-run against a real lead to confirm the message box and Send
+   selectors.
+3. Only then set `THUMBTACK_AUTO_SEND=1`.
+
 ## 2026-12-03 — Session 14: Inbound IMAP Polling Fixed (UID Watermark)
 
 ### Root cause
