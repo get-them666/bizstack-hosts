@@ -15,7 +15,7 @@ SRC = (Path(__file__).resolve().parent / "main.py").read_text(encoding="utf-8")
 
 
 def test_booking_has_job_fields() -> None:
-    for column in ("address", "scheduled_for", "price_cents", "source", "notes"):
+    for column in ("address", "scheduled_for", "scheduled_time", "price_cents", "source", "notes"):
         assert f"ALTER TABLE bookings ADD COLUMN IF NOT EXISTS {column}" in SRC, column
 
 

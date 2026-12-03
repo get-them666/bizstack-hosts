@@ -1396,6 +1396,7 @@ async def lifecycle(app: FastAPI):
                 # Additive and idempotent: existing rows keep NULLs.
                 cur.execute("ALTER TABLE bookings ADD COLUMN IF NOT EXISTS address TEXT;")
                 cur.execute("ALTER TABLE bookings ADD COLUMN IF NOT EXISTS scheduled_for DATE;")
+                cur.execute("ALTER TABLE bookings ADD COLUMN IF NOT EXISTS scheduled_time TIME;")
                 cur.execute("ALTER TABLE bookings ADD COLUMN IF NOT EXISTS price_cents INT;")
                 cur.execute("ALTER TABLE bookings ADD COLUMN IF NOT EXISTS source VARCHAR(40);")
                 cur.execute("ALTER TABLE bookings ADD COLUMN IF NOT EXISTS notes TEXT;")
