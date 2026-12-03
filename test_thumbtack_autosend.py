@@ -62,18 +62,19 @@ def test_resolve_lead_url_ignores_marketing_redirects(monkeypatch) -> None:
 
 
 def test_build_message_includes_price_and_contact() -> None:
-    message, quote = tt.build_message(
+    message, quote, price = tt.build_message(
         "Customer B. C. needs House Cleaning in Virginia Beach, VA")
     assert quote and "$" in quote
+    assert price == 15000, "send button needs a starting price"
     assert "Virginia Beach, VA" in message
     assert "(757) 908-7121" in message
     assert "STOP" in message
 
 
 def test_build_message_refuses_unknown_service() -> None:
-    message, quote = tt.build_message(
+    message, quote, price = tt.build_message(
         "Customer A. B. needs Roof Repair in Norfolk, VA")
-    assert message == "" and quote is None
+    assert message == "" and quote is None and price == 0
 
 
 def test_auto_send_is_off_by_default(monkeypatch) -> None:

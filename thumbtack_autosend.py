@@ -85,28 +85,30 @@ def resolve_lead_url(html: str, timeout: int = 15, limit: int = 6) -> Optional[s
     return None
 
 
-def build_message(subject: str) -> tuple[str, Optional[str]]:
-    """Return (message, quote_text). Empty message when there is no price."""
+def build_message(subject: str) -> tuple[str, Optional[str], int]:
+    """Return (message, quote_text, price_cents). Empty message with no price."""
     import auto_reply
 
     parts = parse_subject(subject)
     service = parts.get("service", "")
     city = parts.get("city", "")
-    quote, _est = auto_reply._auto_quote("broom", service or "cleaning", None)
-    if not quote:
-        return "", None
+    quote, est = auto_reply._auto_quote("broom", service or "cleaning", None)
+    if not quote or not est:
+        return "", None, 0
+    price_cents = int(est.get("low_cents") or 0)
 
     where = f" in {city}" if city else ""
     lines = [
         "Hi,",
         f"Thanks for reaching out about {service.lower() if service else 'a cleaning'}{where}.",
         f"Quick ballpark: {quote}.",
-        "If you'd rather I price it exactly, send the address, the bedroom and "
-        "bathroom count, and your preferred date.",
+        "That's a starting price — the final depends on the bedroom and bathroom "
+        "count, condition, and any add-ons. Send the address and your preferred "
+        "date and I'll confirm it.",
         "— Broom Service",
         "Call or text us at (757) 908-7121. Reply STOP to opt out.",
     ]
-    return "\n\n".join(lines), quote
+    return "\n\n".join(lines), quote, price_cents
 
 
 def ensure_schema(db) -> None:
@@ -117,10 +119,14 @@ def ensure_schema(db) -> None:
             " lead_url TEXT UNIQUE NOT NULL,"
             " subject TEXT,"
             " message TEXT,"
+            " price_cents INT,"
             " status VARCHAR(20) NOT NULL DEFAULT 'pending',"
             " detail TEXT,"
             " created_at TIMESTAMP WITH TIME ZONE DEFAULT NOW(),"
             " updated_at TIMESTAMP WITH TIME ZONE DEFAULT NOW());"
+        )
+        cur.execute(
+            "ALTER TABLE thumbtack_autosend ADD COLUMN IF NOT EXISTS price_cents INT;"
         )
         cur.execute(
             "CREATE TABLE IF NOT EXISTS thumbtack_session ("
@@ -154,7 +160,7 @@ def queue_from_raw(db, raw: bytes) -> bool:
     if not url:
         return False
 
-    message, quote = build_message(subject)
+    message, quote, price_cents = build_message(subject)
     if not message:
         print(f"[thumbtack] no price for {subject[:60]!r} — not queued", flush=True)
         return False
@@ -162,9 +168,9 @@ def queue_from_raw(db, raw: bytes) -> bool:
     ensure_schema(db)
     with db.cursor() as cur:
         cur.execute(
-            "INSERT INTO thumbtack_autosend (lead_url, subject, message, status, detail) "
-            "VALUES (%s, %s, %s, 'pending', %s) ON CONFLICT (lead_url) DO NOTHING;",
-            (url, subject[:300], message, f"quote={quote}"),
+            "INSERT INTO thumbtack_autosend (lead_url, subject, message, price_cents, status, detail) "
+            "VALUES (%s, %s, %s, %s, 'pending', %s) ON CONFLICT (lead_url) DO NOTHING;",
+            (url, subject[:300], message, price_cents, f"quote={quote}"),
         )
     db.commit()
     print(f"[thumbtack] queued {subject[:60]!r}", flush=True)
@@ -188,7 +194,8 @@ def _screenshot_dir() -> str:
     return path
 
 
-def _run_browser(lead_url: str, message: str, live: bool, state: Optional[dict]) -> str:
+def _run_browser(lead_url: str, message: str, live: bool, state: Optional[dict],
+                 price_cents: int = 0) -> str:
     """Open the lead page, screenshot it, and only in live mode submit."""
     try:
         from playwright.sync_api import sync_playwright
@@ -204,6 +211,17 @@ def _run_browser(lead_url: str, message: str, live: bool, state: Optional[dict])
             page = ctx.new_page()
             page.goto(lead_url, wait_until="domcontentloaded", timeout=45000)
             page.wait_for_timeout(2500)
+
+            # Thumbtack disables the send button until a price is entered.
+            if price_cents:
+                try:
+                    price = page.locator('input[type="tel"]').first
+                    if price.count():
+                        price.click()
+                        price.fill(str(round(price_cents / 100)))
+                        page.wait_for_timeout(500)
+                except Exception:
+                    pass
 
             box = None
             for sel in ('textarea[placeholder*="message" i]',
@@ -239,8 +257,8 @@ def _run_browser(lead_url: str, message: str, live: bool, state: Optional[dict])
                 return f"no message box found; screenshot {shot}"
 
             sent = False
-            for sel in ('button:has-text("Send")', 'button:has-text("Send quote")',
-                        'button:has-text("Reply")'):
+            for sel in ('button:has-text("Message ")', 'button:has-text("Send")',
+                        'button:has-text("Send quote")', 'button:has-text("Reply")'):
                 loc = page.locator(sel).first
                 if loc.count():
                     loc.click()
@@ -260,7 +278,7 @@ def drain(db, limit: int = 3) -> dict:
     live = auto_send_enabled()
     with db.cursor() as cur:
         cur.execute(
-            "SELECT id, lead_url, message FROM thumbtack_autosend "
+            "SELECT id, lead_url, message, price_cents FROM thumbtack_autosend "
             "WHERE status = 'pending' ORDER BY id LIMIT %s;", (limit,))
         rows = cur.fetchall()
 
@@ -272,7 +290,8 @@ def drain(db, limit: int = 3) -> dict:
     done = 0
     for row in rows:
         lead_id, url, message = row[0], row[1], row[2] or ""
-        result = _run_browser(url, message, live, state)
+        price_cents = int(row[3] or 0)
+        result = _run_browser(url, message, live, state, price_cents)
         status = "sent" if live and result.startswith("sent=True") else "dry-run"
         if result.startswith(("no message box", "browser error", "playwright unavailable")):
             status = "pending"  # retry later, never mark handled on a failure
