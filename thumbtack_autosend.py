@@ -258,11 +258,22 @@ def _run_browser(lead_url: str, message: str, live: bool, state: Optional[dict],
             sent = False
             for sel in ('button:has-text("Message ")', 'button:has-text("Send")',
                         'button:has-text("Send quote")', 'button:has-text("Reply")'):
-                loc = page.locator(sel).first
-                if loc.count():
-                    loc.click()
-                    sent = True
-                    break
+                loc = page.locator(sel).last
+                if not loc.count():
+                    continue
+                try:
+                    loc.scroll_into_view_if_needed()
+                    page.wait_for_timeout(1500)
+                    loc.click(timeout=8000)
+                except Exception:
+                    # Sticky footers and late re-renders can swallow the pointer
+                    # click; a DOM click still fires the handler.
+                    try:
+                        loc.evaluate("el => el.click()")
+                    except Exception:
+                        continue
+                sent = True
+                break
             page.wait_for_timeout(2500)
             page.screenshot(path=shot, full_page=True)
             browser.close()
