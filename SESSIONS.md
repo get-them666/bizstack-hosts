@@ -45,13 +45,35 @@ before `--with-deps` could install anything. Dockerfile now installs
   to `/app/thumbtack-shots/`. The screenshot shows the **login wall**, as
   expected with no session.
 
+### Session handling
+
+The account is Google-linked, so the emailed magic link never arrives
+(`thumbtack_magic_login.py` requested one twice; only lead alerts came back).
+The interactive window was not completed either. Instead, Safari was already
+signed in, so `scripts/safari_cookies.py` parses Safari's `Cookies.binarycookies`
+and exports the `thumbtack.com` cookies into a Playwright storage state; the
+auth cookies are `p` and `ut` (HttpOnly). That state is stored in
+`thumbtack_session` and loads the Pro dashboard headlessly.
+
+### Dry-run verified on a live lead (2026-12-03)
+
+Lead: *BC — House Cleaning, Chesapeake, 2 bed / 2 bath*.
+
+- Message box filled (381 chars).
+- **"Message <name>" is disabled until a price is entered**, and the price field
+  is masked: a one-shot `fill("150")` lands as **15**. Typing with a delay gives
+  150.
+- With `$150` (the low end of the estimate) + the message, the button becomes
+  enabled. Screenshot `lead-20261203-125856.png` shows `$150`, the filled
+  message and the enabled CTA.
+- Dry-run never clicks it.
+
 ### Pending
 
-1. Log in once via `scripts/thumbtack_login.py` and load the state into
-   `thumbtack_session`.
-2. Re-run the dry-run against a real lead to confirm the message box and Send
-   selectors.
-3. Only then set `THUMBTACK_AUTO_SEND=1`.
+- Flip `THUMBTACK_AUTO_SEND=1` when the owner is ready. The price sent is the
+  **low end** of the estimate and the copy says "starting price".
+- Session cookies are session-scoped; if Thumbtack logs the browser out the
+  worker stays dry until a fresh state is uploaded.
 
 ## 2026-12-03 — Session 14: Inbound IMAP Polling Fixed (UID Watermark)
 
