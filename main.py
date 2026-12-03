@@ -1391,6 +1391,14 @@ async def lifecycle(app: FastAPI):
                     created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
                 );
                 """)
+                # The original table only held a name and a service, so a real
+                # job (address, date, agreed price, origin) had nowhere to go.
+                # Additive and idempotent: existing rows keep NULLs.
+                cur.execute("ALTER TABLE bookings ADD COLUMN IF NOT EXISTS address TEXT;")
+                cur.execute("ALTER TABLE bookings ADD COLUMN IF NOT EXISTS scheduled_for DATE;")
+                cur.execute("ALTER TABLE bookings ADD COLUMN IF NOT EXISTS price_cents INT;")
+                cur.execute("ALTER TABLE bookings ADD COLUMN IF NOT EXISTS source VARCHAR(40);")
+                cur.execute("ALTER TABLE bookings ADD COLUMN IF NOT EXISTS notes TEXT;")
                 cur.execute("""
                 CREATE TABLE IF NOT EXISTS leads (
                     id SERIAL PRIMARY KEY,
