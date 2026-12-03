@@ -233,6 +233,30 @@ def _build_message(company_key, co_name, quote=None, **ctx):
     return " ".join(lines) + footer
 
 
+def _broom_service_key(service: str) -> str:
+    """Map free-text cleaning inquiries onto the priced service names.
+
+    Leads almost never arrive with the exact catalogue string ("Turnover
+    Cleaning"). Without this, get_price() returns 0 and the first touch goes
+    out with no price at all.
+    """
+    s = (service or "").lower()
+    if "turnover" in s or "airbnb" in s or "vrbo" in s or "str " in s:
+        return "Turnover Cleaning"
+    if "deep" in s:
+        return "Deep Cleaning"
+    if "linen" in s:
+        return "Linen Restock"
+    if "inspection" in s:
+        return "Inspection"
+    return ""
+
+
+def _is_cleaning(service: str) -> bool:
+    s = (service or "").lower()
+    return any(word in s for word in ("clean", "turnover", "housekeep", "maid"))
+
+
 def _auto_quote(company_key, service, sqft):
     """Return (quote_text, est_or_None). est can be stamped on the lead."""
     try:
@@ -250,10 +274,17 @@ def _auto_quote(company_key, service, sqft):
                 text = f"{_usd(est['low_cents'])}–{_usd(est['high_cents'])} for a {est['label']}{note}"
                 return text, est
         elif company_key == "broom" and service:
-            cents = stripe_service.StripeService().get_price(service)
+            canonical = _broom_service_key(service)
+            cents = stripe_service.StripeService().get_price(canonical) if canonical else 0
             if cents:
-                text = f"{_usd(cents)} for {service}"
-                return text, {"low_cents": cents, "high_cents": cents, "label": service}
+                text = f"{_usd(cents)} for {canonical}"
+                return text, {"low_cents": cents, "high_cents": cents, "label": canonical}
+            if _is_cleaning(service):
+                # Same numbers as the website calculator: $150 base, $275 deep.
+                text = ("$150–$275 depending on bedrooms, baths and add-ons. "
+                        "Exact price in about a minute at bizstackperks.com")
+                return text, {"low_cents": 15000, "high_cents": 27500,
+                              "label": "cleaning"}
     except Exception as exc:
         print(f"[auto-reply {company_key}] quote failed: {exc}", flush=True)
     return None, None
