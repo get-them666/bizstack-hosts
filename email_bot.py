@@ -497,28 +497,88 @@ def _poll_gmail_inbound() -> list:
 
 
 def _poll_inbox() -> list:
+    """Poll IMAP for new mail using a UID watermark.
+
+    The old query filtered on unread mail, which silently skipped every message
+    the owner had already read in webmail or on a phone. Thumbtack lead alerts
+    are read constantly, so they were never ingested -- the feed looked dead
+    while the mailbox was full of leads. A UID watermark is independent of read
+    state and survives restarts.
+    """
     results = []
     if not IMAP_USER:
         print("📧[emailbot] no SMTP/IMAP user configured — email bot disabled")
         return results
+    db = None
     try:
+        db = psycopg.connect(os.environ["DATABASE_URL"])
+        with db.cursor() as cur:
+            cur.execute(
+                "CREATE TABLE IF NOT EXISTS email_poll_state ("
+                " mailbox TEXT PRIMARY KEY, last_uid BIGINT NOT NULL DEFAULT 0,"
+                " updated_at TIMESTAMP WITH TIME ZONE DEFAULT NOW());"
+            )
+            db.commit()
+
         M = imaplib.IMAP4_SSL(IMAP_HOST, IMAP_PORT)
         M.login(IMAP_USER, IMAP_PASS)
         M.select("INBOX")
-        typ, data = M.search(None, "UNSEEN")
-        ids = data[0].split() if data and data[0] else []
-        for num in ids:
-            typ, msg_data = M.fetch(num, "(RFC822)")
+
+        with db.cursor() as cur:
+            cur.execute("SELECT last_uid FROM email_poll_state WHERE mailbox = %s;", (IMAP_USER,))
+            row = cur.fetchone()
+        last_uid = int(row[0]) if row else 0
+
+        if last_uid == 0:
+            # First run: seed at the newest UID. Replaying the backlog would
+            # fire auto-replies at weeks-old leads, so start from now.
+            typ, data = M.uid("search", None, "ALL")
+            all_uids = [int(u) for u in (data[0].split() if data and data[0] else [])]
+            last_uid = max(all_uids) if all_uids else 0
+            with db.cursor() as cur:
+                cur.execute(
+                    "INSERT INTO email_poll_state (mailbox, last_uid, updated_at) "
+                    "VALUES (%s, %s, NOW()) ON CONFLICT (mailbox) DO UPDATE SET "
+                    "last_uid = EXCLUDED.last_uid, updated_at = NOW();",
+                    (IMAP_USER, last_uid),
+                )
+            db.commit()
+            M.logout()
+            print(f"📧[emailbot] imap watermark seeded at uid {last_uid}", flush=True)
+            return results
+
+        typ, data = M.uid("search", None, f"UID {last_uid + 1}:*")
+        uids = [int(u) for u in (data[0].split() if data and data[0] else [])]
+        uids = sorted(u for u in uids if u > last_uid)
+
+        highest = last_uid
+        for uid in uids:
+            typ, msg_data = M.uid("fetch", str(uid), "(RFC822)")
             if typ != "OK" or not msg_data or not msg_data[0]:
                 continue
             raw = msg_data[0][1] if isinstance(msg_data[0][1], bytes) else bytes(msg_data[0][1])
             res = _process_message(raw)
             results.append(res)
-            if res["status"] in ("unparseable",):
-                _mark_seen(M, num)
+            highest = max(highest, uid)
+
+        if highest > last_uid:
+            with db.cursor() as cur:
+                cur.execute(
+                    "INSERT INTO email_poll_state (mailbox, last_uid, updated_at) "
+                    "VALUES (%s, %s, NOW()) ON CONFLICT (mailbox) DO UPDATE SET "
+                    "last_uid = EXCLUDED.last_uid, updated_at = NOW();",
+                    (IMAP_USER, highest),
+                )
+            db.commit()
         M.logout()
     except Exception as e:
         print(f"📧[emailbot] inbox poll failure: {e}")
+    finally:
+        if db is not None:
+            try:
+                db.close()
+            except Exception:
+                pass
     return results
 
 
