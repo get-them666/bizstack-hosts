@@ -4,6 +4,18 @@
 
 ---
 
+## 2026-12-03 — Session 16: Malcolm Britt booked into the Broom books
+
+- Job from Thumbtack messages: **Malcolm Britt**, House Cleaning, 3 bed,
+  **3100 Kenelm Dr, Chesapeake, VA 23323**, **$275**, scheduled **2026-12-04**.
+  Thumbtack invoice already sent, due **Dec 10**.
+- `bookings` only had name/service/status, so it now also carries `address`,
+  `scheduled_for`, `price_cents`, `source`, `notes` (all `ADD COLUMN IF NOT
+  EXISTS`; `test_booking_fields.py`). Recorded as booking **#4**, source
+  `thumbtack`, status `scheduled`.
+- No ledger entry yet: the invoice is unpaid, so income is booked when the
+  payment lands, not when it is sent.
+
 ## 2026-12-03 — Session 15: Thumbtack Browser Worker (dry-run)
 
 ### Why a browser
