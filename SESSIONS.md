@@ -4,6 +4,41 @@
 
 ---
 
+## 2026-12-03 — Session 14: Inbound IMAP Polling Fixed (UID Watermark)
+
+### Root cause
+
+`email_bot._poll_inbox()` searched `UNSEEN`. Thumbtack lead alerts are read in
+webmail or on a phone within minutes, so by the time the worker polled they were
+seen and skipped. Thumbtack ingestion stopped **2026-10-16** while the mailbox
+kept receiving mail — the feed looked dead with 2,172 messages sitting in it.
+
+### Why Gmail OAuth was a dead end
+
+`[GOOGLE OAUTH] Token refresh failed for hello@bizstackperks.com` (401/400)
+traced to Google Cloud project `gen-lang-client-0991963353`, which is
+**suspended over a billing issue**; its OAuth client is deleted
+(`deleted_client`). Per the documented architecture, reading is IMAP 993 and
+sending is ZeptoMail, so Gmail was legacy and is not the path.
+
+### Fix (`5c5ad75`)
+
+- `email_poll_state(mailbox, last_uid)` watermark; poll searches
+  `UID last+1:*` instead of `UNSEEN`.
+- First run **seeds at the newest UID** (2172) rather than replaying the
+  backlog, so weeks-old leads are not auto-replied to in a burst.
+- Message-id dedup in `email_bot_log` still guards replays.
+- `EMAIL_BOT_POLL_SECONDS` 900 → 120 so new leads are seen within ~2 minutes.
+- `test_imap_uid_poll.py` pins the behaviour. Suite: 372 passed; the 4
+  `test_vapi_materials.py` failures are pre-existing (missing
+  `main._vapi_catalog_search_plan`).
+
+### Verified
+
+- IMAP login OK against `imap.zoho.com`, INBOX selected (2,172 messages).
+- Watermark row seeded at 2172; `_poll_inbox()` runs clean and returns `[]`.
+- No `inbox poll failure` lines after restart.
+
 ## 2026-11-28 — Session 13: Day Summary, Hardening & Production Verification
 
 Consolidated record of today's Broom email work. This documentation pass sent
