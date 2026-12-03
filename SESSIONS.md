@@ -13,6 +13,8 @@
   `scheduled_for`, `price_cents`, `source`, `notes` (all `ADD COLUMN IF NOT
   EXISTS`; `test_booking_fields.py`). Recorded as booking **#4**, source
   `thumbtack`, status `scheduled`.
+- Start time **11:00** recorded (`scheduled_time`, added alongside the other
+  job columns); booking is Thu 2026-12-04 at 11:00.
 - No ledger entry yet: the invoice is unpaid, so income is booked when the
   payment lands, not when it is sent.
 
