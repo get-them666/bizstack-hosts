@@ -949,3 +949,26 @@ SIGNALWIRE_* all set ✓
 6. **Verify brand phone isolation** — Broom = 908-7121, Construction = 846-9275, never mix them
 7. **Test suppression before sending** — Every outbound email/SMS must pass suppression.py checks
 8. **Log everything to comms_logs** — Every inbound/outbound communication must be auditable
+
+## 2026-12-15 - Session: Cleaning quote calculator (pricing + frequency)
+
+### What changed
+- `templates/index.html` (turnover/cleaning calculator):
+  - Added **Service Type** dropdown (Standard Residential / Airbnb Short-Term Rental Turnover).
+  - Added **Cleaning Frequency** dropdown (One-time, Weekly -20%, Bi-weekly -15%, Monthly). Monthly is base rate (no discount listed in spec).
+  - Expanded bedrooms to 0-7 and bathrooms to 1-5 to match the pricing matrix.
+  - Replaced add-ons/modifiers to match the owner spec: Laundry $25/load (qty), Inside Oven $40, Inside Refrigerator $35, Inside Microwave $20, Interior Windows $60 (1-3 beds) / $110 (4-7 beds), Deep Clean +35%, Move-In/Move-Out +30%.
+  - Calculator now prices by bedroom/bathroom matrix (not the old flat formula) and shows frequency discount / condition modifier in the breakdown. Note switches to "guest-funded" only for turnover.
+- `main.py`:
+  - `quote_cleaning()` now uses the same bedroom/bathroom matrix for Standard and Turnover, applies weekly/bi-weekly discounts off base rate, supports the new add-on prices (including `laundry:N`), and prices deep/move-in as +35%/+30% of standard base (matches spec examples 7bed/5bath deep $1080, move-out $1040).
+  - Updated the bot pricing prompt block to the new matrix/modifiers so the AI quotes the same numbers.
+
+### Tests / checks
+- `python -m pytest test_cleaning_quote_pricing.py -v` -> 5 passed.
+- `python -m pytest test_broom_auto_quote.py test_cleaning_quote_pricing.py -v` -> 12 passed.
+- `python -m py_compile main.py` -> OK.
+
+### Notes / not done
+- No deploy performed. No .env changes. No production touched.
+- The optional square-footage surcharge the owner asked about was not added (left as an option).
+- `git status` in this worktree shows the modified files plus the new test; nothing committed by this session.
