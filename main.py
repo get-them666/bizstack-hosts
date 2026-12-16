@@ -8858,6 +8858,11 @@ async def inbound_sms_webhook(
                 suppression.honor_opt_out(db, lid, "sms", Body)
             except Exception as exc:
                 print(f"[sms] opt-out suppression write failed for {lid}: {exc}", flush=True)
+        try:
+            import dnc
+            dnc.record_stop_opt_out(db, From, company_number=OUTBOUND_SMS_TO, reason="STOP")
+        except Exception as exc:
+            print(f"[sms] dnc opt-out write failed: {exc}", flush=True)
         print(f"[sms] opt-out from {From}: {len(ids)} lead(s)", flush=True)
         return Response(content=f"""<?xml version="1.0" encoding="UTF-8"?>
 <Response><Message to="{From}">You're unsubscribed from Broom Service messages and won't hear from us again. Reply START to re-subscribe.</Message></Response>""", media_type="application/xml")
@@ -10777,3 +10782,20 @@ async def thumbback_disconnect(request: Request, label: str = Form("default"),
     return RedirectResponse(url="/dashboard", status_code=status.HTTP_303_SEE_OTHER)
 
 application = app
+
+
+@app.post("/api/admin/dnc/upload")
+async def admin_dnc_upload(request: Request, file: UploadFile = File(...)):
+    if not _require_admin(request):
+        return JSONResponse({"ok": False, "error": "unauthorized"}, status_code=401)
+    import dnc
+    content = await file.read()
+    db = _get_db()
+    try:
+        result = dnc.import_dnc_file(db, content, filename=file.filename or "", source="ftc_upload")
+        return JSONResponse(result)
+    finally:
+        try:
+            db.close()
+        except Exception:
+            pass
