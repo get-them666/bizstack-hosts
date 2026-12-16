@@ -8831,6 +8831,20 @@ async def inbound_sms_webhook(
     From = form.get("From", "")
     Body = form.get("Body", "")
 
+    # Platform/notification SMS (Nextdoor/Yelp/shortcode/toll-free): never auto-reply.
+    try:
+        import dnc as _dnc
+        nd = _dnc.handle_nextdoor_sms_notification(db, From, Body, "broom")
+        if nd.get("handled"):
+            print(f"[sms] nextdoor notification handled: {nd}", flush=True)
+            return Response(content='<?xml version="1.0" encoding="UTF-8"?><Response></Response>', media_type="application/xml")
+        reason = _dnc.notification_reason(From, Body)
+        if reason:
+            print(f"[sms] ignored notification SMS from {From}: {reason}", flush=True)
+            return Response(content='<?xml version="1.0" encoding="UTF-8"?><Response></Response>', media_type="application/xml")
+    except Exception as _exc:
+        print(f"[sms] notification filter failed: {_exc}", flush=True)
+
     # Record the inbound FIRST, and make the AI call non-fatal. The old order ran
     # the AI before the insert with no try/except, so any agent error 500'd the
     # webhook and the inbound text was never logged at all.
