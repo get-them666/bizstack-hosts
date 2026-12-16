@@ -10799,17 +10799,9 @@ application = app
 
 
 @app.post("/api/admin/dnc/upload")
-async def admin_dnc_upload(request: Request, file: UploadFile = File(...)):
-    if not _require_admin(request):
-        return JSONResponse({"ok": False, "error": "unauthorized"}, status_code=401)
+async def admin_dnc_upload(request: Request, file: UploadFile = File(...), db=Depends(get_db)):
+    require_admin(request)
     import dnc
     content = await file.read()
-    db = _get_db()
-    try:
-        result = dnc.import_dnc_file(db, content, filename=file.filename or "", source="ftc_upload")
-        return JSONResponse(result)
-    finally:
-        try:
-            db.close()
-        except Exception:
-            pass
+    result = dnc.import_dnc_file(db, content, filename=file.filename or "", source="ftc_upload")
+    return JSONResponse(result)
