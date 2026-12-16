@@ -15,42 +15,27 @@
 </div>
 {% endif %}
 
-{% if radar_status.reddit.running %}
-<div class="bg-white border border-sky-200 text-sky-800 rounded-xl px-4 py-3 mb-6 text-sm shadow-sm">🔄 Reddit scan running in the background…</div>
-{% elif radar_status.reddit.get('created') is not none %}
-<div class="bg-white border {% if radar_status.reddit.errors %}border-amber-200 text-amber-800{% else %}border-emerald-200 text-emerald-800{% endif %} rounded-xl px-4 py-3 mb-6 text-sm shadow-sm">
-    Reddit scan done: <strong>{{ radar_status.reddit.created }}</strong> new lead{% if radar_status.reddit.created != 1 %}s{% endif %}
-    {% if radar_status.reddit.seen %}({{ radar_status.reddit.seen }} already seen){% endif %}
-    {% if radar_status.reddit.errors %} · <span class="text-amber-700">{{ radar_status.reddit.errors }}</span>{% endif %}
+ rounded-xl px-4 py-3 mb-6 text-sm shadow-sm">
+    
+    
 </div>
 {% endif %}
 
-{% if radar_status.linkedin.running %}
-<div class="bg-white border border-sky-200 text-sky-800 rounded-xl px-4 py-3 mb-6 text-sm shadow-sm">🔄 LinkedIn scan running in the background…</div>
-{% elif radar_status.linkedin.get('created') is not none %}
-<div class="bg-white border {% if radar_status.linkedin.errors %}border-amber-200 text-amber-800{% else %}border-emerald-200 text-emerald-800{% endif %} rounded-xl px-4 py-3 mb-6 text-sm shadow-sm">
-    LinkedIn scan done: <strong>{{ radar_status.linkedin.created }}</strong> new lead{% if radar_status.linkedin.created != 1 %}s{% endif %}
-    {% if radar_status.linkedin.seen %}({{ radar_status.linkedin.seen }} already seen){% endif %}
-    {% if radar_status.linkedin.errors %} · <span class="text-amber-700">{{ radar_status.linkedin.errors }}</span>{% endif %}
+ rounded-xl px-4 py-3 mb-6 text-sm shadow-sm">
+    
+    
 </div>
 {% endif %}
 
 <div class="grid lg:grid-cols-12 gap-6">
-    <!-- LEFT: Reddit Lead Radar -->
+    <!-- LEFT: Lead Radar -->
     <div class="lg:col-span-7 space-y-6">
         <div class="bg-white rounded-2xl border border-slate-200 shadow-sm overflow-hidden">
             <div class="px-5 py-4 border-b border-slate-100 flex items-center justify-between">
                 <div>
-                    <h2 class="text-base font-bold text-slate-900">🔭 Reddit Lead Radar</h2>
                     <p class="text-xs text-slate-500 mt-0.5">Owners converting homes to STRs, plus Hampton Roads / OBX locals.</p>
                 </div>
                 <div class="flex items-center gap-2">
-                    <form method="post" action="/radar/scan">
-                        <button type="submit" class="px-4 py-2 text-sm font-semibold text-white bg-indigo-600 hover:bg-indigo-700 rounded-xl transition-all">Scan Reddit</button>
-                    </form>
-                    <form method="post" action="/radar/scan/linkedin">
-                        <button type="submit" class="px-4 py-2 text-sm font-semibold text-white bg-sky-600 hover:bg-sky-700 rounded-xl transition-all">Scan LinkedIn</button>
-                    </form>
                 </div>
             </div>
             <div class="divide-y divide-slate-50">
@@ -59,8 +44,6 @@
                     <div class="flex items-start justify-between gap-3">
                         <div>
                             <div class="text-sm font-semibold text-slate-800">
-                                {% if l.source == 'linkedin' %}<span class="text-sky-600">LinkedIn</span>
-                                {% else %}r/{{ l.subreddit or '—' }}{% endif %} · <span class="text-slate-500 font-normal">{{ l.author }}</span>
                             </div>
                             <a href="{{ l.permalink }}" target="_blank" rel="noopener" class="text-sm text-indigo-600 hover:text-indigo-800">{{ l.title or '(no title)' }} ↗</a>
                             <div class="mt-1 flex flex-wrap gap-1.5">
@@ -72,7 +55,6 @@
                     </div>
                 </div>
                 {% else %}
-                <div class="px-5 py-8 text-center text-sm text-slate-400">No radar leads yet — hit <strong>Scan Reddit Now</strong>.</div>
                 {% endfor %}
             </div>
         </div>
@@ -183,7 +165,7 @@
 </div>
 
 <script>
-{% if radar_status.reddit.running or radar_status.linkedin.running or scan_running %}
+{% if scan_running %}
 setTimeout(() => location.reload(), 15000);
 {% endif %}
 document.querySelectorAll('.copy-draft').forEach(btn => {

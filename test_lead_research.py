@@ -47,7 +47,7 @@ if __name__ == "__main__":
         check("falls back to the name when address is a permit string",
               lead_research.guess_address("Permit · 1 A ST, Norfolk, VA", "Permit · x")
               == "1 A ST, Norfolk, VA")
-        check("reddit-style name yields no address",
+        check("social-style name yields no address",
               lead_research.guess_address("Reddit · /u/someone", "") == "",
               lead_research.guess_address("Reddit · /u/someone", ""))
 

@@ -30,8 +30,6 @@ from ai_agent import BusinessAIAgent
 import lead_sources
 import inbound_email
 from analysis_service import RentalAnalysisService
-from reddit_radar import outreach_draft, scan_reddit
-from linkedin_radar import scan_linkedin, outreach_draft as linkedin_outreach_draft
 from stripe_service import StripeService
 import stripe
 import site_theme
@@ -3330,7 +3328,7 @@ async def host_lead_radar(request: Request, db=Depends(get_db)):
     if not is_authed:
         return RedirectResponse(url="/login", status_code=status.HTTP_303_SEE_OTHER)
     with db.cursor() as cur:
-        cur.execute("SELECT * FROM leads WHERE source IN ('reddit', 'linkedin') ORDER BY created_at DESC LIMIT 200;")
+        cur.execute("SELECT * FROM leads WHERE company = 'broom' ORDER BY created_at DESC LIMIT 200;")
         rows = cur.fetchall()
     leads = []
     for l in rows:
@@ -3376,32 +3374,11 @@ async def host_lead_radar(request: Request, db=Depends(get_db)):
             "scan_started": request.query_params.get("scan_started"),
             "scan_running": request.query_params.get("scan_running"),
             "radar_status": {
-                "reddit": _radar_status("reddit"),
-                "linkedin": _radar_status("linkedin"),
             },
             "lead_source_status": dict(_lead_source_status),
         },
     )
 
-@app.post("/radar/scan")
-async def radar_run_scan(request: Request):
-    return await _radar_start(request, source="reddit", scan_fn=scan_reddit)
-
-
-@app.post("/radar/scan/linkedin")
-async def radar_run_linkedin_scan(request: Request):
-    return await _radar_start(request, source="linkedin", scan_fn=scan_linkedin)
-
-
-async def _radar_start(request, source, scan_fn):
-    is_authed, user_email = require_auth(request)
-    if not is_authed:
-        return RedirectResponse(url="/login", status_code=status.HTTP_303_SEE_OTHER)
-    if not _run_radar_scan(source, scan_fn):
-        return RedirectResponse(url=f"/radar?scan_running={source}", status_code=status.HTTP_303_SEE_OTHER)
-    return RedirectResponse(url=f"/radar?scan_started={source}", status_code=status.HTTP_303_SEE_OTHER)
-
-# --- DASHBOARD ---
 
 @app.get("/dashboard", response_class=HTMLResponse)
 async def read_dashboard(request: Request, db=Depends(get_db)):
@@ -10540,10 +10517,10 @@ async def acquisition_page(request: Request, db=Depends(get_db)):
     if not is_authed:
         return RedirectResponse(url="/login", status_code=status.HTTP_303_SEE_OTHER)
 
-    # Radar leads (Reddit / LinkedIn)
+    # Radar leads
     radar_leads = []
     with db.cursor() as cur:
-        cur.execute("SELECT * FROM leads WHERE source IN ('reddit', 'linkedin') ORDER BY created_at DESC LIMIT 20;")
+        cur.execute("SELECT * FROM leads WHERE company = 'broom' ORDER BY created_at DESC LIMIT 20;")
         for l in cur.fetchall():
             meta = {}
             try:
@@ -10612,8 +10589,6 @@ async def acquisition_page(request: Request, db=Depends(get_db)):
             "scan_started": request.query_params.get("scan_started"),
             "scan_running": request.query_params.get("scan_running"),
             "radar_status": {
-                "reddit": _radar_status("reddit"),
-                "linkedin": _radar_status("linkedin"),
             },
             "partners": partners,
             "referral_activity": referral_activity,

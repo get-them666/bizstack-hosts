@@ -299,7 +299,7 @@ if __name__ == "__main__":
 
         os.environ["LEAD_SOURCE_EMAIL_BLOCK"] = "sam-gov,backlog"
         check("blocklist is configurable", auto_reply.blocked_reason("a@x.com", "backlog") != "")
-        check("unlisted source still allowed", auto_reply.blocked_reason("a@x.com", "reddit") == "")
+        check("unlisted source still allowed", auto_reply.blocked_reason("a@x.com", "website") == "")
         os.environ.pop("LEAD_SOURCE_EMAIL_BLOCK")
 
 

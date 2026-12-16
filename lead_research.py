@@ -1,7 +1,7 @@
 """Turn a property record into an actual reachable human.
 
-The permit_finder and reddit sources collect property events, not people: a
-street address and a permit number, or a Reddit username. Neither carries a
+The permit_finder sources collect property events, not people: a
+street address and a permit number. Neither carries a
 name, a phone, or an email, so the send pipeline had nothing to work with.
 
 This module closes that gap in the only two legitimate ways available:

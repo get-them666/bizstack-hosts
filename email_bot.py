@@ -57,10 +57,12 @@ def _parse_inbound(raw: bytes) -> tuple:
     try:
         msg = _email.message_from_bytes(raw)
     except Exception as e:
-        print(f"📧[emailbot] parse failure: {e}")
-        return "", "", ""
+        print(f"[emailbot] parse failure: {e}")
+        return "", "", "", "", ""
     _, sender = parseaddr(msg.get("From", ""))
     sender = (sender or "").strip().lower()
+    _, reply_to = parseaddr(msg.get("Reply-To", "") or msg.get("Reply-to", ""))
+    reply_to = (reply_to or "").strip().lower()
     subject = (msg.get("Subject", "") or "").strip()
     body = ""
     if msg.is_multipart():
@@ -91,7 +93,7 @@ def _parse_inbound(raw: bytes) -> tuple:
         msg_id = str(msg.get("Message-ID") or "") or ""
     except Exception:
         msg_id = ""
-    return sender, subject, body[:4000], msg_id
+    return sender, subject, body[:4000], msg_id, reply_to
 
 
 def _should_skip(sender: str, subject: str) -> bool:
@@ -115,6 +117,60 @@ def _should_skip(sender: str, subject: str) -> bool:
         if tok in sender:
             return True
     return False
+
+
+def _is_nextdoor_lead(sender: str, subject: str, body: str) -> bool:
+    text = f"{sender} {subject} {body}".lower()
+    return "nextdoor" in text
+
+
+def _is_yelp_lead(sender: str, subject: str, body: str) -> bool:
+    text = f"{sender} {subject} {body}".lower()
+    return "yelp" in text
+
+
+def _extract_reply_to(msg) -> str:
+    try:
+        _, reply_to = parseaddr(msg.get("Reply-To", "") or msg.get("Reply-to", ""))
+        return (reply_to or "").strip().lower()
+    except Exception:
+        return ""
+
+
+def _service_companies(subject: str, body: str) -> list[str]:
+    """Strict service-intent routing.
+
+    Construction/remodel/repair -> construction only.
+    Cleaning/turnover/STR/co-hosting -> broom only.
+    Both only when the lead explicitly requests both categories.
+    """
+    text = f"{subject} {body}".lower()
+    construction = any(k in text for k in (
+        "remodel", "renovation", "reno", "repair", "roof", "siding", "deck", "fence",
+        "drywall", "paint", "painting", "floor", "flooring", "tile", "bathroom", "kitchen",
+        "addition", "garage", "concrete", "framing", "plumbing", "electrical", "hvac",
+        "handyman", "contractor", "construction", "build", "builder", "carpentry", "window", "door",
+    ))
+    broom = any(k in text for k in (
+        "clean", "cleaning", "deep clean", "move-in", "move in", "move-out", "move out", "turnover", "turn over",
+        "airbnb", "vrbo", "str", "short-term", "short term", "co-host", "cohost", "hosting", "housekeeping", "maid",
+        "guest ready", "guest-ready", "linen", "laundry", "checkout", "check-out", "residential cleaning",
+    ))
+    explicit_both = bool(construction and broom and any(k in text for k in (
+        "and cleaning", "and host", "and co-host", "and cohost", "plus cleaning", "plus hosting",
+        "also clean", "also need cleaning", "cleaning too", "hosting too",
+    )))
+    if explicit_both:
+        return ["construction", "broom"]
+    if construction and not broom:
+        return ["construction"]
+    if broom and not construction:
+        return ["broom"]
+    if construction:
+        return ["construction"]
+    if broom:
+        return ["broom"]
+    return ["construction"]
 
 
 def _company_for(sender: str, subject: str, body: str) -> str:
@@ -393,17 +449,77 @@ def _update_lead(db, lead_id: int, reply: str) -> None:
         print(f"📧[emailbot] lead update failure: {e}")
 
 
-def _process_message(raw: bytes) -> dict:
-    sender, subject, body, msg_id = _parse_inbound(raw)
-    if not sender or not subject and not body:
-        return {"sender": sender, "status": "unparseable"}
-    if _should_skip(sender, subject):
-        return {"sender": sender, "status": "skipped"}
+def _upsert_platform_lead(conn, company: str, *, name: str, email_addr: str, subject: str, body: str, source: str, status: str) -> int | None:
+    """Create or update a lightweight lead record for a platform lead email."""
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT id FROM leads WHERE company = %s AND LOWER(email) = %s ORDER BY id DESC LIMIT 1;",
+                (company, (email_addr or "").lower()),
+            )
+            row = cur.fetchone()
+            note = f"[{source} lead {time.strftime('%Y-%m-%d %H:%M')}] {subject}\n{body[:800]}"
+            if row:
+                lead_id = row["id"]
+                cur.execute(
+                    "UPDATE leads SET notes = COALESCE(notes,'') || %s, status = CASE WHEN %s = 'pending_review' THEN %s ELSE status END WHERE id = %s;",
+                    ("\n" + note, status, status, lead_id),
+                )
+                conn.commit()
+                return lead_id
+            cur.execute(
+                """
+                INSERT INTO leads (name, phone, email, project_type, address, description, status, company, source, notes)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                RETURNING id;
+                """,
+                (name or f"{source.title()} lead", "", (email_addr or "").lower(), source, "", body[:1000], status, company, source, note),
+            )
+            lead_id = cur.fetchone()["id"]
+        conn.commit()
+        return lead_id
+    except Exception as e:
+        print(f"[emailbot] platform lead upsert failed ({company}/{source}): {e}", flush=True)
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        return None
 
-    company = _company_for(sender, subject, body)
+
+def _process_message(raw: bytes) -> dict:
+    parsed = _parse_inbound(raw)
+    if len(parsed) == 5:
+        sender, subject, body, msg_id, reply_to = parsed
+    else:
+        sender, subject, body, msg_id = parsed
+        reply_to = ""
+    if not sender or (not subject and not body):
+        return {"sender": sender, "status": "unparseable"}
+
+    is_nextdoor = _is_nextdoor_lead(sender, subject, body)
+    is_yelp = _is_yelp_lead(sender, subject, body)
+    import auto_reply
+    reply_target = sender
+    if is_nextdoor or is_yelp:
+        # Nextdoor/Yelp notifications arrive from no-reply senders; reply to the masked relay.
+        if reply_to and not auto_reply.is_no_reply(reply_to):
+            reply_target = reply_to
+        elif auto_reply.is_no_reply(sender):
+            return {"sender": sender, "status": "skipped_no_reply_target"}
+    else:
+        if _should_skip(sender, subject):
+            return {"sender": sender, "status": "skipped"}
+
+    companies = _service_companies(subject, body) if (is_nextdoor or is_yelp) else [_company_for(sender, subject, body)]
+    # safety: never route to both unless explicitly requested by classifier
+    if not companies:
+        companies = ["construction"]
+    company = companies[0]
+
     lead_id = None
     if company == "construction":
-        lead_id = _find_lead_for_sender(sender)
+        lead_id = _find_lead_for_sender(reply_target) or _find_lead_for_sender(sender)
 
     db = psycopg.connect(os.environ["DATABASE_URL"], row_factory=dict_row)
     try:
@@ -415,38 +531,72 @@ def _process_message(raw: bytes) -> dict:
         if not msg_id:
             msg_id = f"email_{sender}_{int(time.time() * 1000)}"
 
+        source = "nextdoor" if is_nextdoor else ("yelp" if is_yelp else "inbound-email")
+        # For Yelp: save lead in pending/review state for owner inspection before accepting paid lead.
+        if is_nextdoor or is_yelp:
+            lead_status = "pending_review" if is_yelp else "new"
+            for target_company in companies:
+                created_id = _upsert_platform_lead(
+                    db, target_company,
+                    name=f"{source.title()} Lead",
+                    email_addr=reply_target,
+                    subject=subject,
+                    body=body,
+                    source=source,
+                    status=lead_status,
+                )
+                if target_company == company:
+                    lead_id = lead_id or created_id
+
         context = (
-            f"Inbound EMAIL from {sender} with subject {subject!r}: {body}\n\n"
+            f"Inbound {source.upper()} EMAIL lead from {sender} (reply-to: {reply_target}) with subject {subject!r}: {body}\n\n"
             "Write a concise, friendly professional EMAIL reply. Do not use send_sms_message. "
             "Use the available tools to register or update leads, look things up, or create "
-            "deposit/estimate links as appropriate, and include any links inside your reply."
+            "deposit/estimate links as appropriate, and include any links inside your reply. "
+            "If this is a Yelp lead, be helpful but do not assume the paid lead has been accepted; "
+            "the owner will review/accept it from the dashboard."
         )
         try:
             agent = _agent_for(company, db)
             reply = (agent.process_inbound_text(context) or "").strip()
         except Exception as e:
-            print(f"📧[emailbot] agent failure: {e}")
+            print(f"[emailbot] agent failure: {e}")
             reply = (
-                f"Thanks for your message — our team got it and will reply shortly.\n\n"
-                f"Best,\nBizStack"
+                "Thanks for reaching out. We got your message and can help with this. "
+                "Reply with a few details (location, timing, and what you need done) and we’ll follow up right away.\n\n"
+                "Best,\nBizStack"
             )
 
         if not reply:
             return {"sender": sender, "status": "empty_reply"}
 
         try:
-            sent = _send_email(sender, f"Re: {subject}" if subject and not subject.lower().startswith("re:") else subject, reply)
+            sent = _send_email(reply_target, f"Re: {subject}" if subject and not subject.lower().startswith("re:") else (subject or "Your request"), reply)
         except Exception as e:
             sent = False
-            print(f"📧[emailbot] send failure to {sender}: {e}")
+            print(f"[emailbot] send failure to {reply_target}: {e}")
         if not sent:
             db.rollback()
-            return {"sender": sender, "status": "send_failed"}
+            result = {"sender": sender, "status": "send_failed"}
+            if is_nextdoor or is_yelp:
+                result["reply_to"] = reply_target
+            return result
 
         _log_to_comms(db, "inbound", sender, f"{subject}\n{body[:1000]}")
-        _log_to_comms(db, "outbound", sender, reply)
-        if lead_id:
+        _log_to_comms(db, "outbound", reply_target, reply)
+        if lead_id and not is_yelp:
             _update_lead(db, lead_id, reply)
+        elif lead_id and is_yelp:
+            # Yelp stays pending/review for owner inspection; record that auto-reply was sent.
+            try:
+                with db.cursor() as cur:
+                    cur.execute(
+                        "UPDATE leads SET notes = COALESCE(notes,'') || %s WHERE id = %s;",
+                        (f"\n[bot yelp auto-reply sent at {time.strftime('%Y-%m-%d %H:%M')} to {reply_target}]: {reply[:240]}", lead_id),
+                    )
+                db.commit()
+            except Exception:
+                db.rollback()
 
         with db.cursor() as cur:
             cur.execute(
@@ -455,7 +605,7 @@ def _process_message(raw: bytes) -> dict:
                 (msg_id, sender, subject, body, company, lead_id, reply),
             )
         db.commit()
-        return {"sender": sender, "status": "replied", "company": company, "lead_id": lead_id}
+        return {"sender": sender, "reply_to": reply_target, "status": "replied", "company": company, "companies": companies, "lead_id": lead_id, "source": source}
     finally:
         db.close()
 
