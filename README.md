@@ -103,7 +103,7 @@ The app creates its required tables automatically at startup and exposes `/healt
 
 ## Google Cloud deployment
 
-The target is Google Cloud Run for the FastAPI service, Cloud SQL for PostgreSQL, and Secret Manager for runtime credentials. Cloudflare remains authoritative for DNS. Use a global external Application Load Balancer in front of the Cloud Run services for production custom domains; Cloud Run domain mapping is still Preview and is not recommended for production. Point the existing Cloudflare records at the load balancer only after testing the services. The existing `Dockerfile` is used by the GitHub Actions workflow at `.github/workflows/deploy-cloud-run.yml`; pushes to `main` deploy the `bizstack-hosts` service. Authentication uses GitHub Workload Identity Federation, not a service-account key.
+The target is Google Cloud Run for the FastAPI service, Cloud SQL for PostgreSQL, and Secret Manager for runtime credentials. Cloudflare remains authoritative for DNS. Use a global external Application Load Balancer in front of the Cloud Run services for production custom domains; Cloud Run domain mapping is still Preview and is not recommended for production. Point the existing Cloudflare records at the load balancer only after testing the services. The existing `Dockerfile` is used by the GitHub Actions workflow at `.github/workflows/deploy-cloud-run.yml`; it deploys the `bizstack-hosts` service only on manual dispatch after the operator confirms Cloud SQL, the `DATABASE_URL` secret, the restored data, and verification checks are ready. Authentication uses GitHub Workload Identity Federation, not a service-account key.
 
 Configure these **repository variables** before enabling the workflow:
 
