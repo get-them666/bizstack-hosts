@@ -232,69 +232,43 @@ def build_tool_handlers(db, stripe_svc):
             "nearest_open_slots": open_slots,
         }
 
-    def create_booking(customer_name: str, phone: str, service_type: str, start_time: str):
+    def create_booking(customer_name: str, phone: str, service_type: str, start_time: str, email: str = "", job_address: str = "", property_details: str = "", access_notes: str = ""):
         if not all([customer_name, phone, service_type, start_time]):
-            return {"ok": False, "error": "Missing booking details. Need name, phone, service, and start time."}
+            return {"ok": False, "error": "Missing booking details. Need name, phone, service, and start time.", "book_url": "https://bizstackperks.com/book"}
+        raw = (start_time or "").strip()
         try:
-            requested = parse_booking_time(start_time)
-        except (ValueError, TypeError):
-            return {"ok": False, "error": "Could not parse the start time. Confirm the exact date and time with the guest."}
-        parsed_end = requested + timedelta(hours=BOOKING_HOURS)
-
-        with db.cursor() as cur:
-            cur.execute(
-                "SELECT COUNT(*) FROM calendar_events WHERE start_time < %s AND end_time > %s;",
-                (parsed_end, requested),
-            )
-            if cur.fetchone()["count"] > 0:
-                return {
-                    "ok": False,
-                    "available": False,
-                    "message": f"{requested:%A, %B %-d at %-I:%M %p} conflicts with an existing booking.",
-                }
-            cur.execute(
-                "INSERT INTO calendar_events (customer_name, phone, start_time, end_time, service_type) VALUES (%s, %s, %s, %s, %s) RETURNING id;",
-                (customer_name, phone, requested, parsed_end, service_type),
-            )
-            event_id = cur.fetchone()["id"]
-            amount_cents = stripe_svc.get_price(service_type)
-            cur.execute("UPDATE calendar_events SET amount_cents = %s WHERE id = %s;", (amount_cents, event_id))
-            db.commit()
-
-        payment_url = ""
-        stripe_error = ""
-        try:
-            payment_url = stripe_svc.create_checkout_session(
-                event_id=event_id,
-                customer_name=customer_name,
-                customer_email="",
-                service_type=service_type,
-                start_time=requested,
-            )
-            session_id = None
-            if "session_id=" in payment_url:
-                session_id = payment_url.split("session_id=")[-1].split("&")[0]
-            if session_id:
-                with db.cursor() as cur:
-                    cur.execute(
-                        "UPDATE calendar_events SET stripe_session_id = %s WHERE id = %s;",
-                        (session_id, event_id),
-                    )
-                    db.commit()
-        except Exception as e:
-            print(f"⚠️ Stripe checkout creation skipped: {e}")
-            stripe_error = str(e)
-
-        return {
-            "ok": True,
-            "booking_id": event_id,
-            "customer_name": customer_name,
-            "service_type": service_type,
-            "start_time": requested.isoformat(),
-            "price_usd": f"{amount_cents / 100:.2f}",
-            "payment_url": payment_url,
-            "stripe_error": stripe_error or None,
-        }
+            requested = parse_booking_time(raw)
+            date_str = requested.strftime("%Y-%m-%d")
+            time_str = requested.strftime("%H:%M")
+        except Exception:
+            try:
+                dt = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+                if dt.tzinfo is not None:
+                    dt = dt.astimezone(APP_TZ)
+                date_str = dt.strftime("%Y-%m-%d")
+                time_str = dt.strftime("%H:%M")
+            except Exception:
+                return {"ok": False, "error": "Could not parse the start time. Confirm the exact date and time.", "book_url": "https://bizstackperks.com/book"}
+        result = _create_public_booking(
+            db,
+            customer_name=customer_name,
+            phone=phone,
+            email=email or "",
+            service_type=service_type,
+            date_str=date_str,
+            time_str=time_str,
+            job_address=job_address or "",
+            property_details=property_details or "",
+            access_notes=access_notes or "",
+            source="ai-booking",
+        )
+        if result.get("ok"):
+            result["price_usd"] = result.get("amount_usd")
+            result["payment_url"] = result.get("payment_link")
+            result["message"] = f"Booking #{result.get('booking_id')} saved for {result.get('booking_date')} at {result.get('booking_time')}."
+        else:
+            result.setdefault("book_url", "https://bizstackperks.com/book")
+        return result
 
     def lookup_bookings(phone: str):
         with db.cursor() as cur:
@@ -2764,26 +2738,195 @@ async def view_analysis(lead_id: int, request: Request, db=Depends(get_db)):
 
 # --- PUBLIC BOOKING ---
 
+_PUBLIC_BOOK_BUCKET: dict[str, list[float]] = {}
+
+
+def _public_book_rate_ok(ip: str, limit: int = 8, window_seconds: int = 300) -> bool:
+    now = time.time()
+    bucket = [t for t in _PUBLIC_BOOK_BUCKET.get(ip, []) if now - t < window_seconds]
+    if len(bucket) >= limit:
+        _PUBLIC_BOOK_BUCKET[ip] = bucket
+        return False
+    bucket.append(now)
+    _PUBLIC_BOOK_BUCKET[ip] = bucket[-50:]
+    return True
+
+
+def _upsert_booking_customer(db, *, name: str, email: str, phone: str) -> dict:
+    email_n = (email or "").strip().lower()
+    phone_d = re.sub(r"\D", "", phone or "")[-10:]
+    with db.cursor() as cur:
+        row = None
+        if email_n:
+            cur.execute("SELECT id, name, email, phone FROM customers WHERE lower(email)=%s ORDER BY id DESC LIMIT 1;", (email_n,))
+            row = cur.fetchone()
+        if not row and phone_d:
+            cur.execute("SELECT id, name, email, phone FROM customers WHERE right(regexp_replace(COALESCE(phone,''), '\\D', '', 'g'),10)=%s ORDER BY id DESC LIMIT 1;", (phone_d,))
+            row = cur.fetchone()
+        if row:
+            cur.execute("UPDATE customers SET name=%s, email=COALESCE(NULLIF(%s,''), email), phone=COALESCE(NULLIF(%s,''), phone) WHERE id=%s;", (name.strip(), email_n, phone.strip(), row["id"]))
+            customer_id = row["id"]
+        else:
+            cur.execute("INSERT INTO customers (name, email, phone, source) VALUES (%s,%s,%s,'website-booking') RETURNING id;", (name.strip(), email_n, phone.strip()))
+            customer_id = cur.fetchone()["id"]
+        lead = None
+        if email_n:
+            cur.execute("SELECT id FROM leads WHERE lower(email)=%s ORDER BY id DESC LIMIT 1;", (email_n,))
+            lead = cur.fetchone()
+        if not lead and phone_d:
+            cur.execute("SELECT id FROM leads WHERE right(regexp_replace(COALESCE(phone,''), '\\D', '', 'g'),10)=%s ORDER BY id DESC LIMIT 1;", (phone_d,))
+            lead = cur.fetchone()
+        if not lead:
+            cur.execute("INSERT INTO leads (name, email, phone, status, source) VALUES (%s,%s,%s,'booked','website-booking') RETURNING id;", (name.strip(), email_n, phone.strip()))
+            lead = cur.fetchone()
+        db.commit()
+        return {"customer_id": customer_id, "lead_id": lead["id"] if lead else None}
+
+
+def _create_public_booking(db, *, customer_name: str, phone: str, email: str, service_type: str,
+                           date_str: str, time_str: str, job_address: str = "", property_details: str = "",
+                           access_notes: str = "", source: str = "website-booking") -> dict:
+    name = (customer_name or "").strip()
+    phone_s = (phone or "").strip()
+    email_s = (email or "").strip().lower()
+    addr = (job_address or "").strip()
+    details = (property_details or "").strip()
+    notes = (access_notes or "").strip()
+    service = (service_type or "").strip()
+    allowed = {"Turnover Cleaning", "Deep Clean", "Deep Cleaning", "Linen Restock", "Inspection"}
+    if service not in allowed:
+        return {"ok": False, "error": "Please select a valid service type."}
+    if service == "Deep Clean":
+        service = "Deep Cleaning"
+    if not name or not phone_s or not email_s or not date_str or not time_str:
+        return {"ok": False, "error": "Name, email, phone, date, and time are required."}
+    if "@" not in email_s or "." not in email_s.split("@")[-1]:
+        return {"ok": False, "error": "Please enter a valid email address."}
+    phone_digits = re.sub(r"\D", "", phone_s)
+    if len(phone_digits) < 10:
+        return {"ok": False, "error": "Please enter a valid phone number."}
+    try:
+        parsed_start = datetime.fromisoformat(f"{date_str}T{time_str}")
+    except ValueError:
+        return {"ok": False, "error": "Please pick a valid date and time."}
+    now_local = datetime.now(APP_TZ)
+    start_cmp = parsed_start if parsed_start.tzinfo else parsed_start.replace(tzinfo=APP_TZ)
+    if start_cmp < now_local - timedelta(minutes=5):
+        return {"ok": False, "error": "Please choose a future date and time."}
+
+    duration_min = {"Turnover Cleaning": 150, "Deep Cleaning": 240, "Linen Restock": 60, "Inspection": 60}.get(service, 60)
+    parsed_end = parsed_start + timedelta(minutes=duration_min)
+    with db.cursor() as cur:
+        cur.execute("SELECT COUNT(*) AS c FROM calendar_events WHERE start_time < %s AND end_time > %s;", (parsed_end, parsed_start))
+        if int((cur.fetchone() or {}).get("c") or 0) > 0:
+            return {"ok": False, "error": "That time just got taken. Please pick another slot."}
+        cur.execute(
+            "INSERT INTO calendar_events (customer_name, phone, start_time, end_time, service_type, job_address) VALUES (%s,%s,%s,%s,%s,%s) RETURNING id;",
+            (name, phone_s, parsed_start, parsed_end, service, addr or None),
+        )
+        event_id = int(cur.fetchone()["id"])
+        amount_cents = stripe_svc.get_price(service)
+        cur.execute("UPDATE calendar_events SET amount_cents=%s WHERE id=%s;", (amount_cents, event_id))
+        try:
+            cur.execute("ALTER TABLE calendar_events ADD COLUMN IF NOT EXISTS access_notes TEXT;")
+            cur.execute("ALTER TABLE calendar_events ADD COLUMN IF NOT EXISTS property_details TEXT;")
+            cur.execute("ALTER TABLE calendar_events ADD COLUMN IF NOT EXISTS booking_email VARCHAR(255);")
+            cur.execute("UPDATE calendar_events SET access_notes=%s, property_details=%s, booking_email=%s WHERE id=%s;",
+                        (notes or None, details or None, email_s or None, event_id))
+        except Exception:
+            try:
+                db.rollback()
+            except Exception:
+                pass
+        db.commit()
+
+    ids = {}
+    try:
+        ids = _upsert_booking_customer(db, name=name, email=email_s, phone=phone_s)
+    except Exception as exc:
+        print(f"[book] customer/lead upsert failed: {exc}", flush=True)
+
+    payment_link = ""
+    payment_note = ""
+    try:
+        payment_link = stripe_svc.create_checkout_session(
+            event_id, name, email_s, service, parsed_start,
+            discount_coupon=_first_clean_coupon(db, event_id, name, phone_s),
+        )
+    except Exception:
+        payment_note = "Payment link could not be generated right now. We'll text you a secure checkout link shortly."
+
+    owner_summary = (
+        f"New booking #{event_id} - {name}, {phone_s}\nService: {service}\n"
+        f"Date: {parsed_start.strftime('%B %d, %Y')} at {parsed_start.strftime('%I:%M %p')}\n"
+        f"Amount: ${amount_cents / 100:.2f}\nEmail: {email_s}"
+    )
+    if addr:
+        owner_summary += f"\nAddress: {addr}"
+    if details:
+        owner_summary += f"\nProperty details: {details}"
+    if notes:
+        owner_summary += f"\nAccess notes: {notes}"
+    try:
+        cfg = documents_service.smtp_config_from_env()
+        if documents_service.smtp_configured(cfg):
+            documents_service.send_text_email(cfg, os.getenv("MAIL_TO", os.getenv("SMTP_FROM", "")),
+                                              f"New booking #{event_id} - {service}", owner_summary)
+    except Exception as e:
+        print(f"[book] owner notify failed: {e}", flush=True)
+
+    try:
+        msg = f"Broom Service: your {service} is booked for {parsed_start.strftime('%b %d, %Y %I:%M %p')}. "
+        msg += f"Pay here: {payment_link}" if payment_link else "We'll text your secure payment link shortly."
+        if payment_link:
+            from signalwire_service import SignalWireService
+            sw = SignalWireService()
+            if sw.is_configured():
+                sw.send_sms(phone_s, msg)
+    except Exception as e:
+        print(f"[book] sms confirm failed: {e}", flush=True)
+
+    return {
+        "ok": True,
+        "booking_id": event_id,
+        "customer_id": ids.get("customer_id"),
+        "lead_id": ids.get("lead_id"),
+        "customer_name": name,
+        "service_type": service,
+        "start_time": parsed_start.isoformat(),
+        "booking_date": parsed_start.strftime("%B %d, %Y"),
+        "booking_time": parsed_start.strftime("%I:%M %p"),
+        "amount_usd": f"{amount_cents / 100:.2f}",
+        "payment_link": payment_link,
+        "payment_note": payment_note,
+    }
+
+
+def _book_page_ctx(request: Request, **overrides):
+    ctx = {
+        "today": date.today().isoformat(),
+        "error": "",
+        "payment_link": "",
+        "customer_name": "",
+        "phone": "",
+        "email": "",
+        "service_type": "Turnover Cleaning",
+        "date": "",
+        "time": "",
+        "job_address": "",
+        "property_details": "",
+        "access_notes": "",
+        "company": resolve_company(request),
+        "vision_quote_on": vision_quote.is_enabled(),
+    }
+    ctx.update(overrides)
+    return ctx
+
+
 @app.get("/book", response_class=HTMLResponse)
 async def public_book_page(request: Request):
-    return templates.TemplateResponse(
-        request=request,
-        name="book.html",
-        context={
-            "today": date.today().isoformat(),
-            "error": "",
-            "payment_link": "",
-            "customer_name": "",
-            "phone": "",
-            "email": "",
-            "service_type": "Turnover Cleaning",
-            "date": "",
-            "time": "",
-            "job_address": "",
-            "company": resolve_company(request),
-            "vision_quote_on": vision_quote.is_enabled(),
-        },
-    )
+    return templates.TemplateResponse(request=request, name="book.html", context=_book_page_ctx(request))
+
 
 @app.post("/book", response_class=HTMLResponse)
 async def public_book_submit(
@@ -2795,106 +2938,53 @@ async def public_book_submit(
     date: str = Form(...),
     time: str = Form(...),
     job_address: str = Form(""),
+    property_details: str = Form(""),
+    access_notes: str = Form(""),
     db=Depends(get_db),
 ):
-    ctx = {
-        "today": date.today().isoformat(),
-        "error": "",
-        "payment_link": "",
-        "customer_name": customer_name,
-        "phone": phone,
-        "email": email,
-        "service_type": service_type,
-        "date": date,
-        "time": time,
-        "job_address": job_address,
-        "service_name": service_type,
-    }
-    try:
-        parsed_start = datetime.fromisoformat(f"{date}T{time}")
-    except ValueError:
-        ctx["error"] = "Please pick a valid date and time."
+    ctx = _book_page_ctx(request, customer_name=customer_name, phone=phone, email=email, service_type=service_type,
+                         date=date, time=time, job_address=job_address, property_details=property_details, access_notes=access_notes,
+                         service_name=service_type)
+    ip = (request.client.host if request.client else "") or "unknown"
+    if not _public_book_rate_ok(ip):
+        ctx["error"] = "Too many booking attempts. Please wait a few minutes and try again."
         return templates.TemplateResponse(request=request, name="book.html", context=ctx)
-
-    duration_min = {
-        "Turnover Cleaning": 150,
-        "Deep Cleaning": 240,
-        "Linen Restock": 60,
-        "Inspection": 60,
-    }.get(service_type, 60)
-    parsed_end = parsed_start + timedelta(minutes=duration_min)
-
-    with db.cursor() as cur:
-        cur.execute("SELECT COUNT(*) FROM calendar_events WHERE start_time < %s AND end_time > %s;", (parsed_end, parsed_start))
-        if cur.fetchone()["count"] > 0:
-            ctx["error"] = "That time just got taken — pick another slot and try again."
-            return templates.TemplateResponse(request=request, name="book.html", context=ctx)
-        cur.execute(
-            "INSERT INTO calendar_events (customer_name, phone, start_time, end_time, service_type, job_address) "
-            "VALUES (%s, %s, %s, %s, %s, %s) RETURNING id;",
-            (customer_name.strip(), phone.strip(), parsed_start, parsed_end, service_type, job_address.strip() or None),
-        )
-        event_id = cur.fetchone()["id"]
-        amount_cents = stripe_svc.get_price(service_type)
-        cur.execute("UPDATE calendar_events SET amount_cents = %s WHERE id = %s;", (amount_cents, event_id))
-        db.commit()
-
-    ctx["booking_date"] = parsed_start.strftime("%B %d, %Y")
-    ctx["booking_time"] = parsed_start.strftime("%I:%M %p")
-    ctx["amount_usd"] = f"{amount_cents / 100:.2f}"
-    try:
-        ctx["payment_link"] = stripe_svc.create_checkout_session(
-            event_id, customer_name, email, service_type, parsed_start,
-            discount_coupon=_first_clean_coupon(db, event_id, customer_name.strip(), phone.strip()),
-        )
-    except Exception:
-        ctx["payment_link"] = ""
-        ctx["payment_note"] = "Payment link could not be generated right now — we'll text you a secure checkout link shortly."
-
-    # --- Owner notification email (non-fatal) ---
-    owner_summary = (
-        f"🧼 New booking #{event_id} — {customer_name.strip()}, {phone.strip()}"
-        f"\nService: {service_type}"
-        f"\nDate: {ctx['booking_date']} at {ctx['booking_time']}"
-        f"\nAmount: ${ctx['amount_usd']}"
-        f"\nEmail: {email}"
-    )
-    if job_address.strip():
-        owner_summary += f"\nAddress: {job_address.strip()}"
-    try:
-        cfg = documents_service.smtp_config_from_env()
-        if documents_service.smtp_configured(cfg):
-            await documents_service.send_email(
-                cfg, _company_config("broom")["email"],
-                f"New booking #{event_id} — {customer_name.strip()} · {ctx['booking_date']}",
-                owner_summary,
-            )
-    except Exception as e:
-        print(f"⚠️ booking owner email failed for event {event_id}: {e}", flush=True)
-
-    # --- Customer confirmation email (non-fatal) ---
-    try:
-        cfg = documents_service.smtp_config_from_env()
-        if documents_service.smtp_configured(cfg) and (email or "").strip():
-            customer_body = (
-                f"Thanks, {customer_name.strip()}! Your {service_type} is booked for "
-                f"{ctx['booking_date']} at {ctx['booking_time']}.\n\n"
-                f"Amount: ${ctx['amount_usd']}\n"
-            )
-            if job_address.strip():
-                customer_body += f"Address: {job_address.strip()}\n"
-            if ctx.get("payment_link"):
-                customer_body += f"\nComplete your payment here: {ctx['payment_link']}\n"
-            customer_body += "\nQuestions? Call or text us at (757) 908-7121.\n— Broom Service"
-            await documents_service.send_email(
-                cfg, email.strip(),
-                f"Your Broom Service booking — {ctx['booking_date']} at {ctx['booking_time']}",
-                customer_body,
-            )
-    except Exception as e:
-        print(f"⚠️ booking confirmation email failed for event {event_id} ({email}): {e}", flush=True)
-
+    result = _create_public_booking(db, customer_name=customer_name, phone=phone, email=email, service_type=service_type,
+                                    date_str=date, time_str=time, job_address=job_address, property_details=property_details,
+                                    access_notes=access_notes, source="website-booking")
+    if not result.get("ok"):
+        ctx["error"] = result.get("error") or "Could not create booking."
+        return templates.TemplateResponse(request=request, name="book.html", context=ctx)
+    ctx.update(result)
     return templates.TemplateResponse(request=request, name="book.html", context=ctx)
+
+
+@app.post("/api/public/book")
+async def public_book_api(request: Request, db=Depends(get_db)):
+    ip = (request.client.host if request.client else "") or "unknown"
+    if not _public_book_rate_ok(ip):
+        return JSONResponse({"ok": False, "error": "Too many booking attempts. Please wait a few minutes."}, status_code=429)
+    try:
+        payload = await request.json()
+    except Exception:
+        return JSONResponse({"ok": False, "error": "Invalid JSON body."}, status_code=400)
+    if not isinstance(payload, dict):
+        return JSONResponse({"ok": False, "error": "Invalid JSON body."}, status_code=400)
+    result = _create_public_booking(
+        db,
+        customer_name=str(payload.get("customer_name") or payload.get("name") or ""),
+        phone=str(payload.get("phone") or ""),
+        email=str(payload.get("email") or ""),
+        service_type=str(payload.get("service_type") or payload.get("service") or ""),
+        date_str=str(payload.get("date") or payload.get("preferred_date") or ""),
+        time_str=str(payload.get("time") or payload.get("preferred_time") or payload.get("start_time") or ""),
+        job_address=str(payload.get("job_address") or payload.get("address") or ""),
+        property_details=str(payload.get("property_details") or payload.get("bed_bath") or payload.get("sqft") or ""),
+        access_notes=str(payload.get("access_notes") or payload.get("notes") or ""),
+        source="website-booking-api",
+    )
+    status_code = 200 if result.get("ok") else 400
+    return JSONResponse(result, status_code=status_code)
 
 # --- HOST LEAD RADAR ---
 
@@ -9165,12 +9255,14 @@ MANDATORY: Always ask for (1) cleaning type and (2) property size (bedrooms/bath
 4. Never quote less than the size-based minimum ? these prices reflect actual time and labor.
 
 BOOKING FLOW
-1. Collect the caller's name, the service (Turnover Cleaning, Deep Cleaning, Linen Restock, Inspection, or a co-hosting package), and the desired date and time.
-2. Restate and confirm the date, time, service, and name before confirming, like a human would.
-3. If the requested time is taken, proactively offer the nearest open window.
-4. After confirming, create the booking and send the guest a secure Stripe payment link so the guest pays for the service at booking.
+1. If a client wants to schedule, give them this link: https://bizstackperks.com/book (they can book themselves there anytime).
+2. Collect name, phone, email, property address, bedrooms/bathrooms or sq ft, access/lockbox notes, service (Turnover Cleaning, Deep Clean, Linen Restock, Inspection), and preferred date/time.
+3. Restate and confirm the details before booking.
+4. If the requested time is taken, proactively offer the nearest open window.
+5. Use create_booking to save the booking. ONLY say the appointment is booked/scheduled after create_booking returns ok=true with a booking_id. If it fails or you did not call the tool, do NOT claim it is booked - explain the issue and share https://bizstackperks.com/book.
+6. After a successful booking, send the secure Stripe payment link by text when available.
 - The booking belongs to the caller's phone number; use it to look up existing bookings.
-- Never invent prices, policies, or availability. Use tools first; if unsure, say the team will follow up by text.
+- Never invent prices, policies, availability, or booking confirmations. Use tools first; if unsure, say the team will follow up by text.
 
 MARKET VALUES, ECONOMICS & NEGOTIATION (use when relevant)
 - Hosts are often deciding whether to STR a property. Use get_rental_analysis with the property address to pull home value, suggested monthly rent, fair-market rent, and estimated nightly STR rate — quote real local numbers, then show the STR vs. long-term math (occupancy ~60–70%, ADR vs monthly rent) to help them decide.
@@ -9280,16 +9372,21 @@ def _build_voice_swml(prompt: str, ai_params_extra: dict | None = None) -> dict:
                                 {
                                     "function": "create_booking",
                                     "description": (
-                                        "Create a confirmed booking and generate the guest's secure Stripe "
-                                        "payment link. ONLY use after the guest has explicitly confirmed their "
-                                        "name, service type, date, and time."
+                                        "Create a confirmed booking in the database and generate the guest's secure Stripe "
+                                        "payment link. ONLY use after the guest has explicitly confirmed name, phone, email, "
+                                        "service, address, and date/time. Only report the booking as scheduled if this tool "
+                                        "returns ok=true with a booking_id. If it fails, explain the issue and offer https://bizstackperks.com/book."
                                     ),
                                     "parameters": _swaig_parameters(
                                         {
                                             "customer_name": {"type": "string", "description": "Full name of the guest."},
-                                            "phone": {"type": "string", "description": "Caller's phone number in E.164, e.g. +17558469275."},
-                                            "service_type": {"type": "string", "description": "One of: Turnover Cleaning, Deep Cleaning, Linen Restock, Inspection."},
+                                            "phone": {"type": "string", "description": "Caller's phone number in E.164, e.g. +17579087121."},
+                                            "email": {"type": "string", "description": "Customer email address."},
+                                            "service_type": {"type": "string", "description": "One of: Turnover Cleaning, Deep Clean, Linen Restock, Inspection."},
                                             "start_time": {"type": "string", "description": "ISO-8601 local datetime, e.g. 2026-09-18T14:00:00."},
+                                            "job_address": {"type": "string", "description": "Property street address."},
+                                            "property_details": {"type": "string", "description": "Bedrooms/bathrooms or square footage."},
+                                            "access_notes": {"type": "string", "description": "Access/lockbox/entry notes."},
                                         },
                                         ["customer_name", "phone", "service_type", "start_time"],
                                     ),

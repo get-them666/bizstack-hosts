@@ -63,27 +63,35 @@
                 </div>
             </div>
             <div>
-                <label class="block text-xs font-semibold text-slate-700 uppercase tracking-wider mb-1">Service</label>
+                <label class="block text-xs font-semibold text-slate-700 uppercase tracking-wider mb-1">Property address</label>
+                <input name="job_address" required placeholder="Street, city, ZIP" class="w-full rounded-xl border-slate-300 text-sm focus:ring-indigo-500 focus:border-indigo-500" value="{{ job_address or '' }}">
+            </div>
+            <div>
+                <label class="block text-xs font-semibold text-slate-700 uppercase tracking-wider mb-1">Bedrooms / Bathrooms or Sq Ft</label>
+                <input name="property_details" required placeholder="e.g. 2 bed / 2 bath or 1,200 sq ft" class="w-full rounded-xl border-slate-300 text-sm focus:ring-indigo-500 focus:border-indigo-500" value="{{ property_details or '' }}">
+            </div>
+            <div>
+                <label class="block text-xs font-semibold text-slate-700 uppercase tracking-wider mb-1">Access / Lockbox Notes</label>
+                <textarea name="access_notes" rows="2" placeholder="Gate code, lockbox location, parking, pets, etc." class="w-full rounded-xl border-slate-300 text-sm focus:ring-indigo-500 focus:border-indigo-500">{{ access_notes or '' }}</textarea>
+            </div>
+            <div>
+                <label class="block text-xs font-semibold text-slate-700 uppercase tracking-wider mb-1">Service Type</label>
                 <select name="service_type" class="w-full rounded-xl border-slate-300 text-sm focus:ring-indigo-500 focus:border-indigo-500">
-                    <option value="Turnover Cleaning" {% if service_type == 'Turnover Cleaning' %}selected{% endif %}>Turnover Cleaning — $160 (guest-funded)</option>
-                    <option value="Deep Cleaning" {% if service_type == 'Deep Cleaning' %}selected{% endif %}>Deep Cleaning — $275</option>
-                    <option value="Linen Restock" {% if service_type == 'Linen Restock' %}selected{% endif %}>Linen Restock — $70</option>
-                    <option value="Inspection" {% if service_type == 'Inspection' %}selected{% endif %}>Inspection — $95</option>
+                    <option value="Turnover Cleaning" {% if service_type == 'Turnover Cleaning' %}selected{% endif %}>Turnover Cleaning</option>
+                    <option value="Deep Clean" {% if service_type in ['Deep Clean','Deep Cleaning'] %}selected{% endif %}>Deep Clean</option>
+                    <option value="Linen Restock" {% if service_type == 'Linen Restock' %}selected{% endif %}>Linen Restock</option>
+                    <option value="Inspection" {% if service_type == 'Inspection' %}selected{% endif %}>Inspection</option>
                 </select>
             </div>
             <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
                 <div>
-                    <label class="block text-xs font-semibold text-slate-700 uppercase tracking-wider mb-1">Date</label>
+                    <label class="block text-xs font-semibold text-slate-700 uppercase tracking-wider mb-1">Preferred Date</label>
                     <input name="date" type="date" required min="{{ today }}" class="w-full rounded-xl border-slate-300 text-sm focus:ring-indigo-500 focus:border-indigo-500" value="{{ date or '' }}">
                 </div>
                 <div>
-                    <label class="block text-xs font-semibold text-slate-700 uppercase tracking-wider mb-1">Time</label>
+                    <label class="block text-xs font-semibold text-slate-700 uppercase tracking-wider mb-1">Preferred Start Time</label>
                     <input name="time" type="time" required class="w-full rounded-xl border-slate-300 text-sm focus:ring-indigo-500 focus:border-indigo-500" value="{{ time or '' }}">
                 </div>
-            </div>
-            <div>
-                <label class="block text-xs font-semibold text-slate-700 uppercase tracking-wider mb-1">Property address <span class="font-normal normal-case text-slate-400">(optional, for dispatch)</span></label>
-                <input name="job_address" placeholder="Street, city" class="w-full rounded-xl border-slate-300 text-sm focus:ring-indigo-500 focus:border-indigo-500" value="{{ job_address or '' }}">
             </div>
             <button type="submit" class="w-full px-5 py-3 text-sm font-bold text-white bg-indigo-600 hover:bg-indigo-500 rounded-2xl shadow-lg shadow-indigo-900/40 transition-all">Book & Get Payment Link</button>
             <p class="text-xs text-slate-400 text-center">Need help? Call or text our AI assistant anytime: <a href="tel:+17579087121" class="text-indigo-600 font-semibold">(757) 908-7121</a> · <a href="sms:+17579087121?body=Hi%20Broom%20Service%2C%20I%27d%20like%20to%20book%20a%20cleaning." class="text-indigo-600 font-semibold">Text</a></p>
