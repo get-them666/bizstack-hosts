@@ -92,6 +92,6 @@ more than once.
       never be contacted again by any system. This matters more than the apology.
 - [ ] Confirm the bot is still off: `EMAIL_BOT_ENABLED=0`, `LEAD_AUTO_SEND=0`
 - [ ] Rotate the Resend key and the SignalWire token (they were used to send all
-      of this — see SESSION.md §9)
+      of this); keep credentials out of session notes and source control
 - [ ] If you contact any `.mil`/`.gov` address, keep a record of what you sent
 - [ ] Check whether Resend or SignalWire has already sent you a complaint notice

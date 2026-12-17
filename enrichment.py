@@ -78,6 +78,45 @@ def _address_from_lead(row: dict) -> str:
     return addr
 
 
+_STREET_SUFFIXES = {
+    "st": "street", "ave": "avenue", "av": "avenue", "rd": "road", "blvd": "boulevard",
+    "dr": "drive", "ln": "lane", "ct": "court", "pl": "place", "ter": "terrace",
+    "cir": "circle", "pkwy": "parkway", "hwy": "highway", "n": "north", "s": "south",
+    "e": "east", "w": "west", "ne": "northeast", "nw": "northwest",
+    "se": "southeast", "sw": "southwest", "apt": "apartment", "ste": "suite",
+}
+
+
+def _street_variants(street: str) -> list:
+    """Forms to try when matching a caller-supplied street against PDL.
+
+    PDL stores canonical long suffixes ("742 Elm Street"); a lead form says
+    "742 Elm St". A single substring LIKE misses every one of those, so each
+    lookup would burn a credit from the 100/month free tier and return nothing.
+    """
+    base = (street or "").strip()
+    if not base:
+        return []
+    parts = base.split()
+    if not parts:
+        return [base]
+    trailing = 0
+    while len(parts) > 1 and re.match(r"^(#\w+|\d+[a-z]?)$", parts[-1], re.I):
+        trailing = 1
+        parts = parts[:-1]
+    if trailing and len(parts) > 1 and re.match(r"^(apt|apartment|ste|suite|unit|rm|room|fl|floor|#)\b", parts[-1], re.I):
+        parts = parts[:-1]
+    last = parts[-1].strip(".,").lower()
+    expanded = _STREET_SUFFIXES.get(last)
+    if not expanded:
+        return [base]
+    forms = [base]
+    rebuilt = " ".join(parts[:-1] + [expanded])
+    if rebuilt != base:
+        forms.append(rebuilt)
+    return forms
+
+
 def _enrich_address(address: str) -> dict:
     if not pdl_enabled():
         return {}
@@ -88,21 +127,31 @@ def _enrich_address(address: str) -> dict:
     except ImportError:
         print("[pdl] peopledatalabs package not installed", flush=True)
         return {}
-    sql = (
-        'SELECT * FROM person '
-        f"WHERE location_street_address LIKE '%{address}%' "
-        'AND emails IS NOT NULL'
-    )
-    try:
-        client = PDLPY(api_key=os.getenv("PDL_API_KEY", ""))
-        resp = client.person.search(sql=sql, size=1, pretty=False)
-        data = resp.json() if hasattr(resp, "json") else resp
-    except Exception as e:
-        print(f"[pdl] lookup failed for {address!r}: {e}", flush=True)
+    client = PDLPY(api_key=os.getenv("PDL_API_KEY", ""))
+    rec = None
+    for variant in _street_variants(address):
+        es_query = {
+            "query": {
+                "bool": {
+                    "must": [
+                        {"wildcard": {"location_street_address": {"value": f"*{variant}*"}}},
+                        {"exists": {"field": "emails"}},
+                    ]
+                }
+            }
+        }
+        try:
+            resp = client.person.search(query=es_query, size=1, pretty=False)
+            data = resp.json() if hasattr(resp, "json") else resp
+        except Exception as e:
+            print(f"[pdl] lookup failed for {address!r}: {e}", flush=True)
+            return {}
+        if data.get("total"):
+            rec = data["data"][0]
+            break
+        print(f"[pdl] no match for variant {variant!r}", flush=True)
+    if not rec:
         return {}
-    if not data.get("total"):
-        return {}
-    rec = data["data"][0]
     email = _pick_email(rec.get("emails"))
     phone = _pick_phone(rec.get("phone_numbers"))
     full_name = ""

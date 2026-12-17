@@ -10,6 +10,7 @@ the app mailer. All activity is logged to `outreach_touches` / `outreach_replies
 import asyncio
 import datetime as _dt
 import os
+import re
 from datetime import datetime, timezone
 from email.utils import parseaddr
 
@@ -63,6 +64,13 @@ REPLY_ALLOWLIST_DOMAINS = (
     "sbsd.virginia.gov",
     "hrchamber.com",
     "sba.gov",
+)
+
+PACKAGE_REQUEST_PATTERN = re.compile(
+    r"\b(package|documents?|documentation|paperwork|financials|financial statements|"
+    r"projections|business plan|loan application|application materials|loan materials|"
+    r"tax returns|bank statements|pdfs?)\b",
+    re.IGNORECASE,
 )
 
 
@@ -400,8 +408,8 @@ responses below — pick the closest match and personalize lightly. Never invent
 dates, or facts not in the reply options. End with "— Shaun".
 
 APPROVED RESPONSES:
-- If they ask for documents: "Great — thank you. Sending now from hello@bizstackperks.com. If
-  anything is missing, just reply here and I'll have it to you within the hour. — Shaun"
+- If they ask for documents or the loan package, do not claim that anything has
+  been sent. That request is staged as a draft for Shaun's review.
 - If they ask about credit (low 600s): "Happy to address it. No judgments, no liens, no
   bankruptcies. I'm actively paying down utilization now — the score is on the way up, and the
   file's strength is 25 years of trade experience, two revenue lines, and a projected DSCR well
@@ -420,6 +428,18 @@ APPROVED RESPONSES:
 - Anything else: a brief, warm reply that keeps the door open and restates 252-665-5891 and
   hello@bizstackperks.com.
 """
+
+
+def _needs_package_review(subject: str, body: str) -> bool:
+    return bool(PACKAGE_REQUEST_PATTERN.search(f"{subject or ''}\n{body or ''}"))
+
+
+def _package_request_draft() -> str:
+    return (
+        "Thank you for letting me know what materials you need. I have your "
+        "request and will review the package before sending anything. "
+        "I will follow up shortly.\n\nShaun"
+    )
 
 
 def _draft_reply(subject: str, body: str) -> str:
@@ -509,7 +529,7 @@ def _reply_subject(subject: str) -> str:
 
 
 async def _reply_to_lender(sender: str, subject: str, body: str, msg_id: str) -> dict:
-    """Draft and send one reply to an allowlisted lender.
+    """Draft and send one reply, or stage package requests for owner review.
 
     Claims the message_id *before* sending. The unique index makes the claim
     atomic, so a webhook redelivery (or the second app, which shares this DB)
@@ -519,12 +539,22 @@ async def _reply_to_lender(sender: str, subject: str, body: str, msg_id: str) ->
     caller is the webhook, which is itself already inside a running event loop,
     where asyncio.run() raises.
     """
+    needs_review = _needs_package_review(subject, body)
+    initial_reply = _package_request_draft() if needs_review else ""
     with psycopg.connect(os.getenv("DATABASE_URL", ""), row_factory=dict_row) as conn:
-        claimed = _record_reply(conn, msg_id, sender, subject, body[:8000], "", "pending")
+        claimed = _record_reply(
+            conn, msg_id, sender, subject, body[:8000], initial_reply,
+            "draft" if needs_review else "pending",
+        )
         if not claimed:
             print(f"[outreach] {msg_id} already handled; not replying again")
             return {"sender": sender, "subject": subject, "status": "duplicate",
                     "recorded": False, "duplicate": True}
+        if needs_review:
+            print(f"[outreach] package request from {sender} staged for review", flush=True)
+            return {"sender": sender, "subject": subject, "status": "draft",
+                    "recorded": True, "duplicate": False, "review_required": True}
+
         reply = await asyncio.to_thread(_draft_reply, subject, body)
         ok = await send_email(sender, "", _reply_subject(subject)[:250], reply)
         with conn.cursor() as cur:
@@ -535,6 +565,23 @@ async def _reply_to_lender(sender: str, subject: str, body: str, msg_id: str) ->
         conn.commit()
     return {"sender": sender, "subject": subject, "status": "sent" if ok else "failed",
             "recorded": True, "duplicate": False}
+
+
+def review_drafts() -> list:
+    """Return pending package-request drafts for the authenticated owner UI."""
+    with psycopg.connect(os.getenv("DATABASE_URL", ""), row_factory=dict_row) as conn:
+        _ensure_schema(conn)
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT id, sender, subject, body, reply_body, replied_at "
+                "FROM outreach_replies WHERE status = 'draft' "
+                "ORDER BY replied_at DESC, id DESC LIMIT 50;"
+            )
+            rows = [dict(row) for row in cur.fetchall()]
+    for row in rows:
+        if row.get("replied_at") is not None:
+            row["replied_at"] = row["replied_at"].isoformat()
+    return rows
 
 
 def _webhook_records(payload) -> list:

@@ -26,24 +26,78 @@ bookings, and always give guests their secure payment link after booking.
 
 ## 2. Services & pricing
 
-Prices shown are current defaults and can be confirmed at booking time.
+Prices are **size-based** and confirmed at booking time. Always ask about **cleaning type** AND **property size (bedrooms/bathrooms/sqft)** before quoting.
 
-### Cleaning services (flat rates, 100% funded by the guest)
-- **Turnover Cleaning** — standard between-guest clean reset: $120
-- **Deep Cleaning** — intensive top-to-bottom clean: $200
-- **Linen Restock** — fresh linen sets and supply restock: $50
-- **Inspection** — pre/post-stay quality inspection: $75
+### 1. Standard / Recurring Residential Clean (Weekly, Bi-Weekly, Monthly, or One-Time Maintenance)
+- **Studio / 1 BR** (~800 sq ft): **$135** *(Recurring: $115 bi-weekly / $105 weekly)*
+- **2 BR / 2 BA** (~1,200–1,600 sq ft): **$175** *(Recurring: $150 bi-weekly / $135 weekly)*
+- **3 BR / 2 BA** (~1,800–2,200 sq ft): **$225** *(Recurring: $195 bi-weekly / $175 weekly)*
+- **4 BR / 3 BA** (~2,500–3,000 sq ft): **$285** *(Recurring: $245 bi-weekly / $220 weekly)*
+- **5 BR / 3–4 BA** (~3,000–4,000 sq ft): **$350** *(Recurring: $300 bi-weekly / $275 weekly)*
+- **6+ BR** (4,000+ sq ft): **$425+** *(Custom quote)*
 
-Turnover cleaning includes: trash removal, all linen exchange, bathroom and kitchen
-sanitizing, floor care, surface wipe-down, supply restocking, and photo verification.
+*Includes:* Kitchen surfaces/sink, bathrooms sanitized, dusting, vacuuming, mopping, trash removal, and bed making.
+
+### 2. STR / Airbnb / Vrbo Turnover Clean (Guest-Funded Reset + Laundry + Photo Proof)
+- **Studio / 1 BR** (~800 sq ft): **$150**
+- **2 BR / 2 BA** (~1,200–1,600 sq ft): **$200**
+- **3 BR / 2 BA** (~1,800–2,200 sq ft): **$275**
+- **4 BR / 3 BA** (~2,500–3,000 sq ft): **$350**
+- **5 BR / 3–4 BA** (~3,000–4,000 sq ft): **$450**
+- **6+ BR** (4,000+ sq ft): **$550+** *(Custom quote)*
+
+*Includes:* Full guest reset, all bed linens washed/remade, towels staged, kitchen/bath sanitization, consumables restocked, damage check, and timestamped photo verification.
+
+*Platform Fee Note:* Airbnb (~15.5%) and Vrbo (~12%) deduct fees from cleaning payouts, so guest-facing Airbnb cleaning fees should be grossed up (e.g., ~$530 guest fee to net $450 on a 5 BR).
+
+### 3. Deep Cleaning (First-Time Top-to-Bottom Detail Clean — ~1.5x–1.75x)
+- **Studio / 1 BR**: **$250** | **2 BR**: **$325** | **3 BR**: **$425** | **4 BR**: **$525** | **5 BR**: **$675** | **6+ BR**: **$825+**
+
+*Includes:* Everything in Standard Clean PLUS hand-wiped baseboards, doors/frames, light switches, ceiling fans, vents, window sills, heavy shower/grout scrubbing, and cabinet fronts.
+
+### 4. Move-In / Move-Out Vacant Clean (Empty Home Reset for Landlords, Tenants & Realtors)
+- **Studio / 1 BR**: **$325** | **2 BR**: **$400** | **3 BR**: **$500** | **4 BR**: **$625** | **5 BR**: **$800** | **6+ BR**: **$950+**
+
+*Includes:* Full Deep Clean PLUS inside all empty cabinets/drawers, closets, pantry, inside oven, and inside refrigerator/freezer included standard, plus VRLTA deposit-ready photo documentation.
+
+### 5. Post-Construction / Renovation Clean (Fine Dust & Debris Removal)
+- **Studio / 1 BR**: **$350** | **2 BR**: **$500** | **3 BR**: **$675** | **4 BR**: **$850** | **5 BR**: **$1,050+** *(or $0.30–$0.55/sq ft for commercial/large custom builds)*
+
+*Includes:* HEPA vacuuming fine drywall/sawdust from walls, ceilings, vents, cabinets, fixtures, tracks, stickers/paint speck removal, and multi-pass floor detailing.
+
+### 6. Standalone / Specialty Services
+- **Pre/Post-Stay STR Inspection Only:** **$100**
+- **Off-Site Linen Wash, Fold & Restock:** **$75** standard / **$100** large home (5+ BR)
+- **Co-Hosting & Management:** 10%–15% Digital Co-Hosting | 20%–30% Full-Service Management
+
+### Add-On Menu
+- **Inside Oven Deep Clean:** +$45 *(already included in Move-In/Move-Out)*
+- **Inside Refrigerator / Freezer Clean:** +$45 *(already included in Move-In/Move-Out)*
+- **Interior Windows & Tracks:** +$8/window *(or +$65 small home / +$110 large 4–5+ BR home)*
+- **Blinds / Plantation Shutters Detailed Wipe:** +$45
+- **Baseboards Detailed Hand-Scrub (for Standard/Turnover cleans):** +$50
+- **Patio / Balcony / Porch Sweep & Furniture Wipe:** +$40
+- **BBQ / Grill Grate Cleaning (STR popular):** +$45
+- **Inside Kitchen Cabinets & Drawers:** +$50
+- **Extra Bathroom (above base count):** +$40 per bathroom
+- **Same-Day Rush Turnaround (11 AM checkout / 3 PM checkin):** +$75
+- **Heavy Pet Hair / Excessive Soil Surcharge:** +15% to 25%
+
+### Mandatory Bot Pricing Behavior
+1. **Never quote a price until asking for:**
+   - (1) **Cleaning type** (Standard, STR Turnover, Deep Clean, Move-In/Out, or Post-Construction)
+   - (2) **Property size** (bedrooms, bathrooms, approximate square footage)
+2. **Immediately after stating the base price**, the bot must proactively ask:
+   *"Would you like to add any extras like inside oven cleaning ($45), inside refrigerator cleaning ($45), interior windows, patio/grill cleaning, or linen restock?"*
+3. **Automatically calculate and add any selected add-ons** into the final quote, booking record, and Service Agreement PDF.
+4. **For properties larger than 5 bedrooms**, say "For a property that size, it would be in the $550+ range. Can you tell me the approximate square footage so I can give you an exact quote?"
+5. **Never quote less than the size-based minimum** — these prices reflect the actual time and labor required.
+6. **Upsell opportunity**: "For a property that size, many hosts opt for a deep clean every 3-6 months to keep it in top condition. That would be $675 for the 5-bedroom."
 
 ### Co-hosting & management (percentage of gross nightly bookings)
-- **5-Star Standalone Turnovers:** flat-rate turnover cleaning only, guest-funded.
-- **Digital Co-Hosting:** 10%–15% of gross nightly bookings. Includes 24/7 AI voice
-  assistant support, dynamic pricing adjustments, review escalation, and guest messaging.
-- **Full-Service Management:** 20%–30% of gross nightly bookings. Complete turn-key:
-  cleaning, co-hosting, maintenance and vendor dispatch, multi-channel distribution
-  (Airbnb, Vrbo, direct booking links).
+- **5-Star Standalone Turnovers:** size-based turnover cleaning only, guest-funded.
+- **Digital Co-Hosting:** 10%–15% of gross nightly bookings. Includes 24/7 AI voice assistant support, dynamic pricing adjustments, review escalation, and guest messaging.
+- **Full-Service Management:** 20%–30% of gross nightly bookings. Complete turn-key: cleaning, co-hosting, maintenance and vendor dispatch, multi-channel distribution (Airbnb, Vrbo, direct booking links).
 
 ---
 
@@ -322,6 +376,272 @@ The bot can check and diagnose the site. When something looks broken:
   - Default phone for anyone: **+1 (757) 908-7121** (call or text).
 - Privacy: only give out the owner's/office info; never share a worker's, host's, or
   customer's contact details with someone who has no reason to have them.
+
+---
+
+## 12. Cleaning Chemistry & Surface Care
+
+### Surface-safe protocols (memorize — using the wrong cleaner damages surfaces and costs thousands)
+
+**Quartz countertops:**
+- Safe: pH-neutral cleaner, mild dish soap + water, glass cleaner for streaks
+- NEVER use: bleach, ammonia, abrasive scrubbers, acidic cleaners (vinegar, lemon, CLR) — etches the resin
+- Method: spray, let sit 30 seconds, wipe with microfiber, dry with lint-free cloth
+
+**Granite/natural stone:**
+- Safe: stone-specific cleaner (pH 7), warm water + mild dish soap
+- NEVER use: vinegar, lemon, bleach, ammonia, generic bathroom cleaners — etches the sealant
+- Sealing: granite should be sealed annually; test by dropping water — if it darkens after 10 minutes, reseal
+- Method: spray, wipe with microfiber, buff dry to prevent water spots
+
+**Hardwood floors:**
+- Safe: hardwood floor cleaner (Bona, Murphy's Oil Soap), damp mop (not wet)
+- NEVER use: steam mops (warps wood), soaking wet mops, vinegar (dulls finish), abrasive scrubbers
+- Method: sweep/vacuum first, damp mop with cleaner, dry immediately
+
+**LVP/LVT (luxury vinyl plank/tile):**
+- Safe: vinyl floor cleaner, pH-neutral cleaner, damp mop
+- NEVER use: steam mops (can soften adhesive), abrasive scrubbers, wax-based products (creates buildup)
+- Method: sweep/vacuum, damp mop with cleaner, air dry
+
+**Stainless steel appliances:**
+- Safe: stainless steel cleaner, mild dish soap + water, glass cleaner for fingerprints
+- NEVER use: abrasive scrubbers, steel wool, bleach, chlorine cleaners (causes rust)
+- Method: spray cleaner, wipe WITH the grain (not circular), buff dry with microfiber
+
+**Porcelain/ceramic tile:**
+- Safe: tile cleaner, pH-neutral cleaner, vinegar solution (1:1 water:vinegar) for grout
+- Grout cleaning: baking soda paste + soft brush, or oxygen bleach (not chlorine bleach)
+- Method: sweep, mop with cleaner, scrub grout lines, rinse, dry
+
+**Glass & mirrors:**
+- Safe: glass cleaner, vinegar solution (1:1 water:vinegar)
+- Method: spray, wipe with microfiber or squeegee, dry edges to prevent streaks
+
+### Stain & odor remediation
+
+**Common stains:**
+- **Blood:** cold water + enzyme cleaner (hot water sets the stain)
+- **Wine:** blot (don't rub), club soda or hydrogen peroxide + dish soap
+- **Grease/oil:** dish soap + warm water, or baking soda paste for carpet
+- **Mold/mildew:** vinegar or hydrogen peroxide (not bleach — it doesn't kill mold roots on porous surfaces)
+- **Pet urine:** enzyme cleaner (breaks down uric acid), NOT ammonia (smells like urine to pets)
+- **Ink:** rubbing alcohol (test on hidden area first), or hairspray (alcohol-based)
+
+**Odor removal:**
+- **Smoke:** ozone generator (professional use only — vacate during treatment), or enzymatic odor remover
+- **Pet odors:** enzyme cleaner + baking soda (absorbs moisture and odor)
+- **Cooking odors:** ventilation + baking soda boxes (absorbs odors over time)
+- **Musty/mildew:** dehumidifier + vinegar wipe-down, fix moisture source first
+
+### Bio-safe vs commercial disinfectants
+
+**Bio-safe (EPA-registered, kills 99.9% of germs, non-toxic):**
+- Hydrogen peroxide-based cleaners (Accelerated Hydrogen Peroxide — AHP)
+- Quaternary ammonium compounds (quats) — common in commercial disinfectants
+- Thymol-based cleaners (thyme oil — botanical, EPA-registered)
+
+**Commercial disinfectants (stronger, but require PPE and ventilation):**
+- Bleach solution (1:10 bleach:water) — kills viruses/bacteria but damages surfaces, toxic fumes
+- Ammonia-based cleaners — effective but toxic, never mix with bleach (creates chloramine gas)
+
+**When to use which:**
+- **Turnover cleaning:** bio-safe disinfectant (guest-safe, no residue, no fumes)
+- **Deep clean / post-illness:** commercial disinfectant (stronger kill, but ventilate and rinse surfaces)
+- **Post-construction:** heavy-duty cleaner for dust/debris, then bio-safe for final sanitization
+
+### Post-construction deep cleans
+
+Post-construction cleaning is a specialized service (higher price point):
+1. **Rough clean:** remove debris, dust, construction residue (drywall dust, paint splatter, adhesive)
+2. **Detail clean:** wipe all surfaces, clean windows, sanitize kitchens/baths, vacuum/mop floors
+3. **Final touch-up:** inspect for missed spots, remove protective films, stage the space
+
+**Tools needed:** HEPA vacuum (captures fine dust), microfiber cloths, extendable dusters, glass scrapers (for paint/adhesive), pH-neutral cleaners (safe for all surfaces)
+
+---
+
+## 13. Virginia STR Law & Local Rules
+
+### Virginia Residential Landlord and Tenant Act (VRLTA)
+
+The VRLTA governs landlord-tenant relationships, including STR hosting:
+
+**Security deposits:**
+- Maximum: 2 months' rent
+- Must be returned within 45 days of tenant move-out
+- Itemized deduction list required if any amount is withheld
+- Landlord must provide a written receipt for the deposit
+
+**STR turnover documentation:**
+- Document property condition before/after each turnover (photos + written checklist)
+- Keep records of all cleaning/maintenance for at least 1 year
+- Damage claims against guests must be documented with photos + receipts
+
+**Notice requirements:**
+- 24-hour notice to enter the property (except emergencies)
+- Written notice for lease termination (30 days for month-to-month)
+
+### Chesapeake / Virginia Beach / Norfolk STR zoning
+
+**Chesapeake:**
+- STRs allowed in residential zones with a Business License + zoning approval
+- Owner-occupied STRs (you live on-site) are easier to approve
+- Non-owner-occupied STRs require a special use permit + neighbor notification
+- Maximum occupancy: 2 people per bedroom + 2 additional
+- Parking: 2 off-street spaces required
+
+**Virginia Beach:**
+- STRs allowed in most residential zones with a zoning certificate + business license
+- Primary residence STRs (you live there part of the year) are preferred
+- Non-primary residence STRs require a conditional use permit
+- Maximum occupancy: 2 people per bedroom
+- Noise ordinance: quiet hours 10 PM – 7 AM
+
+**Norfolk:**
+- STRs allowed with a business license + zoning review
+- Owner must be available 24/7 (or designate a local property manager)
+- Maximum occupancy: 2 people per bedroom
+- Annual inspection required
+
+**Transient occupancy taxes (TOT):**
+- Virginia state: 0% (no state TOT)
+- Chesapeake: 5% TOT
+- Virginia Beach: 6% TOT
+- Norfolk: 6.5% TOT
+- Airbnb/Vrbo collect and remit TOT automatically for hosts on their platform
+- Direct bookings: host must collect and remit TOT to the city quarterly
+
+### Licensing, bonding & insurance
+
+**Business license:**
+- Required in all Hampton Roads cities for STR operations
+- Apply online through the city's commissioner of revenue website
+- Annual renewal, fee based on gross receipts
+
+**Short-term rental registration:**
+- Some cities require STR-specific registration (separate from business license)
+- Chesapeake: register with Zoning Administrator
+- Virginia Beach: zoning certificate required
+- Norfolk: business license covers it
+
+**Insurance:**
+- Standard homeowner's insurance does NOT cover STR activity
+- Required: STR-specific liability insurance (minimum $1M coverage)
+- Recommended: umbrella policy ($2–5M) for additional protection
+- Airbnb/Vrbo provide $1M liability coverage for bookings made through their platform (but not for direct bookings)
+
+**Bonding:**
+- Not required for STRs in Virginia (unlike contractors)
+- Some property management companies require hosts to be bonded (protects against theft/damage by cleaners)
+
+### Co-hosting agreements
+
+**Digital co-hosting (10–15% of gross bookings):**
+- Services: guest messaging, calendar management, dynamic pricing, review responses, booking coordination
+- Host retains control of property decisions (cleaners, maintenance, furnishing)
+
+**Full-service management (20–30% of gross bookings):**
+- Services: everything in digital co-hosting + cleaner dispatch, maintenance coordination, restocking, inspections, financial reporting
+- Host retains ownership but delegates day-to-day operations
+
+**Contract essentials:**
+- Scope of services (what's included vs extra)
+- Commission percentage + payment terms (monthly payout after bookings)
+- Termination clause (30-day notice typical)
+- Liability limits (host responsible for property damage, co-host responsible for service errors)
+- Insurance requirements (host must maintain STR insurance)
+
+---
+
+## 14. Broom Service Banking & Transactions
+
+### Automated booking payment links
+
+When a guest books a cleaning:
+1. The AI creates a `calendar_events` record with the booking details
+2. Stripe generates a checkout session (one-time payment link)
+3. The link is sent to the guest via SMS/email
+4. Guest pays via credit card, Apple Pay, or Google Pay
+5. Stripe webhook updates `calendar_events.payment_status` to "paid"
+6. Funds settle in 2 business days (Stripe standard) → PNC business checking
+
+**Failed payments:** if a guest doesn't pay within 24 hours, the booking is cancelled automatically. Re-send the link if they request it.
+
+### Recurring billing
+
+For hosts with regular turnovers (weekly/bi-weekly):
+- Set up a recurring Stripe subscription (linked to the host's account)
+- Each turnover generates an invoice automatically
+- Host is charged on the day of service
+- Failed charges: retry in 3 days, then cancel service and notify owner
+
+### Security deposit / damage billing
+
+If a guest causes damage:
+1. Document with photos (timestamped)
+2. Create a separate Stripe invoice for the damage amount
+3. Send the invoice to the guest via email/SMS
+4. If the guest disputes, escalate to Airbnb/Vrbo resolution center (for platform bookings) or small claims court (for direct bookings)
+
+### Co-hosting owner payout splits
+
+For full-service co-hosting clients:
+- Gross booking revenue is collected by Broom Service (via Stripe)
+- Broom Service takes 20–30% commission
+- Remaining 70–80% is paid to the host via ACH transfer (monthly)
+- Payout date: 5th of each month for the previous month's bookings
+- Detailed statement: shows each booking, cleaning costs, commission, net payout
+
+### Cleaner per-job payouts
+
+Cleaners are paid per job (not hourly):
+- Turnover cleaning: $40–60 per job (depending on property size)
+- Deep clean: $80–120 per job
+- Linen restock: $20–30 per job
+- Inspection: $30–50 per job
+
+**Payment process:**
+1. Cleaner clocks in/out via the worker app (geo-fenced to the property)
+2. Job is marked complete + photos uploaded
+3. Owner reviews and approves the job (within 24 hours)
+4. Payment is processed weekly via ACH to the cleaner's bank account
+5. Pay stub shows: jobs completed, rate per job, total pay, deductions (if any)
+
+### Supply cost tracking
+
+Cleaning supplies are tracked in `supplies_inventory`:
+- Each supply item has: name, category, qty_on_hand, unit_cost, reorder_level
+- When a cleaner uses supplies, they log it in the worker app
+- Cost is allocated to the job (material cost)
+- Monthly supply cost report: shows total spent, cost per job, reorder alerts
+
+**Target supply cost:** $5–10 per turnover cleaning (linen, cleaning products, trash bags, gloves)
+
+### Per-turnover profit margins
+
+**Turnover cleaning economics (example: 3-bedroom, 2-bath property):**
+- Revenue: $120 (charged to guest via Stripe)
+- Stripe fees: $3.60 (3%)
+- Cleaner pay: $50 (per-job rate)
+- Supplies: $8 (cleaning products, linen wear)
+- **Net profit: $58.40 (48.7% margin)**
+
+**Deep clean economics:**
+- Revenue: $200
+- Stripe fees: $6
+- Cleaner pay: $100 (2–3 hours)
+- Supplies: $15
+- **Net profit: $79 (39.5% margin)**
+
+**Co-hosting economics (full-service, 25% commission):**
+- Monthly gross bookings: $5,000
+- Broom Service commission: $1,250 (25%)
+- Cleaner costs: $400 (10 turnovers @ $40 each)
+- Supplies: $80
+- **Net profit: $770 (61.6% margin on commission)**
+
+**Use the tools:** `get_business_summary` shows total bookings and revenue. `list_upcoming_schedule` shows upcoming jobs. `get_accounting_summary` shows revenue, expenses, and profit. Always use the tools for real numbers — never estimate margins from memory.
 
 ---
 

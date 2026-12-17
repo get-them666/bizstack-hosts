@@ -1,0 +1,259 @@
+"""Lead-pipeline operations, written to be shared.
+
+Everything here takes an explicit ``db`` and ``company`` and never imports
+FastAPI, so the same code can serve Broom (the hosts app) and Buildstack (the
+construction app) from one place. This is the first module in the effort to
+replace the two hand-copied lead pipelines with a single shared backend; until
+the package is extracted, each app vendors this file.
+
+The guardrail layer (contact policy, daily caps, review mode, manual-touch
+logging) already lives in ``auto_reply`` and is identical in both apps. This
+module is the read/write surface on top of it, so a route never re-implements
+"which leads are workable" or "how do I log a touch".
+"""
+from __future__ import annotations
+
+import auto_reply
+
+# Statuses a lead can hold. Kept as the same vocabulary both apps already use so
+# existing rows keep working.
+LEAD_STATUSES = ("new", "contacted", "quote", "host", "archive")
+STATUS_LABELS = {
+    "new": "New",
+    "contacted": "Contacted",
+    "quote": "Quoted",
+    "host": "Host",
+    "archive": "Archived",
+}
+# Statuses that mean the lead has left the working pipeline.
+CLOSED_STATUSES = ("host", "archive")
+
+LANES = ("contactable", "needs-info", "all")
+LANE_LABELS = {
+    "contactable": "Contactable",
+    "needs-info": "Needs contact info",
+    "all": "All",
+}
+
+DEFAULT_LIMIT = 500
+
+
+def _scope(company=None, status="", q="", lane="contactable"):
+    """Build the WHERE clause + params for the lead list.
+
+    Lane defaults to ``contactable``: the owner's daily work is leads they can
+    actually reach, and address-only leads are a separate enrichment queue
+    rather than rows that clutter the list. ``status`` empty means "everything
+    still open"; a named status overrides that so a converted/archived chip can
+    still show those rows.
+    """
+    where, params = [], []
+    if company:
+        where.append("company = %s")
+        params.append(company)
+    if lane == "contactable":
+        where.append("(COALESCE(phone, '') <> '' OR COALESCE(email, '') <> '')")
+    elif lane == "needs-info":
+        where.append("COALESCE(phone, '') = '' AND COALESCE(email, '') = ''")
+    if status:
+        where.append("status = %s")
+        params.append(status)
+    else:
+        where.append("status <> ALL(%s)")
+        params.append(list(CLOSED_STATUSES))
+    term = (q or "").strip()
+    if term:
+        like = f"%{term}%"
+        where.append(
+            "(name ILIKE %s OR phone ILIKE %s OR email ILIKE %s "
+            "OR address ILIKE %s OR listing_url ILIKE %s)"
+        )
+        params += [like, like, like, like, like]
+    return ("WHERE " + " AND ".join(where)) if where else "", params
+
+
+def list_leads(db, company=None, status="", q="", lane="contactable", limit=DEFAULT_LIMIT):
+    clause, params = _scope(company, status, q, lane)
+    with db.cursor() as cur:
+        cur.execute(
+            f"SELECT * FROM leads {clause} ORDER BY created_at DESC LIMIT %s;",
+            tuple(params) + (limit,),
+        )
+        return cur.fetchall()
+
+
+def lead_counts(db, company=None):
+    """Count of open leads per status, for the status chips."""
+    where, params = [], []
+    if company:
+        where.append("company = %s")
+        params.append(company)
+    clause = ("WHERE " + " AND ".join(where)) if where else ""
+    with db.cursor() as cur:
+        cur.execute(
+            f"SELECT status, COUNT(*)::int AS c FROM leads {clause} GROUP BY status;",
+            tuple(params),
+        )
+        return {r["status"]: r["c"] for r in cur.fetchall()}
+
+
+def draft_count(db, company=None):
+    where, params = [], []
+    if company:
+        where.append("company = %s")
+        params.append(company)
+    where.append("draft_reply IS NOT NULL AND LOWER(COALESCE(draft_reply, '')) <> ''")
+    clause = "WHERE " + " AND ".join(where)
+    with db.cursor() as cur:
+        cur.execute(f"SELECT COUNT(*)::int AS c FROM leads {clause};", tuple(params))
+        return cur.fetchone()["c"]
+
+
+def get_lead(db, lead_id, company=None):
+    where = ["id = %s"]
+    params = [lead_id]
+    if company:
+        where.append("company = %s")
+        params.append(company)
+    with db.cursor() as cur:
+        cur.execute(f"SELECT * FROM leads WHERE {' AND '.join(where)};", tuple(params))
+        return cur.fetchone()
+
+
+def lead_activity(db, lead, limit=40):
+    """Recent comms for this lead.
+
+    Matched by lead_id first, then by the lead's email/phone, because older
+    sends were logged before the comms_logs row carried a lead_id.
+    """
+    email = (lead.get("email") or "").strip()
+    phone = (lead.get("phone") or "").strip()
+    with db.cursor() as cur:
+        cur.execute(
+            "SELECT id, direction, channel, sender, recipient, message_body, created_at "
+            "FROM comms_logs WHERE lead_id = %s "
+            "OR (%s <> '' AND (LOWER(recipient) = LOWER(%s) OR LOWER(sender) = LOWER(%s))) "
+            "OR (%s <> '' AND (LOWER(recipient) = LOWER(%s) OR LOWER(sender) = LOWER(%s))) "
+            "ORDER BY created_at DESC LIMIT %s;",
+            (lead["id"], email, email, email, phone, phone, phone, limit),
+        )
+        return cur.fetchall()
+
+
+def lead_payments(db, lead_id, limit=20):
+    with db.cursor() as cur:
+        cur.execute(
+            "SELECT id, amount_cents, currency, status, created_at "
+            "FROM payments WHERE lead_id = %s ORDER BY created_at DESC LIMIT %s;",
+            (lead_id, limit),
+        )
+        return cur.fetchall()
+
+
+def set_status(db, lead_id, status):
+    if status not in LEAD_STATUSES:
+        raise ValueError(f"unknown status: {status!r}")
+    with db.cursor() as cur:
+        cur.execute("UPDATE leads SET status = %s WHERE id = %s RETURNING id;", (status, lead_id))
+        row = cur.fetchone()
+        db.commit()
+    return bool(row)
+
+
+def set_notes(db, lead_id, notes):
+    with db.cursor() as cur:
+        cur.execute("UPDATE leads SET notes = %s WHERE id = %s RETURNING id;", (notes, lead_id))
+        row = cur.fetchone()
+        db.commit()
+    return bool(row)
+
+
+def record_touch(db, lead_id, channel, detail=""):
+    """Log an owner-initiated contact through the shared policy layer."""
+    return auto_reply.record_manual_touch(db, lead_id, channel, detail)
+
+
+def stage_draft(db, lead_id, subject, body):
+    """Store a ready-to-send draft on the lead. Staging never sends.
+
+    Stored as "subject\\nbody" so ``fire_lead_draft`` recovers both by splitting
+    on the first newline, exactly like the construction app.
+    """
+    subject = (subject or "").strip()
+    body = (body or "").strip()
+    if not subject or not body:
+        raise ValueError("subject and body are both required")
+    with db.cursor() as cur:
+        cur.execute(
+            "UPDATE leads SET draft_reply = %s WHERE id = %s RETURNING id;",
+            (f"{subject}\n{body}", lead_id),
+        )
+        row = cur.fetchone()
+        db.commit()
+    return bool(row)
+
+
+def clear_draft(db, lead_id):
+    with db.cursor() as cur:
+        cur.execute("UPDATE leads SET draft_reply = NULL WHERE id = %s RETURNING id;", (lead_id,))
+        row = cur.fetchone()
+        db.commit()
+    return bool(row)
+
+
+def compose_draft(company_key, lead):
+    """Build a first-touch draft for a lead from company-consistent copy.
+
+    Uses the same message builder the automated reply path uses, so a
+    hand-drafted email and an auto-staged one read the same.
+    """
+    company_key = company_key if company_key in auto_reply.COMPANIES else "broom"
+    co_name = auto_reply.COMPANIES[company_key]["name"]
+    name = (lead.get("name") or "").strip()
+    first = name.split(" ")[0] if name else "there"
+    subject = f"Thanks for reaching out — {co_name}"
+    where = ""
+    if (lead.get("address") or "").strip():
+        where = f" with {lead.get('address')}"
+    body = (
+        f"Hi {first},\n\n"
+        f"Thanks for reaching out to {co_name}. We'd love to help{where}.\n\n"
+        f"{auto_reply.COMPANIES[company_key]['cta']}\n\n"
+        f"Best regards,\n{co_name}"
+    )
+    return subject, body
+
+
+def send_once(db, company_key, lead_id, subject, body):
+    """Send one owner-written email to one lead, through the guardrails.
+
+    Stages the text into draft_reply and calls ``fire_lead_draft`` rather than
+    sending directly, so contact policy, daily caps, the recipient scrub, and
+    the comms_logs write all still apply. ``force`` is deliberately not passed:
+    a lead who already ignored us stays blocked here like anywhere else.
+    """
+    lead = get_lead(db, lead_id)
+    if not lead:
+        return {"sent": False, "why": "lead not found"}
+    if not (lead.get("email") or "").strip():
+        return {"sent": False, "why": "that lead has no email address"}
+
+    stage_draft(db, lead_id, subject, body)
+    company_key = company_key if company_key in auto_reply.COMPANIES else "broom"
+    result = auto_reply.fire_lead_draft(db, company_key, lead_id)
+
+    # fire_lead_draft only clears draft_reply on a real send. If it was blocked,
+    # the text would be left behind for fire-all-drafts to send later as if the
+    # owner had staged it. Clear it here so a blocked send leaves no trace.
+    if not result.get("sent"):
+        try:
+            clear_draft(db, lead_id)
+        except Exception as exc:
+            print(f"[leads] could not clear staged draft on lead {lead_id}: {exc}", flush=True)
+
+    return {
+        "sent": bool(result.get("sent")),
+        "channel": result.get("channel"),
+        "why": result.get("why", ""),
+        "draft_cleared": not result.get("sent"),
+    }

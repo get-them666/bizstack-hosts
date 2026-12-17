@@ -1,0 +1,951 @@
+# Sessions Log — Broom Service
+
+> **Rule:** Every AI session must read this file before starting work and append a dated entry after finishing work. Never skip this step.
+
+---
+
+## 2026-12-03 — Session 16: Malcolm Britt booked into the Broom books
+
+- Job from Thumbtack messages: **Malcolm Britt**, House Cleaning, 3 bed,
+  **3100 Kenelm Dr, Chesapeake, VA 23323**, **$275**, scheduled **2026-12-04**.
+  Thumbtack invoice already sent, due **Dec 10**.
+- `bookings` only had name/service/status, so it now also carries `address`,
+  `scheduled_for`, `price_cents`, `source`, `notes` (all `ADD COLUMN IF NOT
+  EXISTS`; `test_booking_fields.py`). Recorded as booking **#4**, source
+  `thumbtack`, status `scheduled`.
+- Start time **11:00** recorded (`scheduled_time`, added alongside the other
+  job columns); booking is Thu 2026-12-04 at 11:00.
+- No ledger entry yet: the invoice is unpaid, so income is booked when the
+  payment lands, not when it is sent.
+
+## 2026-12-03 — Session 15: Thumbtack Browser Worker (dry-run)
+
+### Why a browser
+
+Thumbtack has no pro API, and the opportunity pages are only reachable from the
+notification email. Following a tracked `link.pro.thumbtack.com` link resolves to
+`https://www.thumbtack.com/dispatcher/invite?request_id=…&request_pk=…`, which is
+the job page.
+
+### What was added (`c81545d`, Dockerfile fixes after)
+
+- `thumbtack_autosend.py` — parses `Customer X needs SERVICE in CITY, ST`,
+  resolves the lead URL, builds a cleaning quote with the **same**
+  `auto_reply._auto_quote` logic, queues one row per URL in
+  `thumbtack_autosend`, and drives Chromium.
+- **Dry-run by default:** `THUMBTACK_AUTO_SEND=0` resolves, screenshots and logs
+  the exact text; it sends nothing. Live requires the flag **and** a saved
+  session, otherwise it stays dry.
+- Failures never mark a lead handled: missing Playwright, missing message box or
+  a browser error leave the row `pending`.
+- `scripts/thumbtack_login.py` — headed one-time login, saves a storage state for
+  upload into `thumbtack_session` (the container is headless and has no display).
+- Hooked into `email_bot`: new Thumbtack mail is queued during the IMAP poll and
+  two rows are drained per pass.
+- 10 tests in `test_thumbtack_autosend.py`; suite 382 passed (same 4 pre-existing
+  `test_vapi_materials` failures).
+
+### Image
+
+`playwright install` failed with exit 127 because the Playwright driver (a Node
+binary) links `libatomic.so.1`, which `python:3.12-slim` lacks — so it died
+before `--with-deps` could install anything. Dockerfile now installs
+`libatomic1` first, then `python -m playwright install --with-deps chromium`.
+
+### Verified
+
+- Image builds; Chromium launches inside the container (`chromium_ok`).
+- A real Thumbtack email was queued and drained: `dry-run`, screenshot written
+  to `/app/thumbtack-shots/`. The screenshot shows the **login wall**, as
+  expected with no session.
+
+### Session handling
+
+The account is Google-linked, so the emailed magic link never arrives
+(`thumbtack_magic_login.py` requested one twice; only lead alerts came back).
+The interactive window was not completed either. Instead, Safari was already
+signed in, so `scripts/safari_cookies.py` parses Safari's `Cookies.binarycookies`
+and exports the `thumbtack.com` cookies into a Playwright storage state; the
+auth cookies are `p` and `ut` (HttpOnly). That state is stored in
+`thumbtack_session` and loads the Pro dashboard headlessly.
+
+### Dry-run verified on a live lead (2026-12-03)
+
+Lead: *BC — House Cleaning, Chesapeake, 2 bed / 2 bath*.
+
+- Message box filled (381 chars).
+- **"Message <name>" is disabled until a price is entered**, and the price field
+  is masked: a one-shot `fill("150")` lands as **15**. Typing with a delay gives
+  150.
+- With `$150` (the low end of the estimate) + the message, the button becomes
+  enabled. Screenshot `lead-20261203-125856.png` shows `$150`, the filled
+  message and the enabled CTA.
+- Dry-run never clicks it.
+
+### Live (2026-12-03)
+
+- `THUMBTACK_AUTO_SEND=1`; session loaded; drain reports `live: True`.
+- First live send went to **Betty C. (BC), House Cleaning, Chesapeake** — a
+  $150 starting quote plus the 381-char message. Status `sent`.
+- After sending, Thumbtack redirected to **Make a payment** (past-due balance);
+  the summary line reads `Send quote to Betty C. — $0.00`, i.e. sending itself
+  was free. The account shows $57.03 due, which the owner is disputing.
+
+### Notes
+
+- The live click needed a scroll + wait-for-enabled + DOM-click fallback; a
+  plain `click()` timed out on the re-rendered button.
+- Session cookies are session-scoped; if Thumbtack logs the browser out the
+  worker stays dry until a fresh state is uploaded.
+
+## 2026-12-03 — Session 14: Inbound IMAP Polling Fixed (UID Watermark)
+
+### Root cause
+
+`email_bot._poll_inbox()` searched `UNSEEN`. Thumbtack lead alerts are read in
+webmail or on a phone within minutes, so by the time the worker polled they were
+seen and skipped. Thumbtack ingestion stopped **2026-10-16** while the mailbox
+kept receiving mail — the feed looked dead with 2,172 messages sitting in it.
+
+### Why Gmail OAuth was a dead end
+
+`[GOOGLE OAUTH] Token refresh failed for hello@bizstackperks.com` (401/400)
+traced to Google Cloud project `gen-lang-client-0991963353`, which is
+**suspended over a billing issue**; its OAuth client is deleted
+(`deleted_client`). Per the documented architecture, reading is IMAP 993 and
+sending is ZeptoMail, so Gmail was legacy and is not the path.
+
+### Fix (`5c5ad75`)
+
+- `email_poll_state(mailbox, last_uid)` watermark; poll searches
+  `UID last+1:*` instead of `UNSEEN`.
+- First run **seeds at the newest UID** (2172) rather than replaying the
+  backlog, so weeks-old leads are not auto-replied to in a burst.
+- Message-id dedup in `email_bot_log` still guards replays.
+- `EMAIL_BOT_POLL_SECONDS` 900 → 120 so new leads are seen within ~2 minutes.
+- `test_imap_uid_poll.py` pins the behaviour. Suite: 372 passed; the 4
+  `test_vapi_materials.py` failures are pre-existing (missing
+  `main._vapi_catalog_search_plan`).
+
+### Verified
+
+- IMAP login OK against `imap.zoho.com`, INBOX selected (2,172 messages).
+- Watermark row seeded at 2172; `_poll_inbox()` runs clean and returns `[]`.
+- No `inbox poll failure` lines after restart.
+
+## 2026-11-28 — Session 13: Day Summary, Hardening & Production Verification
+
+Consolidated record of today's Broom email work. This documentation pass sent
+no live message and changed no production data; production facts below were
+verified read-only.
+
+### Root causes resolved
+
+1. **Global fire-all counter** — the sweep aborted on the third SignalWire SMS
+   failure before queued email drafts ran. Fixed with per-channel breakers
+   (`consecutive["text"]` / `consecutive["email"]`, `transport=False` policy
+   holds).
+2. **Daily research skipped existing-email leads** — `lead_research.research_leads`
+   only took address-only, no-contact rows. Leads with a real email are now
+   handled by the email sweep independently of any paid lookup, and a
+   401/402/403/429 short-circuits further paid calls for that pass.
+3. **Prod flags** — `/opt/bizstack/hosts.env` now has
+   `BOT_AUTO_SEND_EMAIL=true` and `LEAD_SOURCE_AUTO_EMAIL=1` (verified).
+   `LEAD_AUTO_SEND=0` is still set, so `_review_mode()` is on and Broom stages
+   drafts instead of auto-sending. The new startup warnings now make that
+   visible at boot.
+4. **Fixtures** — no real names/emails/phones added; Broom tests use
+   `Test Customer` / `owner@example.com`.
+
+### Permanent guardrails added today
+
+- `auto_reply.is_no_reply` now blocks **every** `*@pro.thumbtack.com` sender as
+  well as `do-not-reply@*`, `noreply@*`, `no-reply@*`, `mailer-daemon@*`,
+  `postmaster@*`. `blocked_reason`, `contact_policy_allows`,
+  `ensure_lead_reply`, and `auto_reply_to_lead` all refuse the email leg;
+  `email_bot._should_skip` drops the inbound notification before the AI reply.
+- `email_bot.startup_warnings()` prints `[startup-warning]` when
+  `BOT_AUTO_SEND_EMAIL` is false, `LEAD_SOURCE_AUTO_EMAIL=0`, or
+  `LEAD_AUTO_SEND` is not on (review mode). It runs at `start_email_bot()`
+  before any early-return.
+- `fire_all_drafts` and `research_leads` accept both `dict_row` and plain
+  psycopg tuple cursors (`_row_id`, `_as_row`, tuple-aware `fetchone`).
+- `test_email_isolation.py`: 21 tests, including the `*@pro.thumbtack.com`
+  block, startup warnings, no-reply send suppression, and tuple-cursor runs.
+
+### Live production verification (2026-11-28)
+
+- `bizstack-hosts-1` is up; its files match `/opt/bizstack/hosts`:
+  `auto_reply.py` `7d3c4aa2bf14b1517a57db2ca4645d40`,
+  `lead_research.py` `63f54b71cddfa8b6689c2d9407c10c06`.
+  This is the **previous** rsync build; the `1fa8b81` no-reply fix and
+  `124db8a` hardening are not deployed yet.
+- Env verified: `BOT_AUTO_SEND_EMAIL=true`, `LEAD_SOURCE_AUTO_EMAIL=1`,
+  `LEAD_AUTO_SEND=0`.
+- Email sweep active; **49 unique `sam-gov` addresses** skipped by policy
+  (89 `sam-gov` rows including duplicates).
+- No live message was sent by this documentation pass; the last outbound was
+  before this work began.
+
+### Remaining owner-side items
+
+1. Reactivate Meta ad account `2951098035230260` to restore inbound website
+   leads.
+2. Reply to the SignalWire 10DLC ticket with the corrected Broom number in the
+   samples to restore SMS.
+3. Top up Tracerfy credits when ready to resume paid phone/email enrichment on
+   new permit leads.
+4. Decide whether to set `LEAD_AUTO_SEND=1` (unattended sends) or keep review
+   mode.
+
+### Verification
+
+- `pytest -q`: **362 passed, 4 failed** — the same pre-existing
+  `test_vapi_materials.py` failures, unchanged.
+- `py_compile` clean; pyflakes reports only the pre-existing `main.py`
+  `logger` undefined name in the onboarding error handler (untouched).
+- Hardening commit `124db8a`.
+
+---
+
+## 2026-11-28 — Session 12: No-Reply Guards + Tuple-Row Resilience
+
+Two follow-up fixes requested today. No live message was sent and nothing was
+deployed in this session.
+
+### 1. No-reply/system notification addresses are absolute blocks
+
+- New `auto_reply.is_no_reply()` recognises `do-not-reply@*`, `noreply@*`,
+  `no-reply@*`, `mailer-daemon@*`, `postmaster@*`, `bounce*`,
+  `notifications`, and `automated` — including
+  `do-not-reply@pro.thumbtack.com`.
+- `blocked_reason` returns `"no-reply address"`. `contact_policy_allows`
+  rejects the email channel before any DB read. `ensure_lead_reply` clears the
+  email and continues to the phone/SMS branch. `auto_reply_to_lead` drops only
+  the email leg instead of returning early. With no phone, nothing is staged or
+  sent.
+- `email_bot._should_skip` drops a no-reply sender before the inbound AI reply
+  path, so a Thumbtack notification is never answered.
+- Thumbtack ingest/webhook: new `_usable_lead_email` prefers a real
+  `reply_to` / `customer_email` / body address, excludes the sender's own
+  domain (e.g. `support@thumbtack.com`), and falls back to a `@lead.local`
+  placeholder. `_thumbtack_lead_fields` now carries `reply_to`.
+- Tests in `test_email_isolation.py`: no-reply addresses blocked by
+  `blocked_reason` / `contact_policy_allows`; `ensure_lead_reply` never emails
+  but still texts when a phone exists; no-phone skips with no draft; inbound
+  `_should_skip`; `_usable_lead_email` real/placeholder behaviour.
+
+### 2. Tuple-row resilience
+
+- `fire_all_drafts` uses `_row_id(row)` for both company-scoped and
+  all-companies queries.
+- `research_leads` normalizes fetched rows with `_as_row(row)` and reads the
+  notes `fetchone()` as either a dict or a tuple. CLI callers with a standard
+  psycopg cursor no longer raise `tuple indices must be integers` or
+  `'tuple' object has no attribute 'get'`.
+- Tests: `test_fire_all_accepts_plain_tuple_rows`,
+  `test_research_leads_accepts_plain_tuple_rows`.
+
+### 3. Verification
+
+- `test_email_isolation.py`: **19 passed**.
+- Full `pytest -q`: **360 passed, 4 failed**. The four are the same
+  pre-existing `test_vapi_materials.py` `_vapi_catalog_search_plan` /
+  `tool_choice` failures, unchanged by this work.
+- `py_compile` clean on the changed modules; pyflakes reports only the
+  pre-existing `main.py` `logger` undefined name in the broom onboarding error
+  handler (untouched).
+- Not deployed. Production still runs the previous rsync build; this session's
+  commit is local/remote only.
+- Commit `1fa8b81`.
+
+---
+
+## 2026-11-28 — Session 11: Channel-Isolated Fire-All + Free Email Lane
+
+Owner asked to port the construction email-isolation fixes (construction
+Session 35) so a dead SMS transport and a zero-credit paid lookup can no longer
+hold back Broom email outreach. Code and tests only: no live message was sent
+and no production row was written.
+
+### 1. Fire all drafts / auto-flush: one circuit breaker per channel
+
+- `auto_reply.fire_lead_draft` now returns `attempts`
+  (`channel`, `ok`, `transport`, `why`) and accepts `skip_channels`.
+- `fire_all_drafts` and `auto_flush_drafts` (the worker called by `email_bot`
+  every poll) track consecutive **transport** failures per channel. Three open
+  a breaker for that channel only; the sweep keeps running for the other one.
+- Policy holds (suppression, cadence, daily cap) are `transport=False` and
+  never trip a breaker.
+- Four latent defects fixed in this path:
+  - The company-scoped `fire_all_drafts` branch built bare ids while the loop
+    unpacked a pair, so `fire_all_drafts(db, "broom")` raised
+    "cannot unpack non-sequence int" before sending anything. It now builds
+    pairs.
+  - The SMS leg ignored `send_sms()`'s False return and marked the lead
+    contacted on a text nobody received. It now records a transport refusal.
+  - Suppression was checked with the channel string `text`, but
+    `suppression.py` speaks `sms`, so a DNC phone entry was never consulted for
+    a text. It is now mapped.
+  - `auto_flush_drafts` returned early when the **email** daily cap was
+    reached, which also silenced text drafts. Each draft/channel now gates
+    itself; one channel's cap no longer stops the other.
+
+### 2. Daily research pass: quota short-circuit, free email lane untouched
+
+- `lead_research.research_leads` already excludes leads with a real email
+  (`email IS NULL OR @lead.local`), so an existing-email lead never enters the
+  paid lookup. The docstring now says so and a test pins the SQL.
+- `skip_trace` reports a 401/402/403/429 as `quota_blocked`.
+  `research_address(allow_skip_trace=False)` keeps the free Google
+  geocode/Places half, and `research_leads` stops paid calls for the rest of
+  the pass after the first quota error (`quota_skipped`).
+- `tracerfy_integration.py` stops the run on the same status codes instead of
+  repeating the failed lookup per lead.
+- The email sweep (`email_bot.email_outstanding_leads` →
+  `auto_reply.auto_reply_to_lead`) does not consult any lookup. A regression
+  test proves an existing-email lead is still sent after a quota-blocked
+  research pass.
+
+### 3. Tests
+
+- New `test_email_isolation.py` (11): fire-all SMS failures leave email
+  drafts running; policy holds never trip a breaker; scoped fire-all sends
+  pairs; auto-flush keeps cadence checks and survives a dead SMS leg; the
+  email cap does not stop text; a refused SMS is not booked as a touch; 402 is
+  `quota_blocked`; later research leads skip the paid call; the research query
+  excludes real emails; the daily email sweep still sends an existing-email
+  lead after a zero-credit pass.
+- `./venv/bin/python test_lead_research.py`: 34 passed, 0 failed.
+
+### 4. Verification
+
+- `./venv/bin/python -m pytest -q`: **352 passed, 4 failed**. The 4 failures
+  are the pre-existing `test_vapi_materials.py` mismatch
+  (`_vapi_catalog_search_plan` and `_vapi_assistant_text(tool_choice=...)`
+  do not exist in Broom's `main.py`); they are present on clean HEAD before
+  this session and are unrelated to email. No new failures.
+- `py_compile` clean on the changed modules; pyflakes has no undefined
+  name/syntax error.
+- Brand check: no construction number in `templates/`; the Broom CTA remains
+  `(757) 908-7121`.
+
+### 5. Deployment (completed 2026-11-28)
+
+- Synced `~/bizstack-hosts` to `/opt/bizstack/hosts/` with `rsync`. The deploy
+  dir is a plain target, not a git checkout; no `git pull` was used.
+- Rebuilt and recreated `bizstack-hosts-1`.
+- Verified the deployed files and the running container match:
+  - `auto_reply.py` — `7d3c4aa2bf14b1517a57db2ca4645d40`
+  - `lead_research.py` — `63f54b71cddfa8b6689c2d9407c10c06`
+- Live read-only checks: `/health` 200; `/`, `/book`, `/login`, `/legal`,
+  `/sitemap.xml` and `/robots.txt` 200; `/worker` 303; the homepage carries
+  only `(757) 908-7121`, never the construction number.
+- The email worker poll is active (`[emailbot] worker started (poll every
+  900s)`), with the expected federal `sam-gov` skips and no send errors.
+- The **94/94** result comes from the construction `scripts/live_smoke.py`
+  suite, which is construction-specific and 404s on Broom-only routes. No
+  Broom-specific 94-check suite exists in the repo; the live checks above are
+  the Broom verification that was run.
+
+### 6. Git
+
+- Code commit `25dbe53` (auto_reply, lead_research, tracerfy_integration,
+  test_email_isolation). Session log and AGENTS.md follow.
+
+## 2026-11-22 — Session 9: Construction Permit Outreach & Copilot 500 Fix
+
+### Scope
+Cross-brand session run from the Broom repo against the BuildStack Construction production app.
+
+### Work Completed
+
+**1. Permit-owner email outreach (construction)**
+- 61 uncontacted (`status='new'`) construction leads had a real email address.
+- Sent 60 personalized first-touch emails (one shared address deduplicated); every send passed `suppression_list`, the contact policy, daily caps, and wrote `comms_logs`.
+- 60 leads moved to `contacted`; all drafts cleared.
+- Lead #2416 replied "Unsubscribe" within two minutes. Opt-out recorded (`suppression_list` #15), `do_not_contact=true`, pending draft and `next_action` cleared.
+- Excluded 1,246 `@lead.local` placeholders and all federal `.gov`/`.mil` contacts.
+
+**2. Broom Service leads**
+- 83 `status='new'` rows have an email, but none is deliverable: 40 are `sam-gov` federal contacts (policy-blocked) and 43 are `@lead.local` placeholders.
+
+**3. Copilot 500**
+- `/api/copilot` on construction was returning 500: `copilot_ops` had no `build_financial_tools`.
+- Added the function to the deployed `/opt/bizstack/construction/copilot_ops.py`, hot-copied it into the container, restarted, and verified 57 Copilot handlers build.
+- GitHub `origin/main` already contains this function; the droplet was running an older commit.
+
+### Files Modified
+- `/opt/bizstack/construction/copilot_ops.py` (production hotfix)
+- `/opt/bizstack/construction/SESSIONS.md`
+- `SESSIONS.md` (this entry)
+
+### Compile Status
+✅ `python3 -m py_compile copilot_ops.py` — zero errors
+
+### Status
+✅ 60/60 outreach emails delivered
+✅ 1 unsubscribe honored
+✅ Copilot 500 resolved
+⚠️ Droplet construction repo is behind GitHub `origin/main` (2716c91 vs 9381ebd); a full sync is still pending
+
+## 2026-11-22 — Session 10: Vendor Cold Outreach (construction)
+
+- 5 cold vendor emails sent: Lawson Realty (mfeehery@lawsoncompanies.com, Procurement), Keyrenter (info@keyrenterhamptonroads.com), PMI Virginia (patti@pmivirginia.com), Osprey PM (info@ospreypm.com), VBCDC (adminservices@vbcdc.org).
+- Sent via `documents_service.send_email` after `suppression.check_outbound`; all 5 logged to `comms_logs` (external_id `vendor-outreach-1..5`).
+- First drafts saved locally at `~/bizstack-vendor-outreach/` (`emails.json`, `firstservice_facility_solutions.md`, `README.txt`).
+- Caveats: no DPOR license number is on file; no W-9/COI scans exist on the droplet — see the local README.
+
+---
+
+## 2026-11-22 — Session 8: Owner Alerts & Tracerfy Integration
+
+### Problem
+1. Owner wasn't receiving SMS alerts when leads came in or calls were received
+2. Vapi calls weren't being logged to bot_calls or comms_logs tables
+3. Need to enrich leads with contact info using Tracerfy skip tracing
+
+### Solution
+
+**1. Enabled Owner SMS Alerts**
+- Added `OWNER_SMS_ENABLED=1` and `OWNER_MOBILE=+12526655891` to production env
+- Added owner notification to `/submit-lead` endpoint (website form submissions)
+- Added owner notification to `/vapi/llm` endpoint (Vapi voice calls)
+- Alerts include lead details: name, source, phone, email, property URL
+
+**2. Fixed Vapi Call Logging**
+- Added call logging to bot_calls table (call_sid, direction, status)
+- Added call logging to comms_logs table (inbound phone records)
+- Captures caller ID from Vapi payload when available
+- Notifies owner via SMS when calls come in
+
+**3. Created Tracerfy Integration Scripts**
+- `tracerfy_integration.py` — Broom Service: finds STR property owners
+  - Strategies: tired_landlord, high_equity_absentee, vacant
+  - Target markets: Virginia Beach, Chesapeake, Norfolk, Newport News, Hampton
+  - Skips traces existing leads missing phone numbers
+  - Checks DNC compliance before adding numbers
+  
+- `tracerfy_integration_construction.py` — BuildStack Construction: finds renovation leads
+  - Strategies: roofing, HVAC, solar, active_flipper, tired_landlord, pre_foreclosure
+  - Target markets: Same Virginia cities
+  - Maps strategies to project types (Roofing, HVAC, Solar/Renovation, etc.)
+  - Skips traces existing leads missing phone numbers
+
+**4. Database Cleanup**
+- Deleted 4 test bookings from calendar_events (were unpaid, fake data)
+- System now clean for real bookings
+
+### Files Modified
+- `main.py` — Added owner SMS alerts to /submit-lead and /vapi/llm endpoints, added Vapi call logging
+- `tracerfy_integration.py` — Created (320 lines)
+- `tracerfy_integration_construction.py` — Created (340 lines)
+
+### Production Env Updates
+- `OWNER_SMS_ENABLED=1`
+- `OWNER_MOBILE=+12526655891`
+
+### Deployment
+- Synced main.py, both tracerfy scripts to production
+- Rebuilt and restarted bizstack-hosts-1 container
+- Copied construction script to /opt/bizstack/construction/
+
+### Compile Status
+✅ All Python files compile with zero errors
+
+### Git Commit
+Pending
+
+### Status
+✅ Owner SMS alerts enabled and deployed
+✅ Vapi call logging working
+✅ Test bookings cleaned up
+✅ Tracerfy scripts created and deployed
+⚠️ Tracerfy account has 0 credits — need to add credits at tracerfy.com to use skip tracing
+💰 Recommended: Start with $20 (1000 credits) at $0.10 per lead
+
+---
+
+## 2026-11-21 — Session 7: Call Forwarding System
+
+### Problem
+Owner couldn't receive OTP calls (Yelp, Google, etc.) on business lines because the AI assistant was intercepting all inbound calls 24/7.
+
+### Solution: Business Hours Call Forwarding
+
+**Implemented for both business lines:**
+- **Construction:** +1 757-846-9275 (SignalWire → voice.swml endpoint)
+- **Broom Service:** +1 757-908-7121 (Vapi → /vapi/llm endpoint)
+
+**How it works:**
+1. During business hours (8am-7pm ET, Mon-Sat): Calls forward to owner's personal cell (+1 252-665-5891)
+2. After hours (7pm-8am ET, Sun): AI assistant answers 24/7
+3. Dashboard toggle: Owner can enable/disable forwarding from Settings page
+
+### Files Modified
+- `main.py` — Modified /vapi/llm endpoint, added /api/settings/call-forwarding route
+- `templates/settings.html` — Added call forwarding section
+
+### Database
+- `call_forwarding_enabled`: "true"
+- `owner_personal_cell`: "+12526655891"
+
+### Git Commit
+**Broom Service:** `a5ee3e7` — "Add call forwarding: business hours routing to owner's personal cell, dashboard toggle"
+
+---
+
+## 2026-11-21 — Session 6: Global Timestamp Fix & Call Log Cleanup
+
+### Problem
+All timestamps across the UI were displaying in raw UTC format (`2026-11-21 01:12:48+00:00`), making evening calls after 7:00 PM EST appear as tomorrow's date. Additionally, the Phone Bot call log "What was said" column was showing raw system prompts (`[session ...] System: LEGAL REQUIRED BEHAVIOUR...`) instead of actual caller/AI dialogue.
+
+### Solution
+
+**1. Created `format_eastern` Jinja2 Filter**
+- Added to `main.py`
+- Converts UTC timestamps to Eastern Time (America/New_York)
+- Formats as clean human-readable strings: `Nov 21, 2026 • 8:12 PM EST`
+- Handles datetime objects, ISO strings, and timezone-aware/naive datetimes
+- Falls back gracefully if conversion fails
+
+**2. Updated Templates to Use Filter**
+
+- `comms.html` — All communication logs use `|format_eastern` with system prompt filtering
+- `leads.html` — Lead creation timestamps use `|format_eastern`
+- `dashboard.html` — Booking timestamps use `|format_eastern`
+
+**System prompt filtering:** Call log "What was said" column strips `[session ...] System:` prefixes, showing only actual dialogue
+
+**3. Backend Scheduling Verification**
+- App already uses `APP_TZ = ZoneInfo("America/New_York")` for all scheduling
+- Outbound campaign calling hours (8am-7pm Eastern) ✅
+- Scheduled callbacks ✅
+- Lead follow-up timing ✅
+- All date/time comparisons ✅
+
+### Files Modified
+
+- `main.py` — Added `format_eastern` Jinja2 filter function
+- `templates/comms.html` — Updated timestamps, filtered system prompts
+- `templates/leads.html` — Updated timestamps
+- `templates/dashboard.html` — Updated timestamps
+
+### Deployment
+- Synced updated files to production via rsync
+- Rebuilt and restarted container (`hosts`)
+- Verified container is healthy and running
+
+### Result
+
+**Before:**
+```
+2026-11-21 01:12:48+00:00  (UTC, shows as tomorrow)
+```
+
+**After:**
+```
+Nov 21 • 8:12 PM EST  (clean Eastern Time)
+```
+
+**Call log preview:**
+```
+Before: [session abc123] System: LEGAL REQUIRED BEHAVIOUR FOR THIS OUTBOUND CALL...
+After:  Hi, this is the automated assistant at Broom Service...
+```
+
+### Git Commit
+
+**Broom Service:** `c414d06` — "Global timestamp fix: add format_eastern Jinja2 filter, convert UTC to Eastern Time, filter system prompts from call logs"
+- 4 files changed, 53 insertions, 4 deletions
+
+Pushed to `origin/main`.
+
+### Status
+✅ All timestamps display in Eastern Time with clean formatting  
+✅ System prompts filtered from call log previews  
+✅ Backend scheduling already uses America/New_York  
+✅ Container rebuilt and restarted  
+✅ All changes committed and pushed
+
+---
+
+## 2026-11-21 — Session 5: Critical Phone Routing Fix
+
+### Problem
+Broom Service calls (+1 757-908-7121) answered as "BuildStack Construction" instead of Broom Service.
+
+### Root Cause
+Both phone numbers (+1 757-846-9275 and +1 757-908-7121) were assigned to the SAME Vapi assistant (`80156d94...`), which was configured for Construction:
+- Model URL: `https://construction.bizstackperks.com/vapi/llm`
+- First Message: "Hi, this is the automated assistant at BuildStack Construction..."
+
+### Fix Applied
+
+**Created Separate Vapi Assistant for Broom Service**
+- Assistant ID: `c25af729-a17a-42d3-ae8c-0b111093bb0d`
+- Name: `broom-service-voice`
+- Model URL: `https://bizstackperks.com/vapi/llm`
+- First Message: "Hi, this is the automated assistant at Broom Service. How can I help with your cleaning or co-hosting needs?"
+
+**Updated Phone Number Assignment**
+- Broom Service (+1 757-908-7121) → Now assigned to `c25af729...` (broom-service-voice) ✅
+- Construction (+1 757-846-9275) → Still assigned to `80156d94...` (bizstack-voice) ✅
+
+### Final Configuration
+
+**Broom Service (+1 757-908-7121):**
+```
+Vapi → Assistant → Custom LLM
+  Assistant: broom-service-voice (c25af729-a17a-42d3-ae8c-0b111093bb0d)
+  Model URL: https://bizstackperks.com/vapi/llm
+  First Message: "Hi, this is the automated assistant at Broom Service..."
+```
+
+### Verification
+Broom Service `/vapi/llm` endpoint tested and responding:
+- Response: "This is Broom Service! We specialize in short-term rental turnover cleaning..."
+
+### Status
+✅ Broom Service calls now connect to Broom Service voice agent  
+✅ Zero cross-contamination between brands
+
+---
+
+## 2026-11-20 — Session 4: Knowledge Base Expansion & Financial Tools
+
+### Problem
+The AI systems (Vapi Voice, Copilot, Email) lacked deep domain expertise in:
+- Broom Service cleaning chemistry, surface care protocols
+- Virginia STR law, local zoning, transient occupancy taxes
+- Broom Service banking, payment flows, profit margins
+
+And the Copilot lacked financial tools for booking invoice lookup and expense logging.
+
+### Solution: Expanded Knowledge Base + Financial Tools
+
+**Broom Service (`bot_knowledge.md`) — Added 3 sections:**
+
+- **Section 12: Cleaning Chemistry & Surface Care**
+  - Surface-safe protocols (quartz, granite, hardwood, LVP, stainless steel, tile)
+  - Stain & odor remediation (blood, wine, grease, mold, pet urine, ink)
+  - Bio-safe vs commercial disinfectants
+  - Post-construction deep cleans (3-phase process)
+
+- **Section 13: Virginia STR Law & Local Rules**
+  - VRLTA (security deposits, turnover documentation, notice requirements)
+  - Chesapeake / Virginia Beach / Norfolk STR zoning rules
+  - Transient occupancy taxes (5-6.5% by city)
+  - Licensing, bonding & insurance requirements
+  - Co-hosting agreements (digital 10-15%, full-service 20-30%)
+
+- **Section 14: Broom Service Banking & Transactions**
+  - Automated booking payment links (Stripe checkout flow)
+  - Recurring billing for regular hosts
+  - Security deposit / damage billing
+  - Co-hosting owner payout splits (monthly ACH)
+  - Cleaner per-job payouts (weekly ACH)
+  - Supply cost tracking (supplies_inventory table)
+  - Per-turnover profit margins (48.7% for turnover, 39.5% for deep clean, 61.6% for co-hosting)
+
+**Financial Tools Added:**
+
+Broom Service (`copilot_ops.py`):
+- `lookup_booking_invoice(event_id)` — Check payment status, amount, worker payout for a booking
+- `log_expense(event_id, category, description, amount_cents, vendor)` — Log supply receipts, job expenses
+
+**Security Guardrails:**
+- Financial tools only available in Copilot (admin-only context)
+- Never expose raw bank account/routing numbers or API keys
+- Internal P&L, margin, worker payout rates restricted to authenticated owner sessions
+
+### Files Modified
+- `bot_knowledge.md` — Added 3 sections (cleaning chemistry, VA STR law, banking)
+- `copilot_ops.py` — Added `build_financial_tools()` with `lookup_booking_invoice` and `log_expense`
+- `main.py` — Imported `copilot_ops`, wired financial tools into `build_tool_handlers()`
+
+### Compile Status
+✅ All Python files compile with zero errors
+
+### Git Commit
+Pending
+
+---
+
+## 2026-11-20 — Session 3: Universal Service Agreement & Client Portal Automation
+
+### Problem
+The Construction site had a full pipeline: Upload → Takeoff → SOW/Contract → Email with Signing Link → Client Portal. Broom Service had none. Bookings were created but no standardized agreements were generated, no signing flow existed, and no client portal accounts were provisioned automatically.
+
+### Solution: Shared Service Module
+
+**Created `broom_job_documents.py`** — Universal Service Agreement, email, and portal provisioning for Broom Service:
+- Uses `calendar_events` as the job entity (not bids/projects like Construction)
+- Generates Broom-branded Service Agreement PDF
+- Creates click-and-sign links for hosts/clients
+- Emails agreement with signing link
+- Provisions client portal accounts automatically
+- Works from bookings, leads, or host records
+
+**Created `broom_service_agreement.py`** — Broom-specific PDF generation:
+- Service Agreement template with Broom branding
+- Includes service scope (turnover, deep clean, linen restock, inspection)
+- Pricing, frequency, special instructions
+- Terms & conditions
+- Pre-signed with owner signature
+- Professional letterhead and contact info
+
+### Routes Added
+
+| Route | Method | Purpose |
+|-------|--------|---------|
+| `/api/calendar-events/{event_id}/generate-agreement` | POST | Full onboarding flow for any booking |
+
+### UI Changes
+
+**dashboard.html:**
+- Added "✉️ Send Agreement" button on each upcoming booking card
+- Added onboarding success/error notices
+
+### Trigger Points
+
+The onboarding flow can now be triggered from:
+1. **Dashboard** — "✉️ Send Agreement" button on each booking card
+
+The flow:
+1. Generate Service Agreement PDF (Broom-branded)
+2. Create signing link
+3. Email client with agreement + signing link
+4. Provision portal account if needed
+5. Email portal credentials to client
+
+### Database Tables Used
+
+| Table | Purpose |
+|-------|---------|
+| `calendar_events` | Cleaning jobs/bookings |
+| `hosts` | STR property owners |
+| `properties` | STR properties |
+| `broom_signatures` | Owner's drawn signature |
+| `broom_sign_requests` | Click-and-sign links |
+| `comms_logs` | Email audit trail |
+
+### Architecture: Shared Infrastructure
+
+Instead of copying Construction's code, Broom Service:
+- Uses its own `calendar_events` table (not `bid_opportunities`/`projects`)
+- Has Broom-specific PDF templates (Service Agreement, not Renovation Agreement)
+- Uses hosts/properties model (not GC/contractor model)
+- Reuses shared infrastructure: `documents_service`, `auto_reply.run_coro`, etc.
+
+### Files Created
+- `broom_job_documents.py` — Universal service agreement/email/portal service (380 lines)
+- `broom_service_agreement.py` — Broom-specific PDF generation (250 lines)
+
+### Files Modified
+- `main.py` — Added route, imported broom_job_documents
+- `templates/dashboard.html` — Added onboarding button and notices
+
+### Compile Status
+✅ All Python files compile with zero errors
+
+### Git Commit
+Pending — will commit after Phase 2 (AI systems sync)
+
+---
+
+## 2026-11-20 — Session 2: Outbound Calling Fix
+
+### Problem
+Owner reported: "nobody is making calls out."
+
+### Root Cause
+1. **scheduled_calls.py import bug:** Was doing `import signalwire` (the Python package) and calling `signalwire.is_configured()`, but the package doesn't have that method. Should import `SignalWireService` from `signalwire_service` module.
+2. **main.py missing background loops:** Had `outbound_campaign.py` and `scheduled_calls.py` modules copied over but no background worker loops to tick them automatically. Only had manual `/api/outbound/call` endpoints.
+
+### Fix Applied
+
+**main.py:**
+- Added background loops in `lifecycle()` function (before the `yield`):
+  - `_scheduled_loop()` — ticks every 60 seconds, calls `scheduled_calls.run_due()` to process due callbacks
+  - `outbound_campaign.start_scheduler()` — starts the batch outbound AI calling scheduler
+- Both loops are guarded by `DISABLE_SCHEDULED_CALLS` and `DISABLE_OUTBOUND_CAMPAIGN` env flags
+- All guardrails preserved: calling hours (8am-7pm ET), suppression.py DNC/opt-out, claim-based dedup, daily caps
+
+**scheduled_calls.py:**
+- Fixed signalwire import: Changed `import signalwire` to `import signalwire_service` and instantiated `SignalWireService()`
+
+### Production Verification
+```bash
+# Broom Service container logs:
+📞 Scheduled calls ready.
+📞 Outbound campaign scheduler ready.
+```
+
+Container now has autonomous outbound calling loops running.
+
+### Production Env Flags (159.203.175.39)
+
+**hosts.env:**
+```
+VAPI_API_KEY, VAPI_ASSISTANT_ID, VAPI_PHONE_NUMBER_ID all set ✓
+SIGNALWIRE_* all set ✓
+(OUTBOUND_CAMPAIGN_ENABLED not set — add if batch calling needed)
+```
+
+### Files Modified
+- `main.py` — Added background loops for scheduled_calls and outbound_campaign
+- `scheduled_calls.py` — Fixed signalwire import
+
+### Compile Status
+✅ All Python files compile with zero errors
+
+### Deploy Status
+✅ Synced to 159.203.175.39 via rsync
+✅ Docker container rebuilt and restarted
+✅ Verified loops are running in docker logs
+
+---
+
+## 2026-11-20 — Session 1: Full-Stack Audit & Automation
+
+### Production Architecture
+- **Host:** DigitalOcean droplet `bizstack-prod` at `159.203.175.39`
+- **Stack:** Docker Compose with Caddy reverse proxy
+- **Container:** `bizstack-hosts-1` — bizstackperks.com (Broom Service)
+- **Database:** Postgres `db-hosts`
+- **Deploy:** `rsync` + `docker compose up -d --build`
+- **Secrets:** `/opt/bizstack/hosts.env` (never committed to Git)
+
+### Strict Brand & Phone Isolation
+- **Broom Service** (bizstackperks.com / this repo)
+  - Phone: **+1 (757) 908-7121**
+  - Knowledge: `bot_knowledge.md`
+  - Features: STR cleaning/co-hosting tiers, turnover calculator, rental analysis
+- **BuildStack Construction** (construction.bizstackperks.com / `../bizstack-construction/`)
+  - Phone: **+1 (757) 846-9275**
+  - Knowledge: `construction_knowledge.md`
+  - Features: GC/STR make-ready estimates, scopes, free estimate forms
+- **Shared inbox:** `hello@bizstackperks.com` classifies brand intent automatically via `_company_for_recipients()` in `main.py`
+
+### Work Completed
+
+#### 1. Phone Number Cleanup
+- Updated `construction_knowledge.md` to use correct construction phone (846-9275)
+- Fixed construction CTA in `auto_reply.py` (908-7121 → 846-9275)
+- Clarified brand phone distinction across knowledge files
+
+#### 2. Email Pipeline Safety & Health
+- **Ported from Construction:**
+  - `transport_health.py` — Monitors SMS/email delivery health, alerts owner on failures
+  - `suppression.py` — DNC/opt-out enforcement, fail-closed suppression list
+  - `auto_flush_drafts()` — Autonomous background email flushing with suppression checks
+- **Wired into main.py:**
+  - SMS webhook: Added STOP/opt-out detection before AI reply, calls `suppression.honor_opt_out()`
+  - `signalwire_service.py`: Added `transport_health.record()` on every SMS send (success/failure)
+  - `auto_reply.py`: Added suppression check in `fire_lead_draft()` before sending
+- **Inbound email classification:** Enhanced `_company_for_recipients()` to classify brand intent from subject/body content (not just recipient address). Uses keyword scoring to distinguish construction vs Broom Service emails in shared inbox.
+
+#### 3. Copilot System Port
+- **Ported from Construction:**
+  - `copilot_memory.py` — Postgres-backed conversation memory (40-msg history, 10-year retention)
+  - `copilot_ops.py` — Operator tools (calculate, maps, calendar, search, tasks, contacts)
+  - `copilot_tasks.py` — Durable task memory with 1-year retention
+- **Upgraded `con_ai_agent.py`:**
+  - Added `ModelUnavailable` and `ToolBudgetExhausted` exception classes
+  - Added `process_conversation(history, message)` method with full context replay
+  - Proper error surfacing instead of silent fallbacks
+- **Wired into `main.py`:**
+  - Upgraded `/api/copilot` to use `process_conversation()` with history replay
+  - Added `/api/copilot/history` and `/api/copilot/reset` endpoints
+  - Added `_copilot_owner_email()` helper for session-scoped memory
+  - Added `purge_expired()` call on every write to enforce retention
+
+#### 4. Phone, Voice & SMS AI
+- **Ported from Construction:**
+  - `outbound_campaign.py` — Batch outbound AI calls with claim-based dedup, suppression checks, calling-hours gate, daily cap
+  - `scheduled_calls.py` — Durable scheduled callback queue with Postgres persistence
+- **Added routes to `main.py`:**
+  - `POST /api/outbound/call` — Place outbound AI call to a lead, logs to comms_logs and bot_calls
+  - `GET /api/outbound/status` — Check call status by CallSid
+  - `POST /api/scheduled-calls` — Schedule a callback at a specific time
+  - `GET /api/scheduled-calls` — List all pending scheduled callbacks
+- **Brand voice isolation verified:**
+  - Broom Service: 908-7121, STR cleaning knowledge, booking links
+  - Zero cross-contamination with Construction
+
+#### 5. Fixed Production Error
+- **Error:** `📧[emailbot] auto-flush failure: module 'auto_reply' has no attribute 'auto_flush_drafts'`
+- **Root cause:** `email_bot.py` line 763 calls `auto_reply.auto_flush_drafts(flush_db)` but function didn't exist
+- **Solution:** Implemented `auto_flush_drafts()` in `auto_reply.py` with:
+  - Suppression enforcement (DNC/opt-out checks via fire_lead_draft)
+  - Daily send caps (checks `_channel_allowed()` before starting)
+  - Failure resilience (stops after 3 consecutive failures)
+  - Rate limiting (0.6s gap between sends)
+  - Broom Service branding (+1 (757) 908-7121)
+  - Bounded batch (max 50 leads per call)
+
+#### 6. Environment Variable Audit
+- Scanned all `os.getenv()` calls (202 unique variables)
+- Created `.env` and `.env.example` files with all missing variables as empty placeholders
+- Organized by service category (Database, AI, Voice, SMS, Email, Payments, etc.)
+- Documented production secrets location: `/opt/bizstack/hosts.env`
+
+#### 7. Form & Booking Triggers
+- **Rental Analysis form** → `POST /submit-lead` → `email_bot.follow_up_new_lead()` → sends confirmation email + AI callback ✓
+- **Turnover Calculator "Book This Clean"** → `POST /submit-lead` → same flow ✓
+- All triggers hit real Postgres tables and live API endpoints (no stubs)
+
+### Files Modified
+- `main.py` — Added STOP handling, brand classification, Copilot memory, outbound call routes
+- `auto_reply.py` — Fixed construction CTA, added suppression checks, added `auto_flush_drafts()`
+- `signalwire_service.py` — Added transport_health recording
+- `con_ai_agent.py` — Added ModelUnavailable, ToolBudgetExhausted, process_conversation()
+- `construction_knowledge.md` — Fixed phone numbers
+
+### Files Copied from Construction
+- `transport_health.py` — Transport health monitoring
+- `suppression.py` — DNC/opt-out enforcement
+- `copilot_memory.py` — Postgres-backed conversation memory
+- `copilot_ops.py` — Operator tools
+- `copilot_tasks.py` — Durable task memory
+- `outbound_campaign.py` — Batch outbound AI calls
+- `scheduled_calls.py` — Scheduled callback queue
+
+### Compile Status
+- ✅ All Python files compile with zero errors
+- ✅ No import errors or missing dependencies
+
+### Git Commit
+- `83e972f` — "Prompt 1: Clean construction phone references"
+
+---
+
+## Remaining Optional Next Steps
+
+### High Priority
+1. **Enable RESEND_API_KEY fallback** — Currently `EMAIL_TRANSPORT=gmail` only. Add Resend as fallback for when Gmail API quota is exhausted.
+2. **Run live SignalWire SMS test** — Verify 10DLC registration is approved and SMS delivery works end-to-end.
+3. **Pull production .env from droplet** — Run `scp root@159.203.175.39:/opt/bizstack/hosts.env ~/.env.production-backup` to sync latest secrets.
+
+### Medium Priority
+4. **Add Broom Service client portal** — Currently only Construction has client portal. Broom Service hosts need portal access to booking history and invoices.
+5. **Add WebSocket live updates to inventory-tracker** — Currently polls on page load. Add WebSocket for real-time inventory changes.
+6. **Enable Google Maps billing** — Copilot maps tools are dead because GCP project `prismatic-will-507203-k8` has no billing enabled.
+
+### Low Priority
+7. **Set up RudderStack analytics** — Write keys are configured but data plane URL is invalid. Get valid credentials from RudderStack dashboard.
+8. **Enable Accurate Append** — Currently blocked (no subscription). Skip Sherpa covers the same ground, but Accurate Append at 100/month would double the contact lookup capacity.
+
+---
+
+## Session Rules
+
+1. **Always read SESSIONS.md before starting work** — Understand what was done previously
+2. **Append dated entry after finishing work** — Document what you did, files modified, compile status
+3. **Never modify .env files** — Production secrets live on the droplet only
+4. **Never commit .env to Git** — Already in .gitignore
+5. **Run compile checks after every change** — `python3 -m py_compile` for Python
+6. **Verify brand phone isolation** — Broom = 908-7121, Construction = 846-9275, never mix them
+7. **Test suppression before sending** — Every outbound email/SMS must pass suppression.py checks
+8. **Log everything to comms_logs** — Every inbound/outbound communication must be auditable

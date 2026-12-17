@@ -48,7 +48,7 @@ The app uses one database with company-tagged rows. A host dispatcher routes con
 - **Projects & backlog** — `/projects`, `/backlog` with assign/unassign
 - **Crew portal** — `/crew` login, `/crew/dashboard`, clock in/out, job photos, hours
 - **Payroll** — `/payroll`, timesheet approve/reject, run/finalize, direct deposit
-- **SBA microloan outreach** (`loan_outreach.py`) — Day 1/3/7/14 email cadence + AI-driven replies; inbound mail poller
+- **SBA microloan outreach** (`loan_outreach.py`) — Day 1/3/7/14 email cadence + AI-assisted inbound lender replies; package/document requests are staged for admin review at `/loan-outreach` and are never sent automatically
 
 ## Shared services
 

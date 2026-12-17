@@ -97,6 +97,16 @@ def _parse_inbound(raw: bytes) -> tuple:
 def _should_skip(sender: str, subject: str) -> bool:
     if not IMAP_USER or sender == IMAP_USER.lower():
         return True
+    try:
+        import auto_reply
+        if auto_reply.is_no_reply(sender):
+            # Thumbtack's do-not-reply@pro.thumbtack.com (and every other
+            # system notification address) must never get an AI reply. The
+            # lead autopilot extracts any real Reply-To/body address through
+            # the ingest endpoint instead.
+            return True
+    except Exception:
+        pass
     if "@" in sender:
         domain = sender.split("@")[1].lower()
         if domain in OUTREACH_DOMAINS:
@@ -228,11 +238,18 @@ def _send_email(to: str, subject: str, body: str) -> bool:
         print("📧[emailbot] SMTP not configured — cannot send")
         return False
     try:
-        asyncio.run(documents_service.send_email(cfg, to, subject, body))
-        return True
+        delivered = asyncio.run(documents_service.send_email(cfg, to, subject, body))
     except Exception as e:
         print(f"📧[emailbot] send failure to {to}: {e}")
         return False
+    if delivered is not True:
+        # send_email reports quota exhaustion / dead tokens / no transport by
+        # returning False instead of raising. Treating that as success logs an
+        # outbound message that never left and marks it processed, so the
+        # customer is never retried and never hears from us.
+        print(f"📧[emailbot] not delivered to {to} (transport returned {delivered!r})")
+        return False
+    return True
 
 
 def _mark_seen(M, num) -> None:
@@ -480,28 +497,93 @@ def _poll_gmail_inbound() -> list:
 
 
 def _poll_inbox() -> list:
+    """Poll IMAP for new mail using a UID watermark.
+
+    The old query filtered on unread mail, which silently skipped every message
+    the owner had already read in webmail or on a phone. Thumbtack lead alerts
+    are read constantly, so they were never ingested -- the feed looked dead
+    while the mailbox was full of leads. A UID watermark is independent of read
+    state and survives restarts.
+    """
     results = []
     if not IMAP_USER:
         print("📧[emailbot] no SMTP/IMAP user configured — email bot disabled")
         return results
+    db = None
     try:
+        db = psycopg.connect(os.environ["DATABASE_URL"])
+        with db.cursor() as cur:
+            cur.execute(
+                "CREATE TABLE IF NOT EXISTS email_poll_state ("
+                " mailbox TEXT PRIMARY KEY, last_uid BIGINT NOT NULL DEFAULT 0,"
+                " updated_at TIMESTAMP WITH TIME ZONE DEFAULT NOW());"
+            )
+            db.commit()
+
         M = imaplib.IMAP4_SSL(IMAP_HOST, IMAP_PORT)
         M.login(IMAP_USER, IMAP_PASS)
         M.select("INBOX")
-        typ, data = M.search(None, "UNSEEN")
-        ids = data[0].split() if data and data[0] else []
-        for num in ids:
-            typ, msg_data = M.fetch(num, "(RFC822)")
+
+        with db.cursor() as cur:
+            cur.execute("SELECT last_uid FROM email_poll_state WHERE mailbox = %s;", (IMAP_USER,))
+            row = cur.fetchone()
+        last_uid = int(row[0]) if row else 0
+
+        if last_uid == 0:
+            # First run: seed at the newest UID. Replaying the backlog would
+            # fire auto-replies at weeks-old leads, so start from now.
+            typ, data = M.uid("search", None, "ALL")
+            all_uids = [int(u) for u in (data[0].split() if data and data[0] else [])]
+            last_uid = max(all_uids) if all_uids else 0
+            with db.cursor() as cur:
+                cur.execute(
+                    "INSERT INTO email_poll_state (mailbox, last_uid, updated_at) "
+                    "VALUES (%s, %s, NOW()) ON CONFLICT (mailbox) DO UPDATE SET "
+                    "last_uid = EXCLUDED.last_uid, updated_at = NOW();",
+                    (IMAP_USER, last_uid),
+                )
+            db.commit()
+            M.logout()
+            print(f"📧[emailbot] imap watermark seeded at uid {last_uid}", flush=True)
+            return results
+
+        typ, data = M.uid("search", None, f"UID {last_uid + 1}:*")
+        uids = [int(u) for u in (data[0].split() if data and data[0] else [])]
+        uids = sorted(u for u in uids if u > last_uid)
+
+        highest = last_uid
+        for uid in uids:
+            typ, msg_data = M.uid("fetch", str(uid), "(RFC822)")
             if typ != "OK" or not msg_data or not msg_data[0]:
                 continue
             raw = msg_data[0][1] if isinstance(msg_data[0][1], bytes) else bytes(msg_data[0][1])
             res = _process_message(raw)
             results.append(res)
-            if res["status"] in ("unparseable",):
-                _mark_seen(M, num)
+            try:
+                import thumbtack_autosend
+                thumbtack_autosend.queue_from_raw(db, raw)
+            except Exception as exc:  # noqa: BLE001 - never break the poll
+                print(f"📧[emailbot] thumbtack queue failure: {exc}", flush=True)
+            highest = max(highest, uid)
+
+        if highest > last_uid:
+            with db.cursor() as cur:
+                cur.execute(
+                    "INSERT INTO email_poll_state (mailbox, last_uid, updated_at) "
+                    "VALUES (%s, %s, NOW()) ON CONFLICT (mailbox) DO UPDATE SET "
+                    "last_uid = EXCLUDED.last_uid, updated_at = NOW();",
+                    (IMAP_USER, highest),
+                )
+            db.commit()
         M.logout()
     except Exception as e:
         print(f"📧[emailbot] inbox poll failure: {e}")
+    finally:
+        if db is not None:
+            try:
+                db.close()
+            except Exception:
+                pass
     return results
 
 
@@ -743,6 +825,30 @@ def _worker_loop() -> None:
             for r in results:
                 if r["status"] != "skipped":
                     print(f"📧[emailbot] {r['status']} -> {r['sender']}")
+            try:
+                import thumbtack_autosend
+                tt_db = psycopg.connect(os.environ["DATABASE_URL"])
+                try:
+                    tt = thumbtack_autosend.drain(tt_db, limit=2)
+                    if tt.get("processed"):
+                        print(f"🧾[thumbtack] {tt['processed']} processed, "
+                              f"live={tt['live']}", flush=True)
+                finally:
+                    tt_db.close()
+            except Exception as exc:  # noqa: BLE001
+                print(f"🧾[thumbtack] worker failure: {exc}", flush=True)
+            try:
+                import reminders
+                rem_db = psycopg.connect(os.environ["DATABASE_URL"])
+                try:
+                    rem = reminders.drain(rem_db, limit=5)
+                    if rem.get("due"):
+                        print(f"⏰[reminders] due={rem['due']} sent={rem['sent']} "
+                              f"blocked={rem['blocked']} failed={rem['failed']}", flush=True)
+                finally:
+                    rem_db.close()
+            except Exception as exc:  # noqa: BLE001
+                print(f"⏰[reminders] failure: {exc}", flush=True)
             sent = email_outstanding_leads()
             if sent:
                 print(f"📧[emailbot] lead sweep emailed {sent} new leads", flush=True)
@@ -778,6 +884,44 @@ def _google_connected() -> bool:
         return False
 
 
+def _flag_off(name: str) -> bool:
+    """True only when the flag is explicitly falsy.
+
+    Unset is not false: an absent env var may be supplied by the deployment
+    platform or defaulted elsewhere, and warning on it would be noise.
+    """
+    return (os.getenv(name, "") or "").strip().lower() in (
+        "0", "false", "no", "off", "disabled")
+
+
+def _flag_on(name: str) -> bool:
+    return (os.getenv(name, "") or "").strip().lower() in (
+        "1", "true", "yes", "on")
+
+
+def startup_warnings() -> list:
+    """Print a loud line when email automation is disabled.
+
+    These flags used to sit in production env with no signal in the logs, so
+    "no emails are going out" looked like a transport failure. Emit one
+    `[startup-warning]` per disabled switch at boot. Returns the messages so a
+    test can assert them without scraping stdout.
+    """
+    warnings = []
+    if _flag_off("BOT_AUTO_SEND_EMAIL"):
+        warnings.append("BOT_AUTO_SEND_EMAIL is false — automated email is disabled")
+    if _flag_off("LEAD_SOURCE_AUTO_EMAIL"):
+        warnings.append("LEAD_SOURCE_AUTO_EMAIL is 0 — new-source email outreach is disabled")
+    if not _flag_on("LEAD_AUTO_SEND"):
+        # This is the switch auto_reply._review_mode actually reads: when it is
+        # not on, drafts are staged for the owner and nothing is sent.
+        warnings.append("LEAD_AUTO_SEND is not 1 — auto-reply is in review mode "
+                        "(drafts staged, not sent)")
+    for message in warnings:
+        print(f"[startup-warning] {message}", flush=True)
+    return warnings
+
+
 def start_email_bot() -> None:
     global _started
     if _started:
@@ -786,6 +930,9 @@ def start_email_bot() -> None:
         if _started:
             return
         _started = True
+    # Loud at boot, before any early-return: a disabled automation flag in the
+    # env must be visible in the container logs, not silent.
+    startup_warnings()
     # Mail is on Google now, so a connected Google account is a valid reason to
     # run. The old check required a Zoho IMAP user, and that account is disabled
     # ("You are yet to enable IMAP"), which meant the whole worker loop — and

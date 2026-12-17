@@ -1,0 +1,54 @@
+# Railway-specific upload exclusions, used by `railway up` alongside .gitignore.
+# .dockerignore still governs what COPY . . puts in the image. Both are needed:
+#   .gitignore / .railwayignore -> what gets uploaded off this machine
+#   .dockerignore              -> what lands in the image
+# An untracked file is NOT protected from upload, only from the image.
+
+# virtualenvs — 258M, and a different Python than the image
+venv/
+.venv/
+myenv/
+
+# vendored SDK checkout, already in requirements.txt
+signalwire-python/
+
+# second copy of the app that lives in this tree
+bizstack-construction/
+
+__pycache__/
+*.py[cod]
+*.pyo
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+.DS_Store
+*.log
+uploads/
+
+# Netlify edge functions are not served by this service, but netlify/database/migrations
+# must stay: drizzle.config.ts writes to ./netlify/database/migrations, and excluding it
+# would leave that path dangling for anyone running drizzle-kit.
+netlify/functions/
+
+# agent harness state
+.opencode/
+.opencode.json
+skills-lock.json
+
+# credential files must never leave this machine
+.env
+.env.*
+!.env.example
+calendar-sa.json
+*-sa.json
+*service-account*.json
+*-key.json
+sa-*.json
+token.json
+credentials.json
+
+# handoff notes that carry credentials in plaintext
+HANDOFF*.md
+SESSION_HANDOFF.md
+GOOGLE_SETUP_CHECKLIST.md

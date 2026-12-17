@@ -7,12 +7,12 @@
     <div class="w-full px-4 sm:px-6 lg:px-10 xl:px-14">
         <div class="flex items-center justify-between h-16 gap-2">
             <a href="/" class="flex items-center gap-2.5 group shrink-0">
-                <span class="flex h-9 w-9 items-center justify-center rounded-xl bg-gradient-to-br from-indigo-500 to-violet-600 text-lg shadow-md shadow-indigo-500/30 ring-1 ring-white/40 transition-transform duration-200 group-hover:scale-105">⚡</span>
+                <span class="flex h-9 w-9 items-center justify-center rounded-xl bg-gradient-to-br from-indigo-500 to-blue-600 text-lg shadow-md shadow-indigo-500/30 ring-1 ring-white/40 transition-transform duration-200 group-hover:scale-105">⚡</span>
                 <span class="leading-tight min-w-0">
-                    <span class="block whitespace-nowrap text-[15px] leading-none font-extrabold tracking-tight text-white">Broom&nbsp;<span class="bg-gradient-to-r from-indigo-400 to-violet-400 bg-clip-text text-transparent">Service</span></span>
+                    <span class="block whitespace-nowrap text-[15px] leading-none font-extrabold tracking-tight text-white">Broom&nbsp;<span class="bg-gradient-to-r from-indigo-400 to-blue-400 bg-clip-text text-transparent">Service</span></span>
                     <span class="hidden sm:block text-[10px] font-semibold uppercase tracking-widest text-slate-400">Short-term rental ops</span>
                 </span>
-                <span class="ml-0.5 hidden md:inline-flex px-2 py-0.5 text-[10px] font-bold bg-gradient-to-r from-indigo-600 to-violet-600 text-white rounded-full shadow-sm">STR Ops</span>
+                <span class="ml-0.5 hidden md:inline-flex px-2 py-0.5 text-[10px] font-bold bg-gradient-to-r from-indigo-600 to-blue-600 text-white rounded-full shadow-sm">STR Ops</span>
             </a>
 
             <nav class="hidden lg:flex items-center gap-0.5 flex-1 min-w-0 justify-center">
@@ -58,7 +58,6 @@
                         <a href="/copilot" class="nav-dropdown-item {{ act('/copilot') }}">Copilot</a>
                         <a href="/training" class="nav-dropdown-item {{ act('/training') }}">Training</a>
                         <a href="/access" class="nav-dropdown-item {{ act('/access') }}">Access</a>
-                        <a href="/radar" class="nav-dropdown-item {{ act('/radar') }}">Lead Radar</a>
                         <a href="/acquisition" class="nav-dropdown-item {{ act('/acquisition') }}">Acquisition</a>
                         <a href="/appearance" class="nav-dropdown-item {{ act('/appearance') }}">Appearance &amp; Promos</a>
                         <a href="/settings" class="nav-dropdown-item {{ act('/settings') }}">Settings</a>
@@ -110,25 +109,25 @@
                     </div>
                 </div>
                 <span class="flex items-center gap-2 px-3 py-1.5 rounded-xl bg-white/10 border border-white/10 text-sm font-semibold text-slate-200 max-w-[200px] truncate shadow-sm" title="{{ user.email if user else current_actor(request).email }}">
-                    <span class="w-6 h-6 rounded-full bg-gradient-to-br from-indigo-500 to-violet-600 text-white text-xs flex items-center justify-center shrink-0">{{ (user.email if user else current_actor(request).email)[0] | upper }}</span>
+                    <span class="w-6 h-6 rounded-full bg-gradient-to-br from-indigo-500 to-blue-600 text-white text-xs flex items-center justify-center shrink-0">{{ (user.email if user else current_actor(request).email)[0] | upper }}</span>
                     <span class="truncate">{{ user.email if user else current_actor(request).email }}</span>
                 </span>
-                <a href="/api/auth/logout" class="inline-flex items-center justify-center px-4 py-2 text-sm font-semibold text-white bg-gradient-to-r from-indigo-600 to-violet-600 hover:from-indigo-700 hover:to-violet-700 rounded-xl transition-all shadow-md shadow-indigo-500/20 whitespace-nowrap">
+                <a href="/api/auth/logout" class="inline-flex items-center justify-center px-4 py-2 text-sm font-semibold text-white bg-indigo-600 hover:bg-indigo-500 rounded-xl transition-all shadow-md shadow-indigo-500/20 whitespace-nowrap">
                     Log Out
                 </a>
                 {% elif actor_role == 'host' or host %}
                 <span class="text-sm font-medium text-slate-300">{{ host.name if host else current_actor(request).name }}</span>
-                <a href="/api/auth/logout" class="inline-flex items-center justify-center px-4 py-2 text-sm font-semibold text-white bg-gradient-to-r from-emerald-600 to-teal-600 hover:from-emerald-700 hover:to-teal-700 rounded-xl transition-all shadow-md shadow-emerald-500/20 whitespace-nowrap">
+                <a href="/api/auth/logout" class="inline-flex items-center justify-center px-4 py-2 text-sm font-semibold text-white bg-emerald-600 hover:bg-emerald-500 rounded-xl transition-all shadow-md shadow-emerald-500/20 whitespace-nowrap">
                     Log Out
                 </a>
                 {% elif actor_role == 'worker' %}
                 <span class="text-sm font-medium text-slate-300">{{ current_actor(request).name }}</span>
-                <a href="/api/auth/logout" class="inline-flex items-center justify-center px-4 py-2 text-sm font-semibold text-white bg-gradient-to-r from-indigo-600 to-violet-600 hover:from-indigo-700 hover:to-violet-700 rounded-xl transition-all shadow-md shadow-indigo-500/20 whitespace-nowrap">
+                <a href="/api/auth/logout" class="inline-flex items-center justify-center px-4 py-2 text-sm font-semibold text-white bg-indigo-600 hover:bg-indigo-500 rounded-xl transition-all shadow-md shadow-indigo-500/20 whitespace-nowrap">
                     Log Out
                 </a>
                 {% else %}
-                <a href="/host-login" class="text-sm font-semibold text-slate-300 hover:text-indigo-300 transition-colors">Host Portal</a>
-                <a href="/#analysis-form" class="inline-flex items-center justify-center px-4 py-2 text-sm font-semibold text-white bg-gradient-to-r from-indigo-600 to-violet-600 hover:from-indigo-700 hover:to-violet-700 rounded-xl transition-all shadow-md shadow-indigo-500/20">
+                <a href="/host-login" class="text-sm font-semibold text-slate-300 hover:text-white transition-colors">Host Portal</a>
+                <a href="/#analysis-form" class="inline-flex items-center justify-center px-4 py-2 text-sm font-semibold text-white bg-indigo-600 hover:bg-indigo-500 rounded-xl transition-all shadow-md shadow-indigo-500/20">
                     Start Checkout
                 </a>
                 {% endif %}
@@ -180,7 +179,7 @@
             <a href="/settings" class="mobile-link {{ act('/settings') }}">Settings</a>
         </div>
         <div class="mt-4 pt-4 border-t border-white/10 flex flex-col gap-3">
-            <a href="/api/auth/logout" class="text-center px-4 py-3 text-sm font-semibold text-white bg-gradient-to-r from-indigo-600 to-violet-600 rounded-xl shadow-md shadow-indigo-500/20">Log Out</a>
+            <a href="/api/auth/logout" class="text-center px-4 py-3 text-sm font-semibold text-white bg-indigo-600 hover:bg-indigo-500 rounded-xl shadow-md shadow-indigo-500/20">Log Out</a>
         </div>
         {% elif actor_role == 'host' or host %}
         <p class="mobile-section-label">Menu</p>
@@ -192,7 +191,7 @@
             <a href="/host-login" class="mobile-link {{ act('/host-login') }}">Help</a>
         </div>
         <div class="mt-4 pt-4 border-t border-white/10 flex flex-col gap-3">
-            <a href="/api/auth/logout" class="text-center px-4 py-3 text-sm font-semibold text-white bg-gradient-to-r from-emerald-600 to-teal-600 rounded-xl shadow-md shadow-emerald-500/20">Log Out</a>
+            <a href="/api/auth/logout" class="text-center px-4 py-3 text-sm font-semibold text-white bg-emerald-600 hover:bg-emerald-500 rounded-xl shadow-md shadow-emerald-500/20">Log Out</a>
         </div>
         {% elif actor_role == 'worker' %}
         <p class="mobile-section-label">Menu</p>
@@ -213,7 +212,7 @@
             <a href="/app" class="mobile-link {{ act('/app') }}">Install App</a>
         </div>
         <div class="mt-4 pt-4 border-t border-white/10 flex flex-col gap-3">
-            <a href="/api/auth/logout" class="text-center px-4 py-3 text-sm font-semibold text-white bg-gradient-to-r from-indigo-600 to-violet-600 rounded-xl shadow-md shadow-indigo-500/20">Log Out</a>
+            <a href="/api/auth/logout" class="text-center px-4 py-3 text-sm font-semibold text-white bg-indigo-600 hover:bg-indigo-500 rounded-xl shadow-md shadow-indigo-500/20">Log Out</a>
         </div>
         {% else %}
         <p class="mobile-section-label">Menu</p>
@@ -225,8 +224,8 @@
             <a href="/finance" class="mobile-link {{ act('/finance') }}">Financing</a>
         </div>
         <div class="mt-4 pt-4 border-t border-white/10 flex flex-col gap-3">
-            <a href="/host-login" class="text-center text-sm font-semibold text-slate-300 hover:text-indigo-300">Host Portal</a>
-            <a href="/#analysis-form" class="text-center px-4 py-3 text-sm font-semibold text-white bg-gradient-to-r from-indigo-600 to-violet-600 rounded-xl shadow-md shadow-indigo-500/20">Start Checkout</a>
+            <a href="/host-login" class="text-center text-sm font-semibold text-slate-300 hover:text-white">Host Portal</a>
+            <a href="/#analysis-form" class="text-center px-4 py-3 text-sm font-semibold text-white bg-indigo-600 hover:bg-indigo-500 rounded-xl shadow-md shadow-indigo-500/20">Start Checkout</a>
         </div>
         {% endif %}
     </div>

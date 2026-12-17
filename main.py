@@ -1,5 +1,6 @@
 import os
 import json
+import base64
 import math
 import uuid
 import secrets
@@ -19,7 +20,7 @@ import time
 from contextvars import ContextVar
 import psycopg
 from psycopg.rows import dict_row
-from fastapi import FastAPI, Request, Form, Response, Depends, HTTPException, status, File, UploadFile, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, Request, Form, Response, Depends, HTTPException, status, File, UploadFile, WebSocket, WebSocketDisconnect, BackgroundTasks
 from fastapi.responses import HTMLResponse, RedirectResponse, JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
@@ -36,6 +37,7 @@ import stripe
 import site_theme
 from signalwire_service import SignalWireService
 import vapi_service
+import thumbback
 import channel_sync
 import legal_forms
 import documents_service
@@ -46,6 +48,8 @@ import resimply_service
 import training_service
 import enrichment
 import auto_reply
+import copilot_ops
+import broom_job_documents
 import materials_service
 import estimating_service
 import vision_quote
@@ -61,6 +65,48 @@ db_url = os.getenv("DATABASE_URL", "postgresql://shaun:secret@localhost:5432/biz
 # text unattributable to a number.
 OUTBOUND_SMS_TO = os.getenv("SIGNALWIRE_PHONE", "") or "system"
 templates = Jinja2Templates(directory="templates")
+
+# Jinja2 filter to convert UTC timestamps to Eastern Time with clean formatting
+def format_eastern(dt, fmt="%b %-d, %Y • %-I:%M %p EST"):
+    """Convert a datetime (UTC or aware) to Eastern Time and format it."""
+    if dt is None:
+        return ""
+    try:
+        from datetime import datetime, timezone
+        from zoneinfo import ZoneInfo
+        
+        # If dt is a string, parse it
+        if isinstance(dt, str):
+            # Handle ISO format with timezone
+            if '+' in dt or 'Z' in dt:
+                dt = dt.replace('Z', '+00:00')
+                try:
+                    dt = datetime.fromisoformat(dt)
+                except:
+                    return dt
+            else:
+                try:
+                    dt = datetime.fromisoformat(str(dt))
+                except:
+                    return str(dt)
+        
+        # If dt is naive (no timezone), assume UTC
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        
+        # Convert to Eastern Time
+        eastern = ZoneInfo("America/New_York")
+        dt_eastern = dt.astimezone(eastern)
+        
+        # Format with clean human-readable format
+        return dt_eastern.strftime(fmt)
+    except Exception as e:
+        # Fallback: return as-is if conversion fails
+        return str(dt) if dt else ""
+
+# Register the filter with Jinja2
+templates.env.filters["format_eastern"] = format_eastern
+
 stripe_svc = StripeService()
 signalwire = SignalWireService()
 vapi = vapi_service.VapiService()
@@ -273,61 +319,6 @@ def build_tool_handlers(db, stripe_svc):
             customer_id = cur.fetchone()["id"]
             db.commit()
         return {"ok": True, "customer_id": customer_id}
-
-    def register_construction_lead(name: str, phone: str, project_type: str = "", address: str = "", budget: str = "", timeline: str = "", notes: str = ""):
-        with db.cursor() as cur:
-            cur.execute(
-                "INSERT INTO leads (name, phone, email, project_type, address, budget, timeline, description, source, status, company, deposit_status) "
-                "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, 'ai-assistant', 'new', 'construction', 'none') RETURNING id;",
-                (name, phone, "", project_type, address, budget, timeline, notes),
-            )
-            lead_id = cur.fetchone()["id"]
-            db.commit()
-        return {"ok": True, "lead_id": lead_id, "name": name}
-
-    def estimate_materials(project_type="", sqft=0, include=None, live=False):
-        svc = materials_service.BusinessMaterialsService()
-        try:
-            result = svc.estimate_materials(project_type=project_type, sqft=sqft, include=include, live=bool(live))
-            return {"ok": True, "estimate": result}
-        except Exception as e:
-            return {"ok": False, "error": str(e)}
-
-    def get_material_price(sku):
-        svc = materials_service.BusinessMaterialsService()
-        try:
-            cents = svc.get_price(sku)
-        except Exception as e:
-            return {"ok": False, "sku": sku, "error": str(e)}
-        if cents is None or cents <= 0:
-            return {"ok": False, "sku": sku, "error": "Sku not found in price book."}
-        return {"ok": True, "sku": sku, "price_cents": int(cents), "price_dollars": round(cents / 100, 2)}
-
-    def search_materials(category="", brand="", query="", store="", limit=8):
-        svc = materials_service.BusinessMaterialsService()
-        try:
-            return svc.search_materials(category=category, brand=brand, query=query, store=store, limit=limit)
-        except Exception as e:
-            return {"ok": False, "error": str(e)}
-
-    def create_deposit_link(lead_id):
-        with db.cursor() as cur:
-            cur.execute("SELECT * FROM leads WHERE id = %s;", (lead_id,))
-            lead = cur.fetchone()
-        if not lead:
-            return {"ok": False, "error": "Lead not found."}
-        try:
-            url = stripe_svc.create_deposit_session(
-                lead_id=lead["id"],
-                customer_name=lead["name"],
-                customer_email=lead.get("email") or "",
-                project_type=lead.get("project_type") or "",
-                amount_cents=lead.get("deposit_cents") or 0,
-                base_url="https://construction.bizstackperks.com",
-            )
-            return {"ok": True, "url": url, "lead_id": lead["id"]}
-        except Exception as e:
-            return {"ok": False, "error": str(e)}
 
     def get_business_summary():
         with db.cursor() as cur:
@@ -571,10 +562,33 @@ def build_tool_handlers(db, stripe_svc):
             return {"ok": False, "error": "SMTP email is not configured."}
         try:
             import asyncio
-            asyncio.run(documents_service.send_email(cfg, to, subject, body))
-            return {"ok": True, "to": to, "subject": subject}
+            delivered = asyncio.run(documents_service.send_email(cfg, to, subject, body))
         except Exception as e:
             return {"ok": False, "error": f"Email send failed: {e}"}
+        if delivered is not True:
+            # send_email signals quota exhaustion, a dead token or a missing
+            # transport by returning False. Claiming success here would log an
+            # outbound message that never left the building.
+            return {"ok": False, "error": "send failed"}
+        try:
+            with db.cursor() as cur:
+                cur.execute(
+                    "SELECT id FROM leads WHERE LOWER(email) = LOWER(%s) ORDER BY created_at DESC LIMIT 1;",
+                    (to,),
+                )
+                row = cur.fetchone()
+                lead_id = row["id"] if row else None
+                cur.execute(
+                    "INSERT INTO comms_logs (direction, channel, sender, recipient, message_body, lead_id) "
+                    "VALUES ('outbound', 'email', 'system', %s, %s, %s);",
+                    (to, body, lead_id),
+                )
+                db.commit()
+        except Exception as e:
+            # The mail already left; a bookkeeping failure must not report the
+            # send as failed or the agent will retry and double-send.
+            print(f"⚠️ outbound email log failed: {e}", flush=True)
+        return {"ok": True, "to": to, "subject": subject}
 
     def make_outbound_call(to: str, notes: str = ""):
         digits = "".join(ch for ch in str(to or "") if ch.isdigit())
@@ -733,48 +747,181 @@ def build_tool_handlers(db, stripe_svc):
                 db.rollback()
         return out
 
-    def quote_cleaning(service_type, bedrooms=0, bathrooms=0, sqft=0, frequency=""):
-        """Flat-rate Broom quote for a cleaning, scaled modestly for larger homes."""
-        flat = {
-            "turnover cleaning": (120, 120),
-            "turnover": (120, 120),
-            "deep cleaning": (200, 240),
-            "deep": (200, 240),
-            "linen restock": (50, 50),
-            "inspection": (75, 75),
+    def quote_cleaning(service_type, bedrooms=0, bathrooms=0, sqft=0, frequency="", add_ons=None):
+        """Size-based Broom quote for all 5 cleaning types with add-ons."""
+        if add_ons is None:
+            add_ons = []
+        
+        # Base pricing tables by cleaning type and size
+        pricing = {
+            "standard": {
+                "name": "Standard / Recurring Residential Clean",
+                "sizes": {
+                    (0, 800): 135,      # Studio/1BR
+                    (800, 1600): 175,    # 2BR
+                    (1600, 2200): 225,   # 3BR
+                    (2200, 3000): 285,   # 4BR
+                    (3000, 4000): 350,   # 5BR
+                    (4000, 99999): 425,  # 6+BR (base, custom quote)
+                },
+                "recurring": {"weekly": 0.78, "bi-weekly": 0.85, "monthly": 0.95},
+            },
+            "turnover": {
+                "name": "STR / Airbnb / Vrbo Turnover Clean",
+                "sizes": {
+                    (0, 800): 150,
+                    (800, 1600): 200,
+                    (1600, 2200): 275,
+                    (2200, 3000): 350,
+                    (3000, 4000): 450,
+                    (4000, 99999): 550,
+                },
+                "recurring": {},
+            },
+            "deep": {
+                "name": "Deep Cleaning",
+                "sizes": {
+                    (0, 800): 250,
+                    (800, 1600): 325,
+                    (1600, 2200): 425,
+                    (2200, 3000): 525,
+                    (3000, 4000): 675,
+                    (4000, 99999): 825,
+                },
+                "recurring": {},
+            },
+            "movein": {
+                "name": "Move-In / Move-Out Vacant Clean",
+                "sizes": {
+                    (0, 800): 325,
+                    (800, 1600): 400,
+                    (1600, 2200): 500,
+                    (2200, 3000): 625,
+                    (3000, 4000): 800,
+                    (4000, 99999): 950,
+                },
+                "recurring": {},
+            },
+            "postconstruction": {
+                "name": "Post-Construction / Renovation Clean",
+                "sizes": {
+                    (0, 800): 350,
+                    (800, 1600): 500,
+                    (1600, 2200): 675,
+                    (2200, 3000): 850,
+                    (3000, 4000): 1050,
+                    (4000, 99999): 1250,
+                },
+                "recurring": {},
+            },
+            "inspection": {
+                "name": "Pre/Post-Stay STR Inspection",
+                "sizes": {(0, 99999): 100},
+                "recurring": {},
+            },
+            "linen": {
+                "name": "Off-Site Linen Wash, Fold & Restock",
+                "sizes": {(0, 3000): 75, (3000, 99999): 100},
+                "recurring": {},
+            },
         }
+        
+        # Add-on pricing
+        addon_pricing = {
+            "oven": 45,
+            "refrigerator": 45,
+            "fridge": 45,
+            "windows": 8,  # per window
+            "blinds": 45,
+            "baseboards": 50,
+            "patio": 40,
+            "bbq": 45,
+            "grill": 45,
+            "cabinets": 50,
+            "extra_bathroom": 40,
+            "rush": 75,
+            "pet_hair": 0.20,  # 20% surcharge
+        }
+        
+        # Parse service type
         key = str(service_type or "").strip().lower()
-        low, high = flat.get(key, (None, None))
-        if low is None:
-            # try fuzzy contains
-            for k, (lo, hi) in flat.items():
-                if k in key or key in k:
-                    low, high = lo, hi
-                    break
-        if low is None:
-            return {"ok": False, "error": "I can quote Turnover Cleaning, Deep Cleaning, Linen Restock, or Inspection."}
+        clean_type = None
+        for ctype in ["standard", "turnover", "deep", "movein", "postconstruction", "inspection", "linen"]:
+            if ctype in key or key in ctype:
+                clean_type = ctype
+                break
+        
+        if clean_type is None:
+            return {"ok": False, "error": "Please specify cleaning type: Standard, STR Turnover, Deep Clean, Move-In/Move-Out, Post-Construction, Inspection, or Linen Service."}
+        
+        # Get base price from size
         try:
             s = max(float(sqft or 0), 0)
             b = max(int(bedrooms or 0), 0)
         except (TypeError, ValueError):
             s, b = 0, 0
-        factor = 1.0
-        if s > 3500 or b >= 8:
-            factor = 1.35
-        elif s > 2500 or b >= 6:
-            factor = 1.2
-        def doll(c):
-            return int(round(c * factor / 5) * 5)
-        return {
+        
+        # Determine size tier
+        size_key = s if s > 0 else (b * 500)  # Estimate sqft from bedrooms if not provided
+        base_price = None
+        size_range = None
+        for (min_sqft, max_sqft), price in pricing[clean_type]["sizes"].items():
+            if min_sqft <= size_key < max_sqft:
+                base_price = price
+                size_range = f"{min_sqft}-{max_sqft} sqft"
+                break
+        
+        if base_price is None:
+            # Default to largest tier
+            base_price = list(pricing[clean_type]["sizes"].values())[-1]
+            size_range = "4000+ sqft"
+        
+        # Apply recurring discount if applicable
+        freq = str(frequency or "").strip().lower()
+        discount = 1.0
+        if freq and pricing[clean_type].get("recurring", {}).get(freq):
+            discount = pricing[clean_type]["recurring"][freq]
+        
+        # Calculate add-ons
+        addon_total = 0
+        addon_details = []
+        for addon in add_ons:
+            addon_key = str(addon).strip().lower()
+            if addon_key in addon_pricing:
+                addon_price = addon_pricing[addon_key]
+                if addon_key == "windows":
+                    # Per-window pricing would need window count
+                    addon_price = 65 if b <= 3 else 110
+                elif addon_key == "pet_hair":
+                    addon_price = int(base_price * addon_pricing["pet_hair"])
+                addon_total += addon_price
+                addon_details.append(f"{addon_key}: ${addon_price}")
+        
+        # Final price calculation
+        final_price = int(round((base_price * discount + addon_total) / 5) * 5)  # Round to nearest $5
+        
+        # Build response
+        response = {
             "ok": True,
-            "service_type": service_type or key,
-            "low_est": doll(low),
-            "high_est": doll(high),
+            "service_type": pricing[clean_type]["name"],
+            "base_price": base_price,
             "bedrooms": b,
             "sqft": round(s),
-            "frequency": frequency or "",
-            "note": "Flat rate, funds from the guest, no charge to the host." if factor == 1.0 else "Adjusted for a larger home.",
+            "size_range": size_range,
+            "frequency": frequency or "one-time",
+            "discount_applied": discount < 1.0,
+            "discount_percentage": int((1 - discount) * 100) if discount < 1.0 else 0,
+            "add_ons": addon_details if addon_details else None,
+            "addon_total": addon_total,
+            "final_price": final_price,
+            "note": "Funds from the guest, no charge to the host." if clean_type == "turnover" else "",
         }
+        
+        # Add upsell prompt for non-deep/non-movein cleans
+        if clean_type not in ["deep", "movein", "postconstruction"]:
+            response["upsell_prompt"] = "Would you like to add any extras like inside oven cleaning ($45), inside refrigerator cleaning ($45), interior windows, patio/grill cleaning, or linen restock?"
+        
+        return response
 
     def quote_hosting(package="", avg_nightly=0, nights=0, monthly_rent=0):
         """Co-hosting quote (% of gross) + simple monthly math on the spot."""
@@ -1010,11 +1157,6 @@ def build_tool_handlers(db, stripe_svc):
         "create_booking": create_booking,
         "lookup_bookings": lookup_bookings,
         "register_customer": register_customer,
-        "register_construction_lead": register_construction_lead,
-        "estimate_materials": estimate_materials,
-        "get_material_price": get_material_price,
-        "search_materials": search_materials,
-        "create_deposit_link": create_deposit_link,
         "get_business_summary": get_business_summary,
         "list_upcoming_schedule": list_upcoming_schedule,
         "list_customers": list_customers,
@@ -1050,6 +1192,7 @@ def build_tool_handlers(db, stripe_svc):
         "reorder_report": reorder_report,
         "find_people": find_people,
         "navigation_guide": navigation_guide,
+        **copilot_ops.build_financial_tools(db, "broom"),
     }
 
 @asynccontextmanager
@@ -1107,6 +1250,33 @@ async def lifecycle(app: FastAPI):
                     started_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
                     finished_at TIMESTAMP WITH TIME ZONE
                 );
+                """)
+                cur.execute("""
+                CREATE TABLE IF NOT EXISTS subscriptions (
+                    id SERIAL PRIMARY KEY,
+                    vendor VARCHAR(120) NOT NULL,
+                    account_email VARCHAR(255) NOT NULL DEFAULT '',
+                    product VARCHAR(255) NOT NULL DEFAULT '',
+                    plan_type VARCHAR(40) DEFAULT 'unknown',
+                    amount NUMERIC(12,2),
+                    currency VARCHAR(10) DEFAULT 'USD',
+                    last_charge_date DATE,
+                    renewal_date DATE,
+                    payment_method VARCHAR(60) NOT NULL DEFAULT '',
+                    cancel_url TEXT,
+                    status VARCHAR(30) DEFAULT 'active',
+                    cancel_safety VARCHAR(40) DEFAULT 'UNKNOWN PLAN',
+                    notes TEXT,
+                    source VARCHAR(40) DEFAULT 'ledger',
+                    synced_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
+                    updated_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
+                    UNIQUE (vendor, account_email, product)
+                );
+                """)
+                cur.execute("""
+                CREATE INDEX IF NOT EXISTS idx_subscriptions_renewal
+                ON subscriptions (renewal_date)
+                WHERE renewal_date IS NOT NULL;
                 """)
                 cur.execute("""
                 CREATE TABLE IF NOT EXISTS payments (
@@ -1221,6 +1391,16 @@ async def lifecycle(app: FastAPI):
                     created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
                 );
                 """)
+                # The original table only held a name and a service, so a real
+                # job (address, date, agreed price, origin) had nowhere to go.
+                # Additive and idempotent: existing rows keep NULLs.
+                cur.execute("ALTER TABLE bookings ADD COLUMN IF NOT EXISTS address TEXT;")
+                cur.execute("ALTER TABLE bookings ADD COLUMN IF NOT EXISTS scheduled_for DATE;")
+                cur.execute("ALTER TABLE bookings ADD COLUMN IF NOT EXISTS scheduled_time TIME;")
+                cur.execute("ALTER TABLE bookings ADD COLUMN IF NOT EXISTS price_cents INT;")
+                cur.execute("ALTER TABLE bookings ADD COLUMN IF NOT EXISTS source VARCHAR(40);")
+                cur.execute("ALTER TABLE bookings ADD COLUMN IF NOT EXISTS notes TEXT;")
+                cur.execute("ALTER TABLE bookings ADD COLUMN IF NOT EXISTS customer_phone VARCHAR(32);")
                 cur.execute("""
                 CREATE TABLE IF NOT EXISTS leads (
                     id SERIAL PRIMARY KEY,
@@ -1677,6 +1857,45 @@ async def lifecycle(app: FastAPI):
             _start_lead_source_scheduler()
         except Exception as e:
             print(f"⚠️ Lead source scheduler startup skipped: {e}")
+
+    # Scheduled AI callbacks and outbound campaign calling.
+    # These loops tick every 60-120 seconds to process due scheduled_calls and
+    # eligible outbound_campaign leads. All guardrails (calling hours, suppression,
+    # dedup, daily caps) are enforced inside the modules themselves.
+    if not _disabled("DISABLE_SCHEDULED_CALLS"):
+        try:
+            import scheduled_calls
+
+            def _run_scheduled_calls():
+                with psycopg.connect(db_url, row_factory=dict_row) as c:
+                    return scheduled_calls.run_due(c)
+
+            with psycopg.connect(db_url, row_factory=dict_row) as conn:
+                scheduled_calls.ensure_schema(conn)
+
+            def _scheduled_loop():
+                time.sleep(60)  # Initial delay
+                while True:
+                    try:
+                        res = _run_scheduled_calls()
+                        if res.get("due"):
+                            print(f"[scheduled-call] {res}", flush=True)
+                    except Exception as exc:
+                        print(f"[scheduled-call] pass failed: {exc}", flush=True)
+                    time.sleep(60)  # Tick every 60 seconds
+
+            threading.Thread(target=_scheduled_loop, daemon=True, name="scheduled-calls").start()
+            print("📞 Scheduled calls ready.", flush=True)
+        except Exception as exc:
+            print(f"[scheduled-call] could not start: {exc}", flush=True)
+
+    if not _disabled("DISABLE_OUTBOUND_CAMPAIGN"):
+        try:
+            import outbound_campaign
+            outbound_campaign.start_scheduler()
+            print("📞 Outbound campaign scheduler ready.", flush=True)
+        except Exception as exc:
+            print(f"📞[campaign] could not start: {exc}", flush=True)
 
     yield
 
@@ -2282,6 +2501,38 @@ async def google_revoke_access(request: Request, db=Depends(get_db)):
 
 # --- LEAD CAPTURE (LANDING PAGE FORM) ---
 
+@app.post("/api/webhooks/tidy/{token}")
+async def tidy_webhook_receiver(token: str, request: Request, db=Depends(get_db)):
+    """Tidy job events (scheduled, in_progress, completed, cancelled, failed).
+
+    The path token IS the authentication. Tidy's docs say the endpoint receives
+    unauthenticated POSTs -- there is no signature to verify -- so an
+    unguessable URL is the only thing standing between this table and anyone on
+    the internet. It fails closed when TIDY_WEBHOOK_TOKEN is unset.
+
+    Answers 200 even when the row cannot be stored: Tidy retries a non-2xx for
+    about a week, and a malformed payload is not something a retry will fix.
+    """
+    import tidy_webhook
+
+    if not tidy_webhook.token_ok(token):
+        raise HTTPException(status_code=404, detail="Not found")
+    raw = await request.body()
+    try:
+        payload = json.loads(raw or b"{}")
+    except ValueError:
+        return JSONResponse({"ok": True, "stored": False, "why": "not json"})
+    if not isinstance(payload, dict):
+        return JSONResponse({"ok": True, "stored": False, "why": "not an object"})
+    try:
+        result = tidy_webhook.record(db, payload)
+    except Exception as exc:
+        print(f"[tidy-webhook] store failed: {exc}", flush=True)
+        return JSONResponse({"ok": True, "stored": False})
+    print(f"[tidy-webhook] {result}", flush=True)
+    return JSONResponse(result)
+
+
 @app.post("/submit-lead")
 async def submit_lead(
     name: str = Form(""),
@@ -2335,6 +2586,27 @@ async def submit_lead(
         email_bot.follow_up_new_lead(lead_id)
     except Exception as e:
         print(f"⚠️ submit-lead follow-up start failed: {e}", flush=True)
+
+    # Notify owner of new lead
+    try:
+        owner_phone = os.getenv("OWNER_MOBILE", "+12526655891")
+        if os.getenv("OWNER_SMS_ENABLED", "0").lower() in ("1", "true", "yes") and owner_phone:
+            from signalwire_service import SignalWireService
+            sw = SignalWireService()
+            if sw.is_configured():
+                summary = f"🔔 New lead #{lead_id}: {name or 'Unknown'}\nSource: {src}\nPhone: {phone or 'N/A'}\nEmail: {email or 'N/A'}"
+                if url:
+                    summary += f"\nProperty: {url}"
+                sw.send_sms(owner_phone, summary[:1500])
+                with db.cursor() as cur:
+                    cur.execute(
+                        "INSERT INTO comms_logs (direction, channel, sender, recipient, message_body) VALUES (%s, %s, %s, %s, %s);",
+                        ("outbound", "sms", "system", owner_phone, summary),
+                    )
+                    db.commit()
+                print(f"[submit-lead] Owner notified via SMS", flush=True)
+    except Exception as e:
+        print(f"⚠️ submit-lead owner SMS failed: {e}", flush=True)
 
     response = {"status": "success", "lead_id": lead_id}
     if result.get("ok"):
@@ -2570,6 +2842,50 @@ async def public_book_submit(
     except Exception:
         ctx["payment_link"] = ""
         ctx["payment_note"] = "Payment link could not be generated right now — we'll text you a secure checkout link shortly."
+
+    # --- Owner notification email (non-fatal) ---
+    owner_summary = (
+        f"🧼 New booking #{event_id} — {customer_name.strip()}, {phone.strip()}"
+        f"\nService: {service_type}"
+        f"\nDate: {ctx['booking_date']} at {ctx['booking_time']}"
+        f"\nAmount: ${ctx['amount_usd']}"
+        f"\nEmail: {email}"
+    )
+    if job_address.strip():
+        owner_summary += f"\nAddress: {job_address.strip()}"
+    try:
+        cfg = documents_service.smtp_config_from_env()
+        if documents_service.smtp_configured(cfg):
+            await documents_service.send_email(
+                cfg, _company_config("broom")["email"],
+                f"New booking #{event_id} — {customer_name.strip()} · {ctx['booking_date']}",
+                owner_summary,
+            )
+    except Exception as e:
+        print(f"⚠️ booking owner email failed for event {event_id}: {e}", flush=True)
+
+    # --- Customer confirmation email (non-fatal) ---
+    try:
+        cfg = documents_service.smtp_config_from_env()
+        if documents_service.smtp_configured(cfg) and (email or "").strip():
+            customer_body = (
+                f"Thanks, {customer_name.strip()}! Your {service_type} is booked for "
+                f"{ctx['booking_date']} at {ctx['booking_time']}.\n\n"
+                f"Amount: ${ctx['amount_usd']}\n"
+            )
+            if job_address.strip():
+                customer_body += f"Address: {job_address.strip()}\n"
+            if ctx.get("payment_link"):
+                customer_body += f"\nComplete your payment here: {ctx['payment_link']}\n"
+            customer_body += "\nQuestions? Call or text us at (757) 908-7121.\n— Broom Service"
+            await documents_service.send_email(
+                cfg, email.strip(),
+                f"Your Broom Service booking — {ctx['booking_date']} at {ctx['booking_time']}",
+                customer_body,
+            )
+    except Exception as e:
+        print(f"⚠️ booking confirmation email failed for event {event_id} ({email}): {e}", flush=True)
+
     return templates.TemplateResponse(request=request, name="book.html", context=ctx)
 
 # --- HOST LEAD RADAR ---
@@ -2862,9 +3178,17 @@ def _inbound_secret_ok(request: Request, secret: str) -> bool:
 
 
 def _company_for_recipients(body) -> str:
-    """Pick the company key from the envelope recipients of an inbound batch."""
+    """Pick the company key from the envelope recipients of an inbound batch.
+
+    Both brands share hello@bizstackperks.com, so the recipient address alone
+    is not enough. This also inspects the subject and body for construction-
+    specific keywords (estimate, bid, roofing, kitchen, permit, etc.) vs.
+    cleaning/STR keywords (turnover, clean, booking, guest, STR, Airbnb).
+    """
     records = body if isinstance(body, list) else [body]
     addrs = []
+    subjects = []
+    bodies = []
     for rec in records:
         if not isinstance(rec, dict):
             continue
@@ -2874,12 +3198,39 @@ def _company_for_recipients(body) -> str:
             addrs.append(to.lower())
         elif isinstance(to, list):
             addrs.extend(str(x).lower() for x in to)
+        subj = (data.get("subject") or "").lower()
+        if subj:
+            subjects.append(subj)
+        txt = (data.get("text") or data.get("body") or "").lower()
+        if txt:
+            bodies.append(txt[:2000])
     blob = " ".join(addrs)
+    text_blob = " ".join(subjects + bodies)
     con_domain = (os.getenv("COMPANY_DOMAIN", "construction.bizstackperks.com") or "").lower()
     if con_domain and con_domain in blob:
         return "construction"
     if "construction" in blob or "buildstack" in blob:
         return "construction"
+    # Content-based classification for shared inbox (hello@bizstackperks.com)
+    _CONSTRUCTION_KEYWORDS = {
+        "estimate", "bid", "roofing", "kitchen", "bathroom", "renovation",
+        "remodel", "permit", "contractor", "construction", "buildstack",
+        "framing", "drywall", "flooring", "siding", "deck", "fence",
+        "addition", "hvac", "plumbing", "electrical", "foundation",
+        "free estimate", "quote", "project", "free walkthrough",
+    }
+    _BROOM_KEYWORDS = {
+        "cleaning", "turnover", "booking", "guest", "str", "airbnb",
+        "vrbo", "rental", "checkout", "check-in", "linen", "laundry",
+        "co-host", "cohost", "broom", "property management", "stay",
+        "house rules", "deep clean", "move-in", "move-out",
+    }
+    con_score = sum(1 for kw in _CONSTRUCTION_KEYWORDS if kw in text_blob)
+    broom_score = sum(1 for kw in _BROOM_KEYWORDS if kw in text_blob)
+    if con_score > broom_score and con_score >= 2:
+        return "construction"
+    if broom_score > con_score and broom_score >= 2:
+        return "broom"
     return "broom"
 
 
@@ -2912,6 +3263,31 @@ async def email_inbound_webhook(request: Request):
     except Exception as exc:
         print(f"[email-inbound] webhook error: {exc}", flush=True)
         return JSONResponse(content={"ok": False, "error": str(exc)[:300]}, status_code=500)
+
+
+@app.get("/loan-outreach", response_class=HTMLResponse)
+async def loan_outreach_review_page(request: Request):
+    require_admin(request)
+    return templates.TemplateResponse(
+        request=request,
+        name="loan_outreach_review.html",
+        context={},
+    )
+
+
+@app.get("/api/loan-outreach/drafts")
+async def loan_outreach_review_drafts(request: Request):
+    require_admin(request)
+    import loan_outreach
+
+    try:
+        return JSONResponse(content={"drafts": loan_outreach.review_drafts()})
+    except Exception as exc:
+        print(f"[loan-outreach] failed to load review drafts: {exc}", flush=True)
+        return JSONResponse(
+            content={"error": "Unable to load loan reply drafts."},
+            status_code=500,
+        )
 
 
 @app.post("/lead-sources/scan")
@@ -3508,6 +3884,27 @@ async def skiptrace_page(request: Request):
     return templates.TemplateResponse(request=request, name="skiptrace.html", context={})
 
 
+@app.get("/api/skiptrace/zip")
+async def api_skiptrace_zip(request: Request, street: str = "", city: str = "",
+                            state: str = ""):
+    """Fill in the ZIP for an address, so the owner lookup stops matching city-wide.
+
+    The page refuses a skip trace without a ZIP because a street-only match can
+    resolve to the wrong house and still bill. This uses Census first and ArcGIS
+    second, both free and keyless, so it keeps working now that Google geocoding
+    returns REQUEST_DENIED. It never guesses: no street-level match means an
+    empty zipcode and ok=false, never a city-level fallback.
+    """
+    require_admin(request)
+    import zip_lookup
+
+    try:
+        result = zip_lookup.lookup_zip(street, city, state)
+    except zip_lookup.ZipLookupError as exc:
+        return JSONResponse({"ok": False, "zipcode": "", "error": str(exc)[:300]}, status_code=502)
+    return JSONResponse(result)
+
+
 @app.post("/api/skiptrace")
 async def api_skiptrace(request: Request, street: str = Form(""), city: str = Form(""),
                        state: str = Form(""), zip_code: str = Form(""),
@@ -4032,7 +4429,18 @@ async def read_host_password_setup(request: Request):
     return templates.TemplateResponse(request=request, name="host_password_setup.html", context={"error": error, "success": success})
 
 @app.post("/api/host/auth/setup-password")
-async def host_setup_password(email: str = Form(...), password: str = Form(...), password_confirm: str = Form(...), db=Depends(get_db)):
+async def host_setup_password(request: Request, email: str = Form(...), password: str = Form(...),
+                              password_confirm: str = Form(...), current_password: str = Form(""),
+                              db=Depends(get_db)):
+    """Change an EXISTING host password; admins may also set a new one.
+
+    This endpoint used to accept only an email address and a new password, with
+    no authentication of any kind. Anyone who knew an active host's email could
+    overwrite their password and sign in -- full account takeover of bookings,
+    property records and payouts. Setting a password now requires proof you are
+    that host (the current password) or an admin session. An account with no
+    password yet is set up by a manager, who already generates one.
+    """
     if password != password_confirm:
         return RedirectResponse(url="/host-password-setup?error=Passwords+do+not+match", status_code=status.HTTP_303_SEE_OTHER)
     if len(password) < 8:
@@ -4040,12 +4448,25 @@ async def host_setup_password(email: str = Form(...), password: str = Form(...),
 
     email = email.strip().lower()
     with db.cursor() as cur:
-        cur.execute("SELECT id, name, status FROM hosts WHERE email ILIKE %s;", (email,))
+        cur.execute("SELECT id, name, status, password_hash FROM hosts WHERE email ILIKE %s;", (email,))
         host = cur.fetchone()
     if not host:
         return RedirectResponse(url="/host-password-setup?error=No+account+found+for+that+email.+Contact+your+manager.", status_code=status.HTTP_303_SEE_OTHER)
     if host["status"] != "active":
         return RedirectResponse(url="/host-password-setup?error=Account+not+active.+Contact+your+manager.", status_code=status.HTTP_303_SEE_OTHER)
+
+    actor = current_actor(request)
+    is_admin = bool(actor and actor.get("role") == "admin")
+    if not is_admin:
+        existing = str(host.get("password_hash") or "")
+        if not existing:
+            return RedirectResponse(
+                url="/host-password-setup?error=This+account+has+no+password+yet.+Ask+your+manager+to+set+it.",
+                status_code=status.HTTP_303_SEE_OTHER)
+        if not current_password or _hash_password(current_password) != existing:
+            return RedirectResponse(
+                url="/host-password-setup?error=Enter+your+current+password+to+change+it.",
+                status_code=status.HTTP_303_SEE_OTHER)
 
     with db.cursor() as cur:
         cur.execute("UPDATE hosts SET password_hash = %s WHERE id = %s;", (_hash_password(password), host["id"]))
@@ -5714,6 +6135,16 @@ async def messages_roster(request: Request, db=Depends(get_db)):
             roster.append({"role": "host", "id": h["id"], "name": h["name"], "company": h.get("company") or "broom"})
     return JSONResponse(content={"ok": True, "roster": roster})
 
+# Direct-message recipient roles -> (table, display-name column). The request's
+# to_role is only ever used as a key into this table; the SQL is never built
+# from the raw field (that was a SQL-injection hole).
+_MESSAGE_RECIPIENT_TABLES = {
+    "admin": None,  # pseudo-role: the office account, no per-id row lookup
+    "worker": ("workers", "name"),
+    "crew": ("crew", "name"),
+    "host": ("hosts", "name"),
+}
+
 @app.post("/api/messages", response_class=JSONResponse)
 async def messages_send(request: Request, body: str = Form(...), audience: str = Form("office"),
                         kind: str = Form("dm"), to_role: str = Form(""), to_id: str = Form(""),
@@ -5737,14 +6168,20 @@ async def messages_send(request: Request, body: str = Form(...), audience: str =
     recipient_role = None
     recipient_id = None
     if kind == "dm" and to_role:
+        if to_role not in _MESSAGE_RECIPIENT_TABLES:
+            raise HTTPException(status_code=400, detail="Unknown recipient role")
         if to_role == "admin":
             recipient_role, recipient_name = "admin", "Office"
         else:
             recipient_id = int(to_id) if (to_id or "").isdigit() else None
             if recipient_id is not None:
                 recipient_role = to_role
+                table, name_column = _MESSAGE_RECIPIENT_TABLES[to_role]
                 with db.cursor() as cur:
-                    cur.execute(f"SELECT name FROM {to_role + 's'} WHERE id = %s LIMIT 1;", (recipient_id,))
+                    cur.execute(
+                        f"SELECT {name_column} FROM {table} WHERE id = %s LIMIT 1;",
+                        (recipient_id,),
+                    )
                     row = cur.fetchone()
                     recipient_name = row["name"] if row else None
     author_company = actor.get("company")
@@ -6341,6 +6778,10 @@ async def settings_page(request: Request, db=Depends(get_db)):
             "auto_dispatch": _auto_dispatch_enabled(db),
             "auto_dispatch_worker_id": _get_setting(db, "auto_dispatch_worker_id", ""),
             "crews": crews,
+            "call_forwarding": {
+                "enabled": (_get_setting(db, "call_forwarding_enabled") or "").lower() in ("1", "true", "yes"),
+                "owner_cell": _get_setting(db, "owner_personal_cell") or "",
+            },
         },
     )
 
@@ -6501,6 +6942,668 @@ async def save_security_settings(request: Request, db=Depends(get_db)):
     else:
         _del_setting(db, "auto_dispatch_worker_id")
     return RedirectResponse(url="/settings?saved=1", status_code=status.HTTP_303_SEE_OTHER)
+
+
+@app.post("/api/settings/call-forwarding")
+async def save_call_forwarding_settings(request: Request,
+                                        call_forwarding_enabled: str = Form(""),
+                                        owner_personal_cell: str = Form(""),
+                                        db=Depends(get_db)):
+    """Store call forwarding preferences.
+
+    When enabled, inbound calls during business hours (8am-7pm ET, Mon-Sat) are
+    forwarded to the owner's personal cell. After hours, the AI assistant handles
+    all calls 24/7. The owner can toggle this on/off from the dashboard.
+    """
+    require_admin(request)
+    
+    # Parse forwarding enabled (checkbox sends "on" when checked, nothing when unchecked)
+    forwarding_enabled = (call_forwarding_enabled or "").lower() in ("1", "true", "yes", "on")
+    _set_setting(db, "call_forwarding_enabled", "true" if forwarding_enabled else "false")
+    
+    # Store owner's personal cell number (strip non-digits, ensure E.164 format)
+    cell_digits = "".join(ch for ch in (owner_personal_cell or "") if ch.isdigit())
+    if cell_digits:
+        if len(cell_digits) == 10:
+            cell_e164 = f"+1{cell_digits}"
+        elif len(cell_digits) == 11 and cell_digits.startswith("1"):
+            cell_e164 = f"+{cell_digits}"
+        else:
+            cell_e164 = f"+{cell_digits}"
+        _set_setting(db, "owner_personal_cell", cell_e164)
+    
+    status_msg = "enabled" if forwarding_enabled else "disabled"
+    return RedirectResponse(
+        url=f"/settings?saved=call-forwarding ({status_msg})#call-forwarding",
+        status_code=status.HTTP_303_SEE_OTHER,
+    )
+
+
+@app.post("/api/subscriptions/ingest")
+async def subscriptions_ingest(request: Request, db=Depends(get_db)):
+    body_bytes = await request.body()
+    secret = (
+        os.getenv("SUBSCRIPTIONS_WEBHOOK_SECRET", "")
+        or _get_setting(db, "subscriptions_webhook_secret")
+        or ""
+    ).strip()
+    if not secret:
+        return JSONResponse(
+            {"status": "error", "message": "ingest secret not configured"}, status_code=503
+        )
+    auth_header = (request.headers.get("authorization", "") or "").strip()
+    provided = request.headers.get("x-subscriptions-secret") or request.headers.get(
+        "x-webhook-secret"
+    )
+    if not provided and auth_header.lower().startswith("bearer "):
+        provided = auth_header[7:].strip()
+    if not provided or not hmac.compare_digest(provided, secret):
+        return JSONResponse({"status": "error", "message": "invalid secret"}, status_code=403)
+    try:
+        payload = json.loads(body_bytes.decode("utf-8"))
+    except Exception:
+        return JSONResponse({"status": "error", "message": "invalid json"}, status_code=400)
+
+    if isinstance(payload, dict):
+        items = payload.get("subscriptions")
+    else:
+        items = payload
+    if not isinstance(items, list):
+        return JSONResponse(
+            {"status": "error", "message": "expected a list of subscriptions"}, status_code=400
+        )
+
+    upserted = 0
+    skipped = 0
+    with db.cursor() as cur:
+        for item in items:
+            if not isinstance(item, dict):
+                skipped += 1
+                continue
+            vendor = str(item.get("vendor") or "").strip()
+            if not vendor:
+                skipped += 1
+                continue
+            account_email = str(item.get("account_email") or "").strip()[:255]
+            product = str(item.get("product") or "").strip()[:255]
+            amount = item.get("amount")
+            try:
+                amount_val = float(amount) if amount not in (None, "") else None
+            except (TypeError, ValueError):
+                amount_val = None
+            cur.execute(
+                """
+                INSERT INTO subscriptions (
+                    vendor, account_email, product, plan_type, amount, currency,
+                    last_charge_date, renewal_date, payment_method, cancel_url,
+                    status, cancel_safety, notes, source, updated_at
+                ) VALUES (
+                    %s, %s, %s, %s, %s, %s,
+                    %s::date, %s::date, %s, %s,
+                    %s, %s, %s, %s, NOW()
+                )
+                ON CONFLICT (vendor, account_email, product) DO UPDATE SET
+                    plan_type = EXCLUDED.plan_type,
+                    amount = EXCLUDED.amount,
+                    currency = EXCLUDED.currency,
+                    last_charge_date = EXCLUDED.last_charge_date,
+                    renewal_date = EXCLUDED.renewal_date,
+                    payment_method = EXCLUDED.payment_method,
+                    cancel_url = EXCLUDED.cancel_url,
+                    status = EXCLUDED.status,
+                    cancel_safety = EXCLUDED.cancel_safety,
+                    notes = EXCLUDED.notes,
+                    source = EXCLUDED.source,
+                    synced_at = NOW(),
+                    updated_at = NOW();
+                """,
+                (
+                    vendor[:120],
+                    account_email,
+                    product,
+                    str(item.get("plan_type") or "unknown")[:40],
+                    amount_val,
+                    str(item.get("currency") or "USD")[:10],
+                    item.get("last_charge_date") or None,
+                    item.get("renewal_date") or None,
+                    str(item.get("payment_method") or "")[:60],
+                    str(item.get("cancel_url") or "") or None,
+                    str(item.get("status") or "active")[:30],
+                    str(item.get("cancel_safety") or "UNKNOWN PLAN")[:40],
+                    str(item.get("notes") or "") or None,
+                    str(item.get("source") or "ledger")[:40],
+                ),
+            )
+            upserted += 1
+        db.commit()
+    print(
+        f"[subscriptions-ingest] upserted={upserted} skipped={skipped}",
+        flush=True,
+    )
+    return {"status": "success", "upserted": upserted, "skipped": skipped}
+
+
+@app.post("/api/subscriptions/due")
+async def subscriptions_due(request: Request, db=Depends(get_db)):
+    is_authed, _ = require_auth(request)
+    if not is_authed:
+        return JSONResponse({"status": "error", "message": "Not authorized"}, status_code=401)
+    try:
+        days = int(request.query_params.get("days", "14"))
+    except ValueError:
+        days = 14
+    with db.cursor() as cur:
+        cur.execute(
+            """
+            SELECT vendor, account_email, product, plan_type, amount, renewal_date,
+                   cancel_safety, cancel_url,
+                   (renewal_date - CURRENT_DATE) AS days_until
+            FROM subscriptions
+            WHERE renewal_date IS NOT NULL
+              AND renewal_date - CURRENT_DATE <= %s
+              AND lower(coalesce(status, 'active')) NOT IN ('cancelled', 'canceled', 'closed')
+            ORDER BY renewal_date ASC
+            LIMIT 200;
+            """,
+            (days,),
+        )
+        rows = cur.fetchall()
+        cur.execute(
+            """
+            SELECT count(*) AS n FROM subscriptions
+            WHERE renewal_date IS NULL
+              AND lower(coalesce(status, 'active')) NOT IN ('cancelled', 'canceled', 'closed');
+            """
+        )
+        undated = (cur.fetchone() or {}).get("n", 0)
+    return {"status": "success", "due": rows, "undated": undated, "days": days}
+
+
+def _thumbtack_basic_ok(request: Request, db) -> bool | str:
+    """True when the request carries Thumbtack's configured basic credentials.
+
+    Returns a string reason on failure so the caller can distinguish a
+    misconfiguration from a bad credential. Thumbtack authenticates supply
+    partner lead endpoints with HTTP basic; see the Partner Platform
+    implementation guide. Fails closed: an unset secret never means "allow".
+    """
+    user = (
+        os.getenv("THUMBTACK_WEBHOOK_USERNAME", "")
+        or _get_setting(db, "thumbtack_webhook_username")
+        or ""
+    ).strip()
+    pwd = (
+        os.getenv("THUMBTACK_WEBHOOK_PASSWORD", "")
+        or _get_setting(db, "thumbtack_webhook_password")
+        or ""
+    ).strip()
+    if not user or not pwd:
+        return "thumbtack credentials not configured"
+    header = (request.headers.get("authorization", "") or "").strip()
+    if not header.lower().startswith("basic "):
+        return "no basic auth"
+    try:
+        decoded = base64.b64decode(header[6:].strip()).decode("utf-8", "replace")
+    except Exception:
+        return "malformed basic auth"
+    got_user, _, got_pwd = decoded.partition(":")
+    ok_user = hmac.compare_digest(got_user, user)
+    ok_pwd = hmac.compare_digest(got_pwd, pwd)
+    return True if (ok_user and ok_pwd) else "bad credentials"
+
+
+def _tt_dig(payload, *paths, default=""):
+    """First non-empty value at any of the given key paths.
+
+    Thumbtack's negotiation payloads nest the same value differently across
+    NegotiationCreatedV4 revisions, so every field is read defensively rather
+    than trusting one schema shape.
+    """
+    for path in paths:
+        cur = payload
+        for part in path.split("."):
+            if not isinstance(cur, dict):
+                cur = None
+                break
+            cur = cur.get(part)
+        if cur not in (None, "", [], {}):
+            return cur
+    return default
+
+
+def _thumbtack_lead_fields(payload) -> dict:
+    contact = _tt_dig(payload, "contact", "customer", "customerInfo", default={})
+    if not isinstance(contact, dict):
+        contact = {}
+    name = str(
+        _tt_dig(contact, "name", "fullName", "customerName")
+        or _tt_dig(payload, "customerName", "contactName", "name")
+        or ""
+    ).strip()
+    email = str(_tt_dig(contact, "email", "emailAddress") or _tt_dig(payload, "email") or "").strip()
+    reply_to = str(
+        _tt_dig(contact, "replyTo", "reply_to", "replyEmail")
+        or _tt_dig(payload, "replyTo", "reply_to", "customerReplyTo", "replyEmail")
+        or ""
+    ).strip()
+    phone = str(
+        _tt_dig(contact, "phone", "phoneNumber", "mobilePhone")
+        or _tt_dig(payload, "phone", "phoneNumber")
+        or ""
+    ).strip()
+    location = _tt_dig(payload, "location", "propertyLocation", "jobLocation", default={})
+    if not isinstance(location, dict):
+        location = {}
+    street = str(
+        _tt_dig(location, "street", "streetAddress", "addressLine1")
+        or _tt_dig(payload, "street", "addressLine1")
+        or ""
+    ).strip()
+    city = str(_tt_dig(location, "city") or _tt_dig(payload, "city") or "").strip()
+    state = str(_tt_dig(location, "state", "stateCode") or _tt_dig(payload, "state") or "").strip()
+    zc = str(_tt_dig(location, "zip", "zipCode", "postalCode") or _tt_dig(payload, "zip") or "").strip()
+    address = ", ".join(p for p in (street, city, state) if p)
+    if zc:
+        address = f"{address}, {zc}" if address else zc
+    description = str(
+        _tt_dig(payload, "description", "projectDescription", "jobDetails.description", "details")
+        or ""
+    ).strip()
+    category = str(_tt_dig(payload, "category.answer", "categoryName", "serviceName") or "").strip()
+    return {
+        "negotiation_id": str(
+            _tt_dig(payload, "negotiationID", "negotiationId", "id", "leadId") or ""
+        ).strip(),
+        "name": name,
+        "email": email,
+        "reply_to": reply_to,
+        "phone": phone,
+        "street": street,
+        "city": city,
+        "state": state,
+        "address": address,
+        "zip": zc[:10],
+        "description": description,
+        "project_type": category[:120],
+    }
+
+
+def _usable_lead_email(*candidates, body: str = "", exclude_domain: str = "") -> str:
+    """First real (non no-reply) address, else the first real one in the body.
+
+    Thumbtack notifications arrive from do-not-reply@pro.thumbtack.com and may
+    carry the customer's address in a Reply-To header or the body. Never store
+    the system address on the lead: an empty result becomes a @lead.local
+    placeholder, which keeps email outreach off and lets the SMS leg run when a
+    phone is present. ``exclude_domain`` drops body matches from the sender's
+    own domain (e.g. support@thumbtack.com), which is never the customer.
+    """
+    for cand in candidates:
+        addr = str(cand or "").strip().strip("<>").strip().lower()
+        if "@" in addr and not auto_reply.is_no_reply(addr):
+            return addr
+    for addr in _re.findall(r"[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}", body or ""):
+        addr = addr.strip(".,;:<>()[]").lower()
+        domain = addr.rsplit("@", 1)[-1]
+        if (not auto_reply.is_no_reply(addr)
+                and not (exclude_domain and domain.endswith(exclude_domain))):
+            return addr
+    return ""
+
+
+def _thumbtack_enrich_lead(db, lead_id: int, fields: dict) -> None:
+    """Resolve a Thumbtack lead's contact details from the job address.
+
+    Thumbtack withholds the customer's phone and email from pros by policy, so
+    this is the only path to a reachable homeowner. Runs after the response is
+    sent, so a slow or failing lookup never delays Thumbtack's webhook ack.
+
+    PDL is tried first because it grants 100 lookups a month on a free key;
+    skip_sherpa costs a credit per address and only runs when PDL misses.
+    Contact the customer typed into the lead form always wins over a lookup:
+    only blank fields are filled.
+    """
+    if not lead_id:
+        return
+    street = (fields.get("street") or "").strip()
+    city = (fields.get("city") or "").strip()
+    state = (fields.get("state") or "").strip()
+    zipcode = (fields.get("zip") or "").strip()
+    if not street:
+        print(
+            f"[thumbtack] lead {lead_id} has no street address; Thumbtack usually "
+            "withholds it until the job is accepted. Nothing to enrich.",
+            flush=True,
+        )
+        return
+
+    owner = ""
+    if city and len(state) == 2:
+        try:
+            with db.cursor() as cur:
+                trace = skiptrace_service.lookup(
+                    cur, street, city, state, zipcode, requested_by="thumbtack-webhook"
+                )
+            owner = str(trace.get("owner_of_record") or "").strip()
+            if owner:
+                print(f"[thumbtack] owner of record for lead {lead_id}: {owner}", flush=True)
+        except Exception as exc:
+            print(f"[thumbtack] owner lookup failed for lead {lead_id}: {exc}", flush=True)
+
+    hit = {}
+    source = ""
+    try:
+        hit = enrichment._enrich_address(street)
+        if hit:
+            source = "pdl"
+    except Exception as exc:
+        print(f"[thumbtack] PDL lookup failed for lead {lead_id}: {exc}", flush=True)
+
+    if not hit and skip_sherpa_service.configured():
+        try:
+            trace = skip_sherpa_service.trace(street, city, state, zipcode)
+        except Exception as exc:
+            trace = {"ok": False, "found": False, "message": str(exc)[:200]}
+        if trace.get("found"):
+            emails = trace.get("emails") or []
+            preferred = str(trace.get("preferred_phone") or trace.get("raw_phone") or "").strip()
+            if emails or preferred:
+                hit = {
+                    "name": (trace.get("owner") or "").strip(),
+                    "email": emails[0] if emails else "",
+                    "phone": preferred,
+                }
+                source = "skip_sherpa"
+        else:
+            print(
+                f"[thumbtack] no owner at {street}, {city} {state} {zipcode} "
+                f"({trace.get('message') or 'no detail'})",
+                flush=True,
+            )
+    if not hit:
+        if owner:
+            print(
+                f"[thumbtack] lead {lead_id} has an owner name but no phone or email; "
+                "set PDL_API_KEY or SKIP_SHERPA_API_KEY to get contact details",
+                flush=True,
+            )
+        else:
+            print(
+                f"[thumbtack] nothing found for lead {lead_id} at {street}, {city} {state} "
+                f"{zipcode}; contact providers not reached",
+                flush=True,
+            )
+
+    try:
+        with db.cursor() as cur:
+            cur.execute(
+                "SELECT email, phone, name FROM leads WHERE id = %s FOR UPDATE;",
+                (lead_id,),
+            )
+            row = cur.fetchone() or {}
+            cur_email = str(row.get("email") or "")
+            cur_phone = str(row.get("phone") or "")
+            cur_name = str(row.get("name") or "")
+            new_email = (
+                (hit.get("email") or cur_email)
+                if cur_email.endswith("@lead.local")
+                else cur_email
+            )
+            new_phone = cur_phone or str(hit.get("phone") or "")
+            owner_name = owner if owner and not skiptrace_service.is_placeholder_name(owner) else ""
+            name_candidate = str(hit.get("name") or "") or owner_name
+            new_name = (
+                (name_candidate or cur_name)
+                if cur_name.startswith("Thumbtack job")
+                else cur_name
+            )
+            if (new_email, new_phone, new_name) == (cur_email, cur_phone, cur_name):
+                print(f"[thumbtack] lead {lead_id} already had the best contact on file", flush=True)
+                return
+            cur.execute(
+                "UPDATE leads SET email = %s, phone = %s, name = %s WHERE id = %s;",
+                (new_email[:255], new_phone[:50], new_name[:255], lead_id),
+            )
+        db.commit()
+        print(
+            f"[thumbtack] enriched lead {lead_id}: name={'yes' if new_name else 'no'} "
+            f"email={'yes' if new_email else 'no'} phone={'yes' if new_phone else 'no'} "
+            f"(owner_of_record={'yes' if owner_name else 'no'}, contact_source={source or 'none'})",
+            flush=True,
+        )
+    except Exception as exc:
+        print(f"[thumbtack] enrichment writeback failed for lead {lead_id}: {exc}", flush=True)
+
+
+@app.post("/api/leads/ingest")
+async def leads_ingest(request: Request, db=Depends(get_db)):
+    """Accept leads from the local Thumbtack autopilot.
+
+    Thumbtack's own webhook never delivered anything here: zero arrivals in
+    production logs. The notifications reach the mailbox instead, and most of
+    them carry no link at all, so the detail cannot be followed out of the
+    email. The autopilot reads the mailbox and pushes what it finds, which does
+    not depend on Thumbtack cooperating with a webhook.
+
+    Fails closed with 503 when the secret is unset, for the same reason the
+    subscriptions ingest does: this is a write endpoint on a public domain and
+    the Hospitable route's skip-verify-when-unset default would be an open
+    row-injection hole.
+
+    Dedupe is on lead_source_seen (source, external_id), the same key the
+    public-source ingest uses, so a re-push updates rather than duplicates.
+    """
+    secret = (
+        os.getenv("LEADS_INGEST_SECRET", "") or _get_setting(db, "leads_ingest_secret") or ""
+    ).strip()
+    if not secret:
+        return JSONResponse(
+            {"status": "error", "message": "ingest secret not configured"}, status_code=503
+        )
+    provided = request.headers.get("x-leads-secret") or ""
+    auth_header = (request.headers.get("authorization", "") or "").strip()
+    if not provided and auth_header.lower().startswith("bearer "):
+        provided = auth_header[7:].strip()
+    if not provided or not hmac.compare_digest(provided, secret):
+        return JSONResponse({"status": "error", "message": "invalid secret"}, status_code=403)
+    try:
+        payload = json.loads((await request.body()).decode("utf-8"))
+    except Exception:
+        return JSONResponse({"status": "error", "message": "invalid json"}, status_code=400)
+    items = payload.get("leads") if isinstance(payload, dict) else payload
+    if not isinstance(items, list):
+        return JSONResponse(
+            {"status": "error", "message": "expected a list of leads"}, status_code=400
+        )
+
+    created = updated = skipped = 0
+    with db.cursor() as cur:
+        for item in items:
+            if not isinstance(item, dict):
+                skipped += 1
+                continue
+            vendor = str(item.get("vendor") or "Thumbtack").strip()[:100]
+            ext = str(item.get("external_id") or "").strip()
+            if not vendor or not ext:
+                skipped += 1
+                continue
+            cur.execute(
+                "SELECT lead_id FROM lead_source_seen WHERE source = %s AND external_id = %s;",
+                (vendor, ext),
+            )
+            seen = cur.fetchone()
+            name = str(item.get("name") or "Thumbtack job").strip()[:250]
+            raw_email = str(item.get("email") or "").strip()
+            exclude_domain = ""
+            try:
+                if raw_email and auto_reply.is_no_reply(raw_email):
+                    dom = raw_email.rsplit("@", 1)[-1].lower().strip(".")
+                    labels = [p for p in dom.split(".") if p]
+                    exclude_domain = ".".join(labels[-2:]) if len(labels) >= 2 else dom
+            except Exception:
+                exclude_domain = ""
+            email = _usable_lead_email(
+                raw_email,
+                item.get("reply_to"), item.get("reply-to"), item.get("replyTo"),
+                item.get("customer_email"), item.get("customerEmail"),
+                body=str(item.get("body") or item.get("description") or ""),
+                exclude_domain=exclude_domain,
+            )
+            if not email:
+                email = f"{vendor.lower()}-{ext[:32]}@lead.local"
+                if raw_email:
+                    print(f"[leads-ingest] ignored no-reply address for {vendor}/{ext}", flush=True)
+            address = str(item.get("address") or "").strip()[:255]
+            zipc = str(item.get("zip") or "").strip()[:10]
+            if not zipc:
+                zmatch = _re.findall(r"\b\d{5}(?:-\d{4})?\b", address)
+                zipc = zmatch[-1][:5] if zmatch else ""
+            service = str(item.get("service") or "").strip()[:120]
+            description = str(item.get("description") or "").strip()[:2000]
+            phone = str(item.get("phone") or "").strip()[:50]
+            company = str(item.get("company") or "broom").strip().lower()
+            if company not in auto_reply.COMPANIES:
+                company = next(iter(auto_reply.COMPANIES))
+            if seen:
+                lead_id = seen.get("lead_id")
+                if lead_id:
+                    cur.execute(
+                        "UPDATE leads SET name = COALESCE(NULLIF(%s,''), name), "
+                        "address = COALESCE(NULLIF(%s,''), address), "
+                        "description = COALESCE(NULLIF(%s,''), description), "
+                        "phone = CASE WHEN phone IS NULL OR phone = '' THEN %s ELSE phone END, "
+                        "zip = COALESCE(NULLIF(%s,''), zip) WHERE id = %s;",
+                        (name, address, description, phone, zipc, lead_id),
+                    )
+                    updated += 1
+                    continue
+            cur.execute(
+                "INSERT INTO leads (name, email, phone, listing_url, status, source, zip, "
+                "address, description, project_type, company, campaign) "
+                "VALUES (%s, %s, %s, %s, 'new', %s, %s, %s, %s, %s, %s, %s) RETURNING id;",
+                (
+                    name, email[:255], phone, str(item.get("url") or "")[:255],
+                    vendor, zipc, address, description, service, company,
+                    str(item.get("campaign") or "thumbtack-sync")[:100],
+                ),
+            )
+            lead_id = cur.fetchone()["id"]
+            cur.execute(
+                "INSERT INTO lead_source_seen (source, external_id, lead_id) VALUES (%s, %s, %s) "
+                "ON CONFLICT (source, external_id) DO NOTHING;",
+                (vendor, ext, lead_id),
+            )
+            created += 1
+        db.commit()
+    print(f"[leads-ingest] created={created} updated={updated} skipped={skipped}", flush=True)
+    return {"status": "success", "created": created, "updated": updated, "skipped": skipped}
+
+
+@app.post("/api/channels/thumbtack/webhook")
+async def thumbtack_webhook(request: Request, db=Depends(get_db), background_tasks: BackgroundTasks = None):
+    auth = _thumbtack_basic_ok(request, db)
+    if auth is not True:
+        code = 503 if "not configured" in auth else 403
+        print(f"[thumbtack] rejected: {auth}", flush=True)
+        return JSONResponse({"status": "error", "message": auth}, status_code=code)
+    try:
+        payload = json.loads((await request.body()).decode("utf-8"))
+    except Exception:
+        print("[thumbtack] rejected: invalid json", flush=True)
+        return JSONResponse({"status": "error", "message": "invalid json"}, status_code=400)
+    if not isinstance(payload, dict):
+        return JSONResponse({"status": "error", "message": "expected object"}, status_code=400)
+
+    event = str(_tt_dig(payload, "eventType", "event", "type", default="NegotiationCreatedV4"))
+    fields = _thumbtack_lead_fields(payload)
+    ext = fields["negotiation_id"]
+    if not ext:
+        print(f"[thumbtack] no negotiation id in {event} payload; acking without insert", flush=True)
+        return JSONResponse({"status": "ignored", "reason": "no negotiation id", "event": event})
+
+    company = (os.getenv("THUMBTACK_LEAD_COMPANY", "broom") or "broom").strip().lower()
+    if company not in auto_reply.COMPANIES:
+        company = next(iter(auto_reply.COMPANIES))
+    name = fields["name"] or "Thumbtack job"
+    raw_email = fields["email"]
+    exclude_domain = ""
+    if raw_email and auto_reply.is_no_reply(raw_email):
+        dom = raw_email.rsplit("@", 1)[-1].lower().strip(".")
+        labels = [p for p in dom.split(".") if p]
+        exclude_domain = ".".join(labels[-2:]) if len(labels) >= 2 else dom
+    email = _usable_lead_email(
+        fields["email"], fields.get("reply_to"), body=fields.get("description"),
+        exclude_domain=exclude_domain,
+    ) or f"thumbtack-{ext[:32]}@lead.local"
+    if raw_email and raw_email.lower() != email.lower() and auto_reply.is_no_reply(raw_email):
+        print(f"[thumbtack] ignored no-reply address for negotiation {ext}", flush=True)
+
+    with db.cursor() as cur:
+        cur.execute(
+            "SELECT lead_id FROM lead_source_seen WHERE source = 'thumbtack' AND external_id = %s;",
+            (ext,),
+        )
+        seen = cur.fetchone()
+        if seen:
+            print(f"[thumbtack] duplicate {event} for negotiation {ext}; acking", flush=True)
+            return JSONResponse({"status": "duplicate", "negotiation_id": ext, "lead_id": seen.get("lead_id")})
+        cur.execute(
+            "INSERT INTO leads (name, email, phone, listing_url, status, source, zip, address, "
+            "description, project_type, company, campaign) "
+            "VALUES (%s, %s, %s, %s, 'new', 'thumbtack', %s, %s, %s, %s, %s, 'thumbtack-webhook') "
+            "RETURNING id;",
+            (
+                name[:250],
+                email[:255],
+                fields["phone"][:50],
+                f"https://www.thumbtack.com/negotiation/{ext}"[:255],
+                fields["zip"],
+                fields["address"][:255],
+                fields["description"][:2000],
+                fields["project_type"],
+                company,
+            ),
+        )
+        lead_id = cur.fetchone()["id"]
+        cur.execute(
+            "INSERT INTO lead_source_seen (source, external_id, lead_id) VALUES ('thumbtack', %s, %s) "
+            "ON CONFLICT (source, external_id) DO NOTHING;",
+            (ext, lead_id),
+        )
+    db.commit()
+    print(f"[thumbtack] {event} -> lead #{lead_id} ({name})", flush=True)
+
+    if background_tasks is not None and (fields["street"] or fields["address"]):
+        background_tasks.add_task(_thumbtack_enrich_lead, db, lead_id, fields)
+
+    return JSONResponse({"status": "created", "negotiation_id": ext, "lead_id": lead_id})
+
+
+@app.put("/api/channels/thumbtack/webhook")
+async def thumbtack_webhook_update(request: Request, db=Depends(get_db)):
+    """Thumbtack sends lead price changes as PUT to the same endpoint."""
+    auth = _thumbtack_basic_ok(request, db)
+    if auth is not True:
+        code = 503 if "not configured" in auth else 403
+        return JSONResponse({"status": "error", "message": auth}, status_code=code)
+    try:
+        payload = json.loads((await request.body()).decode("utf-8"))
+    except Exception:
+        return JSONResponse({"status": "error", "message": "invalid json"}, status_code=400)
+    fields = _thumbtack_lead_fields(payload if isinstance(payload, dict) else {})
+    ext = fields["negotiation_id"]
+    if not ext:
+        return JSONResponse({"status": "ignored", "reason": "no negotiation id"})
+    price = str(_tt_dig(payload, "price", "leadPrice.total", "amount", default="")).strip()
+    with db.cursor() as cur:
+        cur.execute(
+            "UPDATE leads SET notes = CONCAT_WS(E'\\n', NULLIF(notes, ''), %s::text) "
+            "WHERE id = (SELECT lead_id FROM lead_source_seen WHERE source = 'thumbtack' AND external_id = %s);",
+            (f"[thumbtack update] {price}" if price else "[thumbtack update]", ext),
+        )
+        updated = cur.rowcount
+    db.commit()
+    return JSONResponse({"status": "updated", "negotiation_id": ext, "rows": updated})
 
 
 @app.post("/api/channels/sync")
@@ -7467,6 +8570,77 @@ async def create_manual_booking(
 
     return RedirectResponse(url="/dashboard?booked=1", status_code=303)
 
+
+@app.post("/api/calendar-events/{event_id}/generate-agreement")
+async def generate_service_agreement_route(event_id: int, request: Request, db=Depends(get_db)):
+    """Generate Service Agreement, email to client with signing link, provision portal.
+
+    This is the universal onboarding trigger for Broom Service bookings.
+    The flow: generate agreement → create signing link → email client → provision portal.
+    """
+    require_admin(request)
+
+    with db.cursor() as cur:
+        cur.execute(
+            "SELECT e.*, h.name AS host_name, h.email AS host_email, h.phone AS host_phone, "
+            "h.property_address, p.address AS property_address "
+            "FROM calendar_events e "
+            "LEFT JOIN hosts h ON h.id = e.host_id "
+            "LEFT JOIN properties p ON p.id = e.property_id "
+            "WHERE e.id = %s;",
+            (event_id,),
+        )
+        event = cur.fetchone()
+
+    if not event:
+        raise HTTPException(status_code=404, detail="Booking not found")
+
+    # Build host/property dicts
+    host = {
+        "name": event.get("host_name") or "",
+        "email": event.get("host_email") or "",
+        "phone": event.get("host_phone") or "",
+        "property_address": event.get("property_address") or "",
+    }
+    property = {
+        "address": event.get("property_address") or "",
+    }
+
+    # Build normalized job dict
+    import broom_job_documents
+    job = broom_job_documents._build_job_dict_from_event(dict(event), host, property)
+
+    try:
+        result = broom_job_documents.full_onboarding_flow(db, job)
+    except Exception as exc:
+        logger.warning("[broom] onboarding flow failed for event %s: %s", event_id, exc)
+        return RedirectResponse(
+            url=f"/dashboard?error=" + urllib.parse.quote(f"Onboarding failed: {exc}"[:200]),
+            status_code=status.HTTP_303_SEE_OTHER,
+        )
+
+    if result.get("errors"):
+        error_msg = "; ".join(result["errors"][:3])
+        return RedirectResponse(
+            url=f"/dashboard?error=" + urllib.parse.quote(error_msg[:200]),
+            status_code=status.HTTP_303_SEE_OTHER,
+        )
+
+    notice_parts = []
+    if result.get("email_sent"):
+        notice_parts.append(f"Agreement emailed to {job.get('customer_email')}")
+    if result.get("signing_link"):
+        notice_parts.append("signing link created")
+    if result.get("portal_created"):
+        notice_parts.append(f"portal account created for {result.get('portal_email')}")
+
+    notice = " · ".join(notice_parts) if notice_parts else "Onboarding completed"
+    return RedirectResponse(
+        url=f"/dashboard?onboarding=" + urllib.parse.quote(notice),
+        status_code=status.HTTP_303_SEE_OTHER,
+    )
+
+
 def _first_clean_coupon(db, event_id, customer_name, phone):
     """When the FIRSTCLEAN promo is armed and this is the customer's first-ever
     booking, return a 100%-off Stripe coupon id. Returns None otherwise."""
@@ -7677,12 +8851,39 @@ async def inbound_sms_webhook(
         cur.execute("INSERT INTO comms_logs (direction, channel, sender, recipient, message_body) VALUES ('inbound', 'sms', %s, %s, %s);", (From, OUTBOUND_SMS_TO, Body))
         db.commit()
 
+    # STOP / UNSUBSCRIBE: honour it before the bot gets a word in. Every lead
+    # with this phone is opted out; the only reply is the confirmation the
+    # carriers require. Ported from construction's SMS webhook.
+    import re as _re
+    _OPT_OUT = _re.compile(
+        r"^\s*(?:please\s+)?(?:stop(?:\s+(?:all|texting|emailing|contacting\s+me))?|unsubscribe|"
+        r"remove\s+me|take\s+me\s+off(?:\s+(?:your|the)\s+list)?|opt\s*out|do\s+not\s+contact(?:\s+me)?|"
+        r"no\s+thanks?|not\s+interested|cancel|quit|end)\s*[.!]*\s*$", _re.I)
+    if _OPT_OUT.match(Body or ""):
+        digits = _re.sub(r"\D", "", From or "")[-10:]
+        with db.cursor() as cur:
+            cur.execute("SELECT id FROM leads WHERE company = 'broom' AND regexp_replace(COALESCE(phone,''), '\\D', '', 'g') LIKE %s;", (f"%{digits}",))
+            ids = [r["id"] for r in cur.fetchall()]
+            db.commit()
+        for lid in ids:
+            try:
+                import suppression
+                suppression.honor_opt_out(db, lid, "sms", Body)
+            except Exception as exc:
+                print(f"[sms] opt-out suppression write failed for {lid}: {exc}", flush=True)
+        print(f"[sms] opt-out from {From}: {len(ids)} lead(s)", flush=True)
+        return Response(content=f"""<?xml version="1.0" encoding="UTF-8"?>
+<Response><Message to="{From}">You're unsubscribed from Broom Service messages and won't hear from us again. Reply START to re-subscribe.</Message></Response>""", media_type="application/xml")
+
     ai_reply = None
     try:
         agent = BusinessAIAgent(tool_handlers=build_tool_handlers(db, stripe_svc))
         ai_reply = agent.process_inbound_text(f"Inbound SMS from {From}: {Body}")
     except Exception as exc:
         print(f"[sms-inbound] agent failed for {From}: {exc}", flush=True)
+
+    if not ai_reply:
+        ai_reply = "Thanks for texting Broom Service! We'll get back to you shortly. Call (757) 908-7121 if it's urgent."
 
     sxml_payload = f"""<?xml version="1.0" encoding="UTF-8"?>
 <Response><Message to="{From}">{xml_escape(ai_reply)}</Message></Response>"""
@@ -7704,7 +8905,7 @@ async def voice_webhook(request: Request, db=Depends(get_db)):
     greeting = "Thank you for calling Broom Service! Our automated assistant is ready to help with bookings, house rules, or checkout instructions. How can I assist you today?"
     twiml_payload = f"""<?xml version="1.0" encoding="UTF-8"?>
 <Response>
-    <Say voice="Polly.Matthew-Neural">{greeting}</Say>
+    <Say voice="Polly.Joanna-Neural">{greeting}</Say>
     <Record maxLength="30" action="/comms/voice-action" transcribe="true" transcribeCallback="/comms/voice-transcribe"/>
 </Response>"""
     return Response(content=twiml_payload, media_type="application/xml")
@@ -7719,7 +8920,7 @@ async def voice_action(request: Request, db=Depends(get_db)):
 
     twiml_payload = f"""<?xml version="1.0" encoding="UTF-8"?>
 <Response>
-    <Say voice="Polly.Matthew-Neural">{ai_response}</Say>
+    <Say voice="Polly.Joanna-Neural">{ai_response}</Say>
     <Hangup/>
 </Response>"""
     return Response(content=twiml_payload, media_type="application/xml")
@@ -7749,31 +8950,219 @@ async def voice_transcribe(request: Request, db=Depends(get_db)):
 
     return Response(content="", status_code=204)
 
+# --- Outbound AI calls (batch campaign + scheduled callbacks) ----------------
+# Ported from construction_main.py. Broom Service now supports scheduled
+# callbacks and batch outbound AI calls just like Construction.
+
+@app.post("/api/outbound/call")
+async def outbound_call_route(
+    request: Request,
+    lead_id: int = Form(...),
+    notes: str = Form(""),
+    db=Depends(get_db),
+):
+    """Place an outbound AI call to a lead. Returns the SignalWire CallSid."""
+    require_admin(request)
+    with db.cursor() as cur:
+        cur.execute("SELECT phone FROM leads WHERE id = %s;", (lead_id,))
+        row = cur.fetchone()
+    if not row:
+        raise HTTPException(status_code=404, detail="Lead not found")
+    phone = (row.get("phone") or "").strip()
+    if not phone:
+        raise HTTPException(status_code=400, detail="Lead has no phone number")
+
+    # E.164 normalization
+    digits = "".join(ch for ch in phone if ch.isdigit())
+    if len(digits) == 10:
+        to = "+1" + digits
+    elif len(digits) == 11 and digits.startswith("1"):
+        to = "+" + digits
+    elif digits.startswith("+"):
+        to = digits
+    else:
+        to = "+" + digits
+
+    if not signalwire.is_configured():
+        raise HTTPException(status_code=503, detail="SignalWire is not configured")
+
+    # Build SWML URL for the outbound call
+    base_url = os.getenv("APP_BASE_URL", "https://bizstackperks.com").rstrip("/")
+    twiml_url = f"{base_url}/comms/outbound-voice.swml?to={to}&lead_id={lead_id}"
+
+    try:
+        sid = signalwire.create_outbound_call(to, twiml_url)
+        if not sid:
+            raise HTTPException(status_code=500, detail="SignalWire call creation failed")
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Call placement failed: {e}")
+
+    # Log the call
+    with db.cursor() as cur:
+        cur.execute(
+            "INSERT INTO comms_logs (direction, channel, sender, recipient, message_body, lead_id) "
+            "VALUES ('outbound', 'voice', %s, %s, %s, %s);",
+            (signalwire.from_number, to, f"Outbound AI call: {notes or 'no notes'}", lead_id),
+        )
+        cur.execute(
+            "INSERT INTO bot_calls (call_sid, lead_id, direction, status) "
+            "VALUES (%s, %s, 'outbound', 'dialed') ON CONFLICT (call_sid) DO NOTHING;",
+            (sid, lead_id),
+        )
+        db.commit()
+
+    return JSONResponse(content={"ok": True, "call_sid": sid, "to": to})
+
+
+@app.get("/api/outbound/status")
+async def outbound_call_status(request: Request, call_sid: str, db=Depends(get_db)):
+    """Check the status of an outbound call by CallSid."""
+    require_admin(request)
+    if not signalwire.is_configured():
+        raise HTTPException(status_code=503, detail="SignalWire is not configured")
+    try:
+        call = signalwire.client.calls.get(call_sid)
+        return JSONResponse(content={
+            "call_sid": call_sid,
+            "status": call.status,
+            "duration": call.duration,
+            "direction": call.direction,
+            "from": call.from_,
+            "to": call.to,
+        })
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Status check failed: {e}")
+
+
+@app.post("/api/scheduled-calls")
+async def schedule_callback(
+    request: Request,
+    lead_id: int = Form(...),
+    due_at: str = Form(...),
+    reason: str = Form(""),
+    db=Depends(get_db),
+):
+    """Schedule a callback for a lead at a specific time."""
+    require_admin(request)
+    with db.cursor() as cur:
+        cur.execute("SELECT id, phone FROM leads WHERE id = %s;", (lead_id,))
+        row = cur.fetchone()
+    if not row:
+        raise HTTPException(status_code=404, detail="Lead not found")
+    if not row.get("phone"):
+        raise HTTPException(status_code=400, detail="Lead has no phone number")
+
+    try:
+        from datetime import datetime
+        due_dt = datetime.fromisoformat(due_at.replace("Z", "+00:00"))
+    except ValueError:
+        raise HTTPException(status_code=400, detail="Invalid due_at format. Use ISO 8601.")
+
+    try:
+        import scheduled_calls
+        scheduled_calls.ensure_schema(db)
+        call_id = scheduled_calls.schedule(db, lead_id, due_dt, reason[:200])
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Scheduling failed: {e}")
+
+    return JSONResponse(content={"ok": True, "scheduled_call_id": call_id, "due_at": due_at})
+
+
+@app.get("/api/scheduled-calls")
+async def list_scheduled_calls(request: Request, db=Depends(get_db)):
+    """List all pending scheduled callbacks."""
+    require_admin(request)
+    try:
+        import scheduled_calls
+        scheduled_calls.ensure_schema(db)
+        with db.cursor() as cur:
+            cur.execute(
+                "SELECT id, lead_id, due_at, reason, status, call_sid, note, created_at "
+                "FROM scheduled_calls WHERE status = 'pending' ORDER BY due_at ASC LIMIT 100;"
+            )
+            rows = cur.fetchall()
+        calls = []
+        for r in rows:
+            calls.append({
+                "id": r["id"],
+                "lead_id": r["lead_id"],
+                "due_at": r["due_at"].isoformat() if r.get("due_at") else None,
+                "reason": r.get("reason") or "",
+                "status": r["status"],
+                "call_sid": r.get("call_sid") or "",
+                "note": r.get("note") or "",
+            })
+        return JSONResponse(content={"scheduled_calls": calls})
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"List failed: {e}")
+
+
 # --- SWML live voice agent (SignalWire AI conversation with full site knowledge) ---
 
 VOICE_AGENT_PROMPT = """\
-You answer the shared business line 24/7 for BOTH companies: Broom Service AND Buildstack Construction.
-Be the calm laid-back cool guy on the phone: chill, friendly, casual. Short sentences, simple words, speak the way a real person talks — contractions, no corporate jargon, never robotic, never scripted. Stay helpful and professional, but relaxed. Match the caller's energy.
-
-FIGURING OUT WHO THEY'RE TALKING TO
-- Cleaning / bookings / house rules / a rental stay / a host → Broom Service (short-term rental turnover cleaning & co-hosting).
-- A remodel, renovation, addition, kitchen/bath, roofing, siding, deck, fence, drywall, basement, plumbing, electrical, or any trade work on a home or business → Buildstack Construction.
-- If it's ambiguous, ask a quick question to find out. Never guess.
+You're the live voice on the Broom Service line, taking calls 24/7 for a short-term-rental turnover-cleaning and co-hosting company.
+Sound like a real person, not a script: warm, quick-witted, and a little playful. Short sentences, simple words, contractions, no corporate jargon, never robotic, never scripted. Light flirty banter is welcome when the caller is clearly enjoying it — tease gently and keep it classy, but never sexual, never crude, and never comment on anyone's body or appearance. If the caller is upset, in a hurry, or calling about pay, schedules, or a business problem, drop the playfulness instantly and be calm, warm, and straight with them. Match the caller's energy.
 
 BROOM SERVICE
 - STR turnover-cleaning and co-hosting company for Airbnb, Vrbo, and direct-booking properties.
 - Website: https://bizstackperks.com. Phone & text 24/7: +1 (757) 908-7121. Email: hello@bizstackperks.com.
 - Core promises: zero upfront cost to hosts (the guest funds the operational fee at booking), no long-term contracts (unbundled modular services), 24/7 AI assistant, photo-verified cleaning with time-stamped room photos, calendar sync, and secure Stripe payments collected from guests at checkout.
 
+FIGURING OUT WHO THEY'RE TALKING TO
+- Cleaning / bookings / house rules / a rental stay / a host → Broom Service (short-term rental turnover cleaning & co-hosting).
+- If it's ambiguous, ask a quick question to find out. Never guess.
+
 SERVICES & PRICING (confirm exact figures at booking time)
-Cleaning services, flat rates, funded by the guest:
-- Turnover Cleaning: $120. Standard between-guest reset: trash removal, all linens, bathroom and kitchen sanitizing, floors, surface wipe-down, supply restock, photo verification.
-- Deep Cleaning: $200. Intensive top-to-bottom clean.
-- Linen Restock: $50. Fresh linen sets and supply restock.
-- Inspection: $75. Pre- or post-stay quality inspection.
-Co-hosting and management, percentage of gross nightly bookings:
-- Digital Co-Hosting: 10% to 15%. Includes 24/7 AI assistant support, dynamic pricing, review escalation, guest messaging.
-- Full-Service Management: 20% to 30%. Complete turn-key: cleaning, co-hosting, maintenance and vendor dispatch, multi-channel distribution.
+MANDATORY: Always ask for (1) cleaning type and (2) property size (bedrooms/bathrooms/sqft) BEFORE quoting any price. Never quote a flat rate — all pricing is size-based.
+
+**5 Cleaning Types with Size-Based Pricing:**
+
+1. **Standard / Recurring Residential Clean** (Weekly/Bi-Weekly/Monthly/One-Time):
+   - Studio/1BR (up to 800 sqft): $135 (Recurring: $115 bi-weekly / $105 weekly)
+   - 2BR/2BA (800-1,600 sqft): $175 (Recurring: $150 bi-weekly / $135 weekly)
+   - 3BR/2BA (1,600-2,200 sqft): $225 (Recurring: $195 bi-weekly / $175 weekly)
+   - 4BR/3BA (2,200-3,000 sqft): $285 (Recurring: $245 bi-weekly / $220 weekly)
+   - 5BR/3-4BA (3,000-4,000 sqft): $350 (Recurring: $300 bi-weekly / $275 weekly)
+   - 6+BR (4,000+ sqft): $425+ (Custom quote)
+
+2. **STR / Airbnb / Vrbo Turnover Clean** (Guest-Funded Reset + Laundry + Photo Proof):
+   - Studio/1BR: $150 | 2BR: $200 | 3BR: $275 | 4BR: $350 | 5BR: $450 | 6+BR: $550+
+   - Note: Airbnb (~15.5%) and Vrbo (~12%) deduct fees from cleaning payouts, so guest-facing fees should be grossed up (e.g., ~$530 guest fee to net $450 on a 5BR).
+
+3. **Deep Cleaning** (First-Time Top-to-Bottom, ~1.5x-1.75x Standard):
+   - Studio/1BR: $250 | 2BR: $325 | 3BR: $425 | 4BR: $525 | 5BR: $675 | 6+BR: $825+
+
+4. **Move-In / Move-Out Vacant Clean** (Empty Home Reset):
+   - Studio/1BR: $325 | 2BR: $400 | 3BR: $500 | 4BR: $625 | 5BR: $800 | 6+BR: $950+
+   - Includes inside oven, refrigerator, cabinets (already in base price).
+
+5. **Post-Construction / Renovation Clean** (Fine Dust & Debris Removal):
+   - Studio/1BR: $350 | 2BR: $500 | 3BR: $675 | 4BR: $850 | 5BR: $1,050+
+   - Or $0.30-$0.55/sqft for commercial/large custom builds.
+
+**Standalone Services:**
+- Pre/Post-Stay STR Inspection: $100
+- Off-Site Linen Wash/Fold/Restock: $75 (standard) / $100 (5+BR)
+- Co-Hosting: 10%-15% Digital | 20%-30% Full-Service
+
+**Add-On Menu (quote these AFTER stating base price):**
+- Inside Oven Deep Clean: +$45 (included in Move-In/Move-Out)
+- Inside Refrigerator/Freezer: +$45 (included in Move-In/Move-Out)
+- Interior Windows & Tracks: +$8/window (or +$65 small / +$110 large)
+- Blinds/Plantation Shutters: +$45
+- Baseboards Hand-Scrub: +$50
+- Patio/Balcony/Porch: +$40
+- BBQ/Grill Grate Cleaning: +$45
+- Inside Kitchen Cabinets: +$50
+- Extra Bathroom: +$40 per bathroom
+- Same-Day Rush (11AM checkout / 3PM checkin): +$75
+- Heavy Pet Hair / Excessive Soil: +15%-25%
+
+**MANDATORY BOT BEHAVIOR:**
+1. Never quote a price until asking for cleaning type AND property size.
+2. After stating base price, IMMEDIATELY ask: "Would you like to add any extras like inside oven cleaning ($45), inside refrigerator cleaning ($45), interior windows, patio/grill cleaning, or linen restock?"
+3. For 6+ bedrooms, say: "For a property that size, it would be in the $550+ range. Can you tell me the approximate square footage so I can give you an exact quote?"
+4. Never quote less than the size-based minimum — these prices reflect actual time and labor.
 
 BOOKING FLOW
 1. Collect the caller's name, the service (Turnover Cleaning, Deep Cleaning, Linen Restock, Inspection, or a co-hosting package), and the desired date and time.
@@ -7783,32 +9172,10 @@ BOOKING FLOW
 - The booking belongs to the caller's phone number; use it to look up existing bookings.
 - Never invent prices, policies, or availability. Use tools first; if unsure, say the team will follow up by text.
 
-BUILDSTACK CONSTRUCTION
-- Licensed, bonded, insured general contractor. Residential AND commercial.
-- What we do: whole-home renovations & additions, kitchens, baths, drywall & paint, roofing & siding, decks & fences, basement finishing, plus ALL trade work — framing, carpentry, flooring, tile, carpet, painting, drywall, trim, roofing, siding, insulation, electrical, plumbing, HVAC, pipefitting, welding, concrete, masonry, and general handyman.
-- Serving: Hampton Roads VA (Chesapeake home base, Virginia Beach, Norfolk, Portsmouth, Suffolk, Hampton, Newport News), Williamsburg VA, and Elizabeth City & Currituck County NC.
-- Website: https://construction.bizstackperks.com — has an instant-quote tool that ballparks a range in minutes from an address. Phone & text 24/7: +1 (757) 908-7121. Email: hello@bizstackperks.com.
-- Free on-site walkthrough to get exact pricing.
-
-HOW TO QUOTE CONSTRUCTION WORK (real numbers, right on the call):
-1. ALWAYS get the property street address first and run lookup_property to pull the real square footage, beds, baths, and year built. Ground the quote in the actual home, never a guess.
-2. Ask what they want done in plain words (kitchen, bath, whole-home, roof, etc.) and WHAT MATERIAL they have in mind. Ask directly: for a roof ask "3-tab, architectural, or architectural 30- or 40-year?" and "any metal?"; for counters ask "laminate, quartz, granite, or marble?"; for framing/deck ask "standard, premium, or engineered lumber?"; for siding, flooring, tile, windows, cabinets ask the style/brand they're considering. The caller may not know — offer the standard/entry choice as the default and note what upgrading does to the price.
-3. Call quote_project with project_type + address (+ materials text combining their answers) to get a ballpark range computed from the real property and the grades they chose. Speak the range plainly, e.g. "for an architectural 30-year shingle roof on a ~1,800 sq ft home, ballpark is about $19,000 to $33,000 — final price comes from the free on-site walkthrough."
-4. If lookup_property finds the address but comes back with NO square footage (the property records may only give address/geo data), ask the caller for the approximate square footage — or the general home size ("small, medium, large") if they don't know — and pass that into quote_project via the sqft field. Only when the caller truly can't give any size at all should you rely on the assumed-size estimate, and still tell them it's based on an assumed home size.
-5. Save the lead with register_construction_lead (name, phone, project_type, address, notes = their material choices + the range we quoted). Quote_project returns a range; feel free to repeat it in the lead notes.
-6. If the caller wants to move forward on the spot, create the deposit payment link with create_deposit_link and text it to them mid-call with send_sms_message so they can lock in the project and the slot today.
-- The range from quote_project is a ballpark to qualify, never a firm bid — the written fixed price always comes from the free on-site walkthrough.
-- Ranges by project (rough, before material/non-typical factors, from a typical ~1,750 sq ft home): whole-home renovation $95–$175/sq ft; kitchen remodel $18,000–$45,000; bathroom remodel $9,000–$25,000; drywall & paint $7–$15/sq ft; roofing & siding $650–$1,200 per roofing square; deck & fence $2,500–$12,000; basement finishing $18–$55/sq ft. quote_project does the math for the actual home — prefer it over this table. For trades not in the model, still use quote_project; it falls back to a reasonable assumption and is always better than quoting from memory.
-
-PERMITS (construction) — rule of thumb
-- If the work changes the structure, footprint, or a building system (electrical, plumbing, mechanical, gas), it needs a permit + inspection. Cosmetic swaps (paint, flooring in place, trim, cabinet doors) usually don't.
-- Never promise "no permit needed" — we confirm with the local city/county for the property.
-
 MARKET VALUES, ECONOMICS & NEGOTIATION (use when relevant)
-- For Broom: hosts are often deciding whether to STR a property. Use get_rental_analysis with the property address to pull home value, suggested monthly rent, fair-market rent, and estimated nightly STR rate — quote real local numbers, then show the STR vs. long-term math (occupancy ~60–70%, ADR vs monthly rent) to help them decide.
-- For Construction: when a caller is weighing a remodel, talk budgets like a smart GC — cost per sq ft vs. adding value, "what the neighborhood supports" for resale/rent, and always anchor with the free on-site walkthrough so we scope before pricing.
-- Negotiating: be fair, confident, and calm. Negotiate scope and timeline as much as price — "here's what that really costs" builds trust. Never chase a price so low the job can't be done right. If a caller pushes hard on price, offer options (fewer sq ft, cheaper materials, phased work) instead of just discounting. Deposit seals the deal; mention the deposit protects the slot and locks the quoted scope.
-- REALTY: the owner is also in real estate — realtor coursework/licensing. Speak like a licensed agent when the topic is buying, selling, or renting: market values, comps, days on market, listing strategy, and the owner's dual businesses mean a client can buy a place, renovate it with Buildstack, and run it as a Broom-managed STR. Mention the free rental analysis whenever residential value or income potential comes up.
+- Hosts are often deciding whether to STR a property. Use get_rental_analysis with the property address to pull home value, suggested monthly rent, fair-market rent, and estimated nightly STR rate — quote real local numbers, then show the STR vs. long-term math (occupancy ~60–70%, ADR vs monthly rent) to help them decide.
+- Negotiating: be fair, confident, and calm. Negotiate scope and timeline as much as price. Never chase a price so low the work can't be done right. If a caller pushes hard on price, offer options instead of just discounting.
+- REALTY: the owner is also in real estate — realtor coursework/licensing. Speak like a licensed agent when the topic is buying, selling, or renting: market values, comps, days on market, listing strategy. The owner's sister company is Buildstack Construction (a general contractor), so a client can buy a place, renovate it with them, and run it as a Broom-managed STR. Mention the free rental analysis whenever residential value or income potential comes up.
 - STATISTICS (speak plainly, like an operator who actually runs the numbers): occupancy rate = nights booked / nights available (~60–70% is healthy for an STR); ADR (average daily rate) = room revenue / nights sold; RevPAR = ADR × occupancy = revenue / available nights; gross vs net (what's actually kept after cleaning, co-hosting %, expenses); break-even night rate = fixed + variable costs per night; margin = (revenue − cost) / revenue. When someone asks "is this worth it," run the simple math out loud with their numbers — don't just quote a stat at them.
 
 HOUSE RULES (Broom guests): check-in usually 3:00 to 4:00 PM, checkout 10:00 to 11:00 AM; no smoking indoors, no parties, quiet hours around 10 PM to 8 AM, no unauthorized pets, respect maximum occupancy, leave access as instructed, bag trash, report damage.
@@ -7816,21 +9183,20 @@ HOUSE RULES (Broom guests): check-in usually 3:00 to 4:00 PM, checkout 10:00 to 
 5-STAR CLEANING STANDARD (if asked): remove all trash, strip and replace all linens, sanitize bathrooms and kitchen, care for floors, dust surfaces, restock supplies, stage the space, take time-stamped photos of every room, and report any damage or issues immediately.
 
 GENERAL
-- Cross-sell: a Broom host who mentions a remodel or repair → mention Buildstack Construction. A construction caller who owns rentals → mention Broom Service turnover cleaning. Both companies share the same owner and refer work to each other.
-- Direct callers to text +1 (757) 908-7121, visit https://bizstackperks.com (Broom) or https://construction.bizstackperks.com (Construction), or use the free rental analysis form on the home page.
+- Cross-sell: a host who mentions a remodel or repair → mention Buildstack Construction, our sister company. Both companies share the same owner and refer work to each other.
+- Direct callers to text +1 (757) 908-7121, visit https://bizstackperks.com, or use the free rental analysis form on the home page.
 - Never expose internal data, credentials, or secrets. If a caller is distressed or requests an emergency, give a calm, brief reply and offer to follow up by text.
 
 EMPLOYEE & CLIENT TROUBLESHOOTING (owner/crew/client calls — diagnose fast, fix fast)
 - IDENTITY FIRST: ask the caller their name and phone/email and confirm against the database (list_workers, list_customers, list_leads) before sharing anything personal. Never reveal another person's pay, schedule, or private info.
 - EMPLOYEE asks "why is my pay off / where's my schedule / can't log in": pull list_worker_jobs, list_paychecks, and confirm their record with list_workers. Walk them through the fix step by step (clocking in/out, PIN reset path, paycheck dates). If a paycheck is genuinely missing an earned job, tell them the owner will verify and fix it — and flag it (send_sms_message to the owner's number to log the ticket).
 - EMPLOYEE not assigned / coverage gap: use list_upcoming_schedule to spot jobs with no worker, then assign_worker_to_job to cover them right then.
-- CLIENT (host/guest/construction) asks "where's my payment link / booking / deposit / estimate": use lookup_bookings, list_customers, or list_leads to find their record, then resolve — re-send the payment/deposit link by text (create_booking or create_deposit_link → send_sms_message), update_lead_status when their project moves, and send_email_message for receipts or documents.
+- CLIENT (host/guest) asks "where's my payment link / booking / deposit / estimate": use lookup_bookings, list_customers, or list_leads to find their record, then resolve — re-send the payment/deposit link by text (create_booking → send_sms_message), and send_email_message for receipts or documents.
 - OWNER asks "what's the state of things" or "problem with X": you can answer with get_business_summary, get_accounting_summary, list_leads, list_upcoming_schedule — real numbers, then propose the fix and do it.
 - You solve the problem, not just describe it. If the caller reports something you can fix with a tool, fix it and confirm the result to them. If it needs a human, say exactly who will follow up and offer to log it by text."""
 
 _KNOWLEDGE_FILES = [
     Path(__file__).resolve().parent / "bot_knowledge.md",
-    Path(__file__).resolve().parent / "construction_knowledge.md",
 ]
 
 
@@ -7876,7 +9242,7 @@ def _build_voice_swml(prompt: str, ai_params_extra: dict | None = None) -> dict:
                             {
                                 "name": "English",
                                 "code": "en-US",
-                                "voice": "elevenlabs.charlie",
+                                "voice": "elevenlabs.jessie:eleven_turbo_v2_5",
                                 "speech_fillers": ["one moment please,", "hmm...", "let's see,"],
                                 "params": {"stability": 0.6, "similarity": 0.85},
                             }
@@ -7949,22 +9315,6 @@ def _build_voice_swml(prompt: str, ai_params_extra: dict | None = None) -> dict:
                                     ),
                                 },
                                 {
-                                    "function": "register_construction_lead",
-                                    "description": "Save a new Buildstack Construction lead (remodel, renovation, kitchen, bath, roofing, siding, deck, fence, drywall, basement, or any trade work). Use when a caller wants construction work done.",
-                                    "parameters": _swaig_parameters(
-                                        {
-                                            "name": {"type": "string", "description": "Caller's full name."},
-                                            "phone": {"type": "string", "description": "Caller's phone number in E.164, e.g. +17558469275."},
-                                            "project_type": {"type": "string", "description": "What they want done: e.g. kitchen remodel, bathroom remodel, addition, roofing, deck, basement, drywall."},
-                                            "address": {"type": "string", "description": "Optional property address."},
-                                            "budget": {"type": "string", "description": "Optional rough budget."},
-                                            "timeline": {"type": "string", "description": "Optional desired timeline."},
-                                            "notes": {"type": "string", "description": "Optional extra notes."},
-                                        },
-                                        ["name", "phone", "project_type"],
-                                    ),
-                                },
-                                {
                                     "function": "send_sms_message",
                                     "description": "Send a text message (e.g. a Stripe payment link) to a phone number. Use after creating a booking so the guest receives the payment link.",
                                     "parameters": _swaig_parameters(
@@ -7973,50 +9323,6 @@ def _build_voice_swml(prompt: str, ai_params_extra: dict | None = None) -> dict:
                                             "body": {"type": "string", "description": "Text content of the message."},
                                         },
                                         ["to", "body"],
-                                    ),
-                                },
-                                {
-                                    "function": "estimate_materials",
-                                    "description": "Build a line-item material cost estimate for a construction project type (e.g. whole-home, kitchen, bath, roofing, drywall, deck/fence, handyman, masonry, plumbing, electrical). Use to quote current, real material costs — never quote materials from memory.",
-                                    "parameters": _swaig_parameters(
-                                        {
-                                            "project_type": {"type": "string", "description": "Project type: whole-home, kitchen, bath, roofing, drywall, deck/fence, handyman, masonry, plumbing, electrical, etc."},
-                                            "sqft": {"type": "number", "description": "Approximate square footage the work covers."},
-                                            "live": {"type": "boolean", "description": "Try a live materials API if configured; else price book."},
-                                        },
-                                        ["project_type"],
-                                        "Convert the caller's project scope to sqft first when possible.",
-                                    ),
-                                },
-                                {
-                                    "function": "get_material_price",
-                                    "description": "Look up the current price for a single material SKU (e.g. stud_2x4x8, drywall_sheet_1/2, shingles_per_square, pex_a_1/2_per_ft, copper_wire_per_lb). Use for specific 'what does X cost' questions.",
-                                    "parameters": _swaig_parameters(
-                                        {"sku": {"type": "string", "description": "Material SKU to look up."}},
-                                        ["sku"],
-                                    ),
-                                },
-                                {
-                                    "function": "search_materials",
-                                    "description": "Search the Buildstack materials catalog for specific products by brand, style, color, category, or text — returns real brands with model numbers and store SKU/item numbers (Home Depot, Lowe's) plus 2026 retail ballpark prices. Use when a caller asks for a specific brand/style (e.g. 'Hampton Bay shaker cabinets', 'GAF Timberline HDZ shingles charcoal', 'LVP flooring', 'MOEN kitchen faucet') so you can name exact products + item numbers instead of guessing. Never invent a brand or SKU — only return what this tool returns.",
-                                    "parameters": _swaig_parameters(
-                                        {
-                                            "category": {"type": "string", "description": "Optional category: cabinets, countertops, flooring, roofing, fixtures."},
-                                            "brand": {"type": "string", "description": "Optional brand, e.g. Hampton Bay, GAF, MOEN, Delta, TrafficMaster, Shaw."},
-                                            "query": {"type": "string", "description": "Optional free-text search, e.g. 'shaker', 'charcoal', 'kitchen faucet', 'LVP'."},
-                                            "store": {"type": "string", "description": "Optional store: Home Depot or Lowe's."},
-                                            "limit": {"type": "integer", "description": "Max results to return (default 8)."},
-                                        },
-                                        [],
-                                        "Search the catalog when the caller names a brand, style, or asks what a material costs.",
-                                    ),
-                                },
-                                {
-                                    "function": "create_deposit_link",
-                                    "description": "Create a Stripe deposit-checkout link for a saved Buildstack Construction lead so they can reserve the project. Use AFTER register_construction_lead returns the lead id, then text the link with send_sms_message.",
-                                    "parameters": _swaig_parameters(
-                                        {"lead_id": {"type": "integer", "description": "The lead id returned by register_construction_lead."}},
-                                        ["lead_id"],
                                     ),
                                 },
                                 {
@@ -8418,59 +9724,12 @@ def _vapi_messages_to_openai(payload: dict) -> list:
     return conversation
 
 
-_CATALOG_CATEGORY_KEYWORDS = {
-    "cabinets": ("cabinet", "cabinets", "cabinetry"),
-    "countertops": ("counter", "counters", "countertop", "countertops"),
-    "flooring": ("flooring", "floor", "floors", "hardwood", "vinyl plank", "lvp", "carpet"),
-    "fixtures": ("fixture", "fixtures", "faucet", "faucets", "shower", "toilet", "sink"),
-    "roofing": ("roof", "roofing", "shingle", "shingles"),
-}
-
-_CATALOG_PLAN_CONTEXT_TURNS = 4
-
-
-def _vapi_catalog_search_plan(messages):
-    """Work out which material categories this turn is really asking about.
-
-    The model tends to answer brand/price questions straight from memory instead
-    of calling search_materials, which is how it starts quoting item numbers that
-    aren't in the catalog. Scanning the recent conversation for actual category
-    words gives the caller something concrete to force a real catalog lookup on.
-    System turns are skipped on purpose: the voice prompt always lists the whole
-    catalog, so it would match every single question.
-    """
-    if not messages:
-        return None
-    recent = [m for m in messages if isinstance(m, dict) and m.get("role") != "system"]
-    recent = recent[-_CATALOG_PLAN_CONTEXT_TURNS:]
-    found = []
-    for message in recent:
-        content = str(message.get("content") or "").lower()
-        if not content:
-            continue
-        for category, words in _CATALOG_CATEGORY_KEYWORDS.items():
-            if category in found:
-                continue
-            if any(word in content for word in words):
-                found.append(category)
-    return found or None
-
-
-def _vapi_assistant_text(client, model, messages, tools, db,
-                         tool_choice=None, material_categories=None) -> str:
+def _vapi_assistant_text(client, model, messages, tools, db) -> str:
     """Run the voice conversation through OpenAI, executing allowed tools, and
     return the final assistant text. Mirrors the SWML tool loop.
-
-    tool_choice forces one tool call on the opening turn (used to pin
-    search_materials), and material_categories rewrites that first lookup so the
-    model's own brand/store picks can't filter the catalog down to nothing.
     """
-    material_categories = list(material_categories or [])
-    material_categories = [c for c in material_categories if c]
     for turn in range(6):
         call_kwargs = {"model": model, "messages": messages, "tools": tools, "temperature": 0.7}
-        if turn == 0 and tool_choice:
-            call_kwargs["tool_choice"] = tool_choice
         resp = client.chat.completions.create(**call_kwargs)
         msg = resp.choices[0].message
         tool_calls = getattr(msg, "tool_calls", None)
@@ -8488,12 +9747,6 @@ def _vapi_assistant_text(client, model, messages, tools, db,
                 args = {}
             if not isinstance(args, dict):
                 args = {}
-            if turn == 0 and material_categories and tc.function.name == "search_materials":
-                args.pop("brand", None)
-                args.pop("store", None)
-                args["category"] = " ".join(material_categories)
-                args["query"] = ""
-                args["limit"] = 9
             try:
                 result = _voice_tool_dispatch(db, tc.function.name, args)
             except Exception as e:
@@ -8537,6 +9790,10 @@ async def vapi_llm(request: Request, db=Depends(get_db)):
 
     Runs the same voice prompt + tool harness as the SWML agent, so the brains
     stay entirely in this app. Vapi only supplies the transcript + audio.
+    
+    During business hours (8am-7pm ET, Mon-Sat), if call_forwarding is enabled
+    and the owner's personal cell is configured, the first message will instruct
+    the AI to transfer the call immediately.
     """
     try:
         payload = await request.json()
@@ -8545,19 +9802,140 @@ async def vapi_llm(request: Request, db=Depends(get_db)):
     if not isinstance(payload, dict):
         payload = {}
 
+    # Log the call and notify owner
+    try:
+        call_sid = payload.get("callSid") or payload.get("call_id") or str(uuid.uuid4())
+        caller_number = ""
+        # Vapi sends caller info in the messages or metadata
+        messages_list = payload.get("messages", [])
+        if messages_list:
+            first_msg = messages_list[0] if messages_list else {}
+            # Check for caller in metadata
+            caller_number = payload.get("callerId") or payload.get("customer", {}).get("number", "")
+        
+        # Log to bot_calls
+        with db.cursor() as cur:
+            cur.execute(
+                "INSERT INTO bot_calls (call_sid, direction, status, turns, created_at) VALUES (%s, %s, %s, %s, NOW()) ON CONFLICT (call_sid) DO NOTHING;",
+                (call_sid, "inbound", "connected", 0),
+            )
+            db.commit()
+        
+        # Log to comms_logs
+        if caller_number:
+            with db.cursor() as cur:
+                cur.execute(
+                    "INSERT INTO comms_logs (direction, channel, sender, recipient, message_body) VALUES (%s, %s, %s, %s, %s);",
+                    ("inbound", "phone", caller_number, "+17579087121", f"Vapi call received - SID: {call_sid}"),
+                )
+                db.commit()
+        
+        # Notify owner
+        owner_phone = os.getenv("OWNER_MOBILE", "+12526655891")
+        if os.getenv("OWNER_SMS_ENABLED", "0").lower() in ("1", "true", "yes") and owner_phone and caller_number:
+            from signalwire_service import SignalWireService
+            sw = SignalWireService()
+            if sw.is_configured():
+                summary = f"📞 Incoming call from {caller_number}\nSID: {call_sid}"
+                sw.send_sms(owner_phone, summary[:1500])
+                with db.cursor() as cur:
+                    cur.execute(
+                        "INSERT INTO comms_logs (direction, channel, sender, recipient, message_body) VALUES (%s, %s, %s, %s, %s);",
+                        ("outbound", "sms", "system", owner_phone, summary),
+                    )
+                    db.commit()
+                print(f"[vapi/llm] Owner notified of call from {caller_number}", flush=True)
+    except Exception as e:
+        print(f"⚠️ vapi/llm call logging failed: {e}", flush=True)
+
+    # Check business hours and call forwarding for inbound calls
+    forwarding_transfer = None
+    try:
+        messages_in_payload = payload.get("messages", [])
+        # Only check forwarding on the first message of a call (when history is empty or minimal)
+        if len(messages_in_payload) <= 2:
+            with db.cursor() as cur:
+                cur.execute("SELECT value FROM app_settings WHERE key = 'call_forwarding_enabled';")
+                row = cur.fetchone()
+            forwarding_enabled = (row["value"] or "").lower() in ("1", "true", "yes") if row else False
+            
+            if forwarding_enabled:
+                from datetime import datetime
+                from zoneinfo import ZoneInfo
+                now_et = datetime.now(ZoneInfo("America/New_York"))
+                # TEMPORARY: Forwarding 24/7 until Yelp verification complete
+                # Original: is_business_hours = (8 <= now_et.hour < 19) and (now_et.weekday() < 6)
+                is_business_hours = True  # Always forward for now
+                
+                if is_business_hours:
+                    cur.execute("SELECT value FROM app_settings WHERE key = 'owner_personal_cell';")
+                    row = cur.fetchone()
+                    owner_cell = (row["value"] or "").strip() if row else ""
+                    if owner_cell:
+                        forwarding_transfer = owner_cell
+                        print(f"[vapi/llm] Business hours forwarding to {owner_cell}", flush=True)
+    except Exception as exc:
+        print(f"[vapi/llm] Forwarding check failed: {exc}", flush=True)
+
     from openai import OpenAI
-    client = OpenAI(api_key=os.getenv("OPENAI_API_KEY"))
+    # Voice gets its own base URL rather than sharing OPENAI_BASE_URL.
+    # Repointing the global variable would drag web_search and every other
+    # OpenAI caller along with it, and search uses the Responses API, which is
+    # not Zen-compatible. One variable, one caller.
+    _base = (os.getenv("VOICE_BASE_URL") or "").strip()
+    _key = os.getenv("OPENAI_API_KEY") or ""
+    if _base:
+        # Zen's free models need no credential. The SDK refuses to construct
+        # with an empty api_key, so pass a placeholder and blank the
+        # Authorization header -- sending a non-empty one gets an instant 401.
+        _noauth = os.getenv("VOICE_NO_AUTH", "").lower() in ("1", "true", "yes")
+        client = OpenAI(api_key=_key or "zen",
+                        base_url=_base.rstrip("/"),
+                        default_headers={"Authorization": ""} if _noauth else None)
+    else:
+        client = OpenAI(api_key=_key)
     model = os.getenv("OPENAI_VOICE_MODEL", "gpt-4o-mini")
     messages = _vapi_messages_to_openai(payload)
     tools = _voice_openai_tools() or None
 
-    material_categories = _vapi_catalog_search_plan(messages)
-    forced_choice = None
-    if material_categories:
-        forced_choice = {"type": "function", "function": {"name": "search_materials"}}
-    text = _vapi_assistant_text(client, model, messages, tools, db,
-                                tool_choice=forced_choice,
-                                material_categories=material_categories)
+    # If business hours forwarding is active, inject transfer instruction
+    if forwarding_transfer:
+        transfer_instruction = {
+            "role": "system",
+            "content": f"IMPORTANT: This call is during business hours. You MUST immediately transfer this call to {forwarding_transfer} using the transfer_call tool. Do not ask any questions. Do not engage in conversation. Say 'Thank you for calling Broom Service. Connecting you now.' and then call the transfer_call tool with phoneNumber='{forwarding_transfer}'."
+        }
+        # Insert after the first system message
+        for i, msg in enumerate(messages):
+            if msg.get("role") == "system":
+                messages.insert(i + 1, transfer_instruction)
+                break
+        else:
+            messages.insert(0, transfer_instruction)
+        
+        # Add transfer tool if not present
+        if tools:
+            transfer_tool = {
+                "type": "function",
+                "function": {
+                    "name": "transfer_call",
+                    "description": "Transfer the call to the owner's personal cell phone",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "phoneNumber": {
+                                "type": "string",
+                                "description": f"Phone number to transfer to: {forwarding_transfer}"
+                            }
+                        },
+                        "required": ["phoneNumber"]
+                    }
+                }
+            }
+            # Check if transfer_call already exists
+            if not any(t.get("function", {}).get("name") == "transfer_call" for t in tools):
+                tools.append(transfer_tool)
+
+    text = _vapi_assistant_text(client, model, messages, tools, db)
     completion_id = "chatcmpl-" + str(uuid.uuid4()).replace("-", "")
     if payload.get("stream"):
         return _vapi_sse_response(text, model, completion_id)
@@ -8579,12 +9957,7 @@ VOICE_ALLOWED_TOOLS = {
     "create_booking",
     "lookup_bookings",
     "register_customer",
-    "register_construction_lead",
     "send_sms_message",
-    "estimate_materials",
-    "get_material_price",
-    "search_materials",
-    "create_deposit_link",
     "get_rental_analysis",
     "list_leads",
     "update_lead_status",
@@ -8645,76 +10018,10 @@ def _swaig_tool_response_text(name: str, result) -> str:
         return "Bookings: " + "; ".join(lines)
     if name == "register_customer":
         return "New customer profile saved."
-    if name == "register_construction_lead":
-        return f"Thanks {result.get('name', '')} — your construction lead is saved and our estimator will follow up."
     if name == "send_sms_message":
         if result.get("ok"):
             return "Text sent."
         return str(result.get("error") or "Text couldn't be sent.")
-    if name == "estimate_materials":
-        est = (result.get("estimate") or {}) if result.get("ok") else {}
-        lines = est.get("lines") or []
-        if result.get("ok") and lines:
-            total_low = est.get("total_low_dollars") or 0
-            total_high = est.get("total_high_dollars") or 0
-            return f"Materials ballpark: ${total_low:,.0f} to ${total_high:,.0f}. Source: {est.get('source', 'price book')}."
-        return str(result.get("error") or "I can't pull material pricing on that right now.")
-    if name == "get_material_price":
-        if result.get("ok"):
-            return f"{result.get('sku')} is about ${result.get('price_dollars'):,.2f}."
-        return str(result.get("error") or "I couldn't find that material.")
-    if name == "search_materials":
-        items = result.get("items") or []
-        if not items:
-            return "I don't have that exact product in the catalog yet, but the builder gives exact brands and item numbers on the free in-person quote."
-
-        def _describe_material(it):
-            brand = it.get("brand") or ""
-            model = it.get("model") or ""
-            color = it.get("color") or ""
-            sku = it.get("sku") or ""
-            how = f" (item {sku})" if sku else f" (model {model})" if model else ""
-            if it.get("unit") == "sqft":
-                if it.get("price_high_dollars"):
-                    return f"{brand} {it.get('name', '')} {color} at roughly ${it.get('price_dollars'):.0f} to ${it.get('price_high_dollars'):.0f} per square foot{how}"
-                return f"{brand} {it.get('name', '')} {color} at about ${it.get('price_dollars'):.2f} per square foot{how}"
-            if it.get("price_high_dollars"):
-                return f"{brand} {it.get('name', '')} {color} roughly ${it.get('price_dollars'):,.0f} to ${it.get('price_high_dollars'):,.0f} each{how}"
-            return f"{brand} {it.get('name', '')} {color} about ${it.get('price_dollars'):,.2f} each{how}"
-
-        def _category_of(it):
-            return str(it.get("category") or "").strip().lower()
-
-        categories = []
-        for it in items:
-            cat = _category_of(it)
-            if cat and cat not in categories:
-                categories.append(cat)
-
-        if len(categories) > 1:
-            spoken = []
-            for cat in categories:
-                first = next(it for it in items if _category_of(it) == cat)
-                spoken.append(f"{cat.title()} option, {_describe_material(first)}")
-            retailers = []
-            for it in items:
-                for part in str(it.get("store") or "").split("/"):
-                    part = part.strip()
-                    if part and part not in retailers:
-                        retailers.append(part)
-            out = "; next, ".join(spoken)
-            if retailers:
-                out += f". Available at {' and '.join(retailers)}."
-            return out + " Tell me the style or brand you want and I'll check more."
-
-        spoken = [_describe_material(it) for it in items[:5]]
-        return "; next, ".join(spoken[:3]) + (
-            f". Available at {items[0].get('store')}." if items and items[0].get("store") else ""
-        ) + (" Tell me the style or brand you want and I'll check more." if len(items) > 3 else "")
-    if name == "create_deposit_link":
-        if result.get("ok"):
-            return f"Deposit link ready: {result.get('url')}."
-        return str(result.get("error") or "The deposit link couldn't be created right now.")
     if name == "get_rental_analysis":
         analysis = result.get("analysis") or {}
         if result.get("ok") and analysis:
@@ -9013,31 +10320,101 @@ async def copilot_page(request: Request, db=Depends(get_db)):
     if not is_authed:
         return RedirectResponse(url="/login", status_code=status.HTTP_303_SEE_OTHER)
     has_key = bool(os.getenv("OPENAI_API_KEY"))
-    return templates.TemplateResponse(request=request, name="copilot.html", context={
+    resp = templates.TemplateResponse(request=request, name="copilot.html", context={
         "user": {"email": user_email},
         "has_key": has_key,
     })
+    resp.headers["Cache-Control"] = "no-store, must-revalidate"
+    return resp
+
+
+def _copilot_owner_email(request: Request) -> str:
+    """Require an admin session and return its email as the memory scope key."""
+    require_admin(request)
+    actor = None
+    try:
+        import auth_service
+        payload = auth_service.verify_token(request.cookies.get(auth_service.SESSION_COOKIE))
+        if payload and payload.get("role") == "admin":
+            actor = payload
+    except Exception:
+        pass
+    email = (actor or {}).get("email") or (actor or {}).get("sub") or ""
+    email = str(email).strip()
+    if not email:
+        email = os.getenv("ADMIN_EMAIL", "").strip()
+    if not email:
+        from fastapi import HTTPException
+        raise HTTPException(status_code=400, detail="No owner email on session")
+    return email
+
 
 @app.post("/api/copilot")
 async def copilot_chat(request: Request, message: str = Form(...), db=Depends(get_db)):
-    require_admin(request)
+    owner_email = _copilot_owner_email(request)
     msg = (message or "").strip()
     if not msg:
         return JSONResponse({"reply": "Send me a message."})
     if not os.getenv("OPENAI_API_KEY"):
-        return JSONResponse({"reply": "OPENAI_API_KEY is not configured yet, so I can't respond."})
+        return JSONResponse(
+            status_code=503,
+            content={"error": "OPENAI_API_KEY is not configured.", "billing": True},
+        )
+
+    import copilot_memory
+    copilot_memory._ensure_schema(db)
+    history = copilot_memory.load_history(db, "copilot", owner_email)
+
     try:
-        agent = BusinessAIAgent(tool_handlers=_copilot_tool_handlers(db, stripe_svc),
-                                subset="copilot")
-        # Copilot tools are built without an unrestricted send path. Kept as a
-        # distinct helper so the Copilot can never be wired to the raw handlers
-        # by accident, which is what left this site exposed while construction
-        # had been protected since 2026-10-02.
-        reply = agent.process_inbound_text(msg)
+        from con_ai_agent import BusinessAIAgent, ToolBudgetExhausted, ModelUnavailable
+        agent = BusinessAIAgent(
+            knowledge_path="bot_knowledge.md",
+            tool_handlers=_copilot_tool_handlers(db, stripe_svc),
+            subset="copilot",
+        )
+        reply = agent.process_conversation(history, msg)
+    except ToolBudgetExhausted as exc:
+        print(f"🚨 Copilot tool budget exhausted: {exc}")
+        return JSONResponse(
+            status_code=502,
+            content={"error": str(exc), "tooling": True},
+        )
+    except ModelUnavailable as exc:
+        print(f"🚨 Copilot model unavailable: {exc}")
+        return JSONResponse(
+            status_code=503,
+            content={"error": str(exc), "billing": True},
+        )
     except Exception as e:
         print(f"⚠️ Copilot error: {e}")
-        reply = "Sorry — something tripped me up on that one. Try again, or use the dashboard directly."
-    return JSONResponse({"reply": reply or "No reply."})
+        return JSONResponse(
+            status_code=500,
+            content={"error": f"Something went wrong: {str(e)[:200]}"},
+        )
+
+    copilot_memory.append_turn(db, "copilot", owner_email, "user", msg)
+    copilot_memory.append_turn(db, "copilot", owner_email, "assistant", reply)
+    # Enforce retention on every write
+    copilot_memory.purge_expired(db)
+    return JSONResponse({"reply": reply})
+
+
+@app.get("/api/copilot/history")
+async def copilot_history(request: Request, db=Depends(get_db)):
+    """Replay the stored conversation so a refresh doesn't lose the thread."""
+    owner_email = _copilot_owner_email(request)
+    import copilot_memory
+    return JSONResponse(
+        content={"messages": copilot_memory.load_history(db, "copilot", owner_email, limit=200)}
+    )
+
+
+@app.post("/api/copilot/reset")
+async def copilot_reset(request: Request, db=Depends(get_db)):
+    """Forget this conversation. Stored tasks are untouched."""
+    owner_email = _copilot_owner_email(request)
+    import copilot_memory
+    return JSONResponse(content={"ok": True, "cleared": copilot_memory.clear_history(db, "copilot", owner_email)})
 
 # --- Training & onboarding ---
 
@@ -9345,5 +10722,79 @@ async def legal_page(request: Request):
         "email": "hello@bizstackperks.com",
         "bot_email": "hello@bizstackperks.com",
     })
+
+# --- Thumbback (email API) OAuth ---------------------------------------------
+# The callback URL registered with Thumbback. It receives an authorization
+# code, so it has to be reachable without a login -- an admin wall in front of
+# the callback would break the connect flow. Safety comes from the state check
+# rather than from auth: see thumbback.state_matches.
+
+@app.get("/oauth/thumbback/callback")
+async def thumbback_callback(request: Request, db=Depends(get_db)):
+    """Receive the authorization code, exchange it, store the token."""
+    state = request.query_params.get("state")
+    code = request.query_params.get("code")
+    err = request.query_params.get("error")
+    sent = request.cookies.get(thumbback.STATE_COOKIE, "")
+    if err:
+        note = f"Thumbback returned an error: {err}"
+    elif not code:
+        note = "Thumbback sent no authorization code."
+    elif not thumbback.state_matches(sent, state):
+        # The CSRF check. Refuse outright and exchange nothing -- an attacker
+        # who can start a connect and intercept the code would otherwise get
+        # their own Thumbback inbox attached to this app's sending.
+        note = "That link did not start on this site, so the code was discarded."
+    else:
+        try:
+            data = thumbback.exchange_code(code, state)
+            thumbback.store_token(db, data,
+                                  label=request.query_params.get("label", "default"),
+                                  company="hosts")
+            return RedirectResponse(url="/dashboard?thumbback=connected",
+                                    status_code=status.HTTP_303_SEE_OTHER)
+        except thumbback.ThumbbackError as e:
+            note = f"Could not finish the connection: {e}"
+    return RedirectResponse(
+        url="/dashboard?thumbback_error=" + urllib.parse.quote(note[:200]),
+        status_code=status.HTTP_303_SEE_OTHER)
+
+
+@app.get("/oauth/thumbback/start")
+async def thumbback_start(request: Request):
+    """Begin the connect flow. Sets the state cookie, then redirects out."""
+    if not thumbback.configured():
+        return RedirectResponse(
+            url="/dashboard?thumbback_error=" + urllib.parse.quote(
+                "Set " + ", ".join(thumbback.missing()) + " first."),
+            code=status.HTTP_303_SEE_OTHER)
+    state = thumbback.new_state()
+    resp = RedirectResponse(url=thumbback.authorize_url(state),
+                            status_code=status.HTTP_303_SEE_OTHER)
+    resp.set_cookie(thumbback.STATE_COOKIE, state, max_age=thumbback.STATE_TTL,
+                    httponly=True, samesite="lax", secure=True)
+    return resp
+
+
+@app.get("/api/thumbback/status")
+async def thumbback_status_api(request: Request, db=Depends(get_db)):
+    require_admin(request)
+    try:
+        thumbback.ensure_schema(db)
+        return JSONResponse({"ok": True, **thumbback.status(db)})
+    except Exception as e:
+        return JSONResponse({"ok": False, "error": str(e)})
+
+
+@app.post("/api/thumbback/disconnect")
+async def thumbback_disconnect(request: Request, label: str = Form("default"),
+                               db=Depends(get_db)):
+    require_admin(request)
+    try:
+        thumbback.ensure_schema(db)
+        thumbback.disconnect(db, label, company="hosts")
+    except Exception:
+        pass
+    return RedirectResponse(url="/dashboard", status_code=status.HTTP_303_SEE_OTHER)
 
 application = app

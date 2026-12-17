@@ -5,14 +5,14 @@
 <section class="max-w-3xl mx-auto px-4 sm:px-6 lg:px-8 py-16">
     <div class="text-center mb-12">
         <span class="inline-flex items-center gap-2 px-3 py-1 rounded-full bg-indigo-50 text-indigo-700 text-xs font-semibold border border-indigo-100">Financing available</span>
-        <h1 class="mt-4 text-4xl sm:text-5xl font-extrabold tracking-tight text-slate-900">Apply for Financing</h1>
+        <h1 class="mt-4 text-4xl sm:text-5xl font-black tracking-tight text-slate-900">Apply for Financing</h1>
         <p class="mt-4 text-lg text-slate-600 max-w-xl mx-auto">Not sure how you'll cover your cleaning and co-hosting costs? Tell us what you need — we'll connect you with financing options so your rental keeps running while you grow.</p>
     </div>
 
     {% if request.query_params.get("sent") %}
     <div class="rounded-2xl border border-emerald-200 bg-emerald-50 p-6 text-center mb-8">
         <p class="text-lg font-bold text-emerald-800">Application received!</p>
-        <p class="mt-1 text-emerald-700">We'll get back to you within one business day. If it's urgent, text or call <a href="tel:+17579087121" class="font-semibold underline">(757) 908-7121</a>.</p>
+        <p class="mt-1 text-emerald-700">We'll get back to you within one business day. If it's urgent, text or call <a href="tel:+17579087121" class="font-semibold underline">(757) 908-7121</a> or <a href="sms:+17579087121?body=Hi%20Broom%20Service%2C%20I%27d%20like%20to%20book%20a%20cleaning." class="font-semibold underline">text us</a>.</p>
         <a href="/finance" class="mt-4 inline-block text-sm font-semibold text-indigo-600 hover:text-indigo-700">Submit another application →</a>
     </div>
     {% elif request.query_params.get("error") %}
@@ -77,7 +77,7 @@
             <label for="message" class="block text-sm font-semibold text-slate-700 mb-1.5">Anything else we should know?</label>
             <textarea id="message" name="message" rows="4" class="w-full px-4 py-3 rounded-xl bg-slate-50 border border-slate-200 text-sm focus:outline-none focus:ring-2 focus:ring-indigo-500">{{ request.query_params.get('message','') }}</textarea>
         </div>
-        <button type="submit" class="w-full inline-flex items-center justify-center px-6 py-4 text-base font-semibold text-white bg-indigo-600 hover:bg-indigo-700 rounded-xl transition-all shadow-sm shadow-indigo-200">Submit financing application</button>
+        <button type="submit" class="w-full inline-flex items-center justify-center px-6 py-4 text-base font-bold text-white bg-indigo-600 hover:bg-indigo-500 rounded-xl transition-all shadow-lg shadow-indigo-900/40">Submit financing application</button>
         <p class="text-xs text-slate-400 text-center">No obligation. Applying does not affect your credit, and we'll only reach out to discuss options.</p>
     </form>
 </section>

@@ -6,11 +6,11 @@
         <!-- Page Header -->
         <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-4 mb-10">
             <div>
-                <h1 class="text-3xl sm:text-4xl font-extrabold tracking-tight text-slate-900">Operations Dashboard</h1>
+                <h1 class="text-3xl sm:text-4xl font-black tracking-tight text-slate-900">Operations Dashboard</h1>
                 <p class="mt-2 text-slate-600">Your portfolio status at a glance. <span class="text-emerald-600 font-semibold">Hands-free growth mode active.</span></p>
             </div>
             <div class="flex flex-wrap items-center gap-3">
-                <a href="/leads" class="inline-flex items-center justify-center px-5 py-2.5 text-sm font-semibold text-white bg-indigo-600 hover:bg-indigo-700 rounded-xl transition-all shadow-md shadow-indigo-100">
+                <a href="/leads" class="inline-flex items-center justify-center px-5 py-2.5 text-sm font-semibold text-white bg-indigo-600 hover:bg-indigo-700 rounded-2xl transition-all shadow-lg shadow-indigo-200">
                     + Leads
                 </a>
                 <a href="/hosts" class="inline-flex items-center justify-center px-5 py-2.5 text-sm font-semibold text-slate-700 bg-white border border-slate-200 hover:border-indigo-300 rounded-xl transition-all">
@@ -18,6 +18,17 @@
                 </a>
             </div>
         </div>
+
+        {% if request.query_params.get('onboarding') %}
+        <div class="mb-6 rounded-xl bg-violet-50 border border-violet-200 px-4 py-3 text-sm text-violet-800">
+            ✉️ {{ request.query_params.get('onboarding') }}
+        </div>
+        {% endif %}
+        {% if request.query_params.get('error') %}
+        <div class="mb-6 rounded-xl bg-red-50 border border-red-200 px-4 py-3 text-sm text-red-700">
+            {{ request.query_params.get('error') }}
+        </div>
+        {% endif %}
 
         <!-- Stat Cards -->
         <div class="grid grid-cols-2 lg:grid-cols-4 gap-4 sm:gap-6 mb-10">
@@ -74,10 +85,14 @@
                                     </div>
                                     <div class="min-w-0">
                                         <p class="text-sm font-bold text-slate-800 truncate">{{ e['customer_name'] }}</p>
-                                        <p class="text-xs text-slate-500">{{ e['start_time'].strftime('%b %d at %I:%M %p') }} · {{ e['service_type'] }}</p>
+                                        <p class="text-xs text-slate-500">{{ e['start_time']|format_eastern("%b %-d at %-I:%M %p") }} · {{ e['service_type'] }}</p>
                                     </div>
                                 </div>
                                 <div class="flex items-center gap-2 shrink-0">
+                                    <form method="POST" action="/api/calendar-events/{{ e['id'] }}/generate-agreement"
+                                          onsubmit="return confirm('Generate Service Agreement and email to client with signing link?\n\nThis will also create a client portal account if one does not exist.');">
+                                        <button type="submit" class="px-2 py-1 bg-violet-50 text-violet-700 text-[10px] font-semibold rounded-full hover:bg-violet-100">✉️ Send Agreement</button>
+                                    </form>
                                     {% if e['payment_status'] == 'paid' %}
                                     <span class="px-2 py-1 bg-emerald-50 text-emerald-700 text-[10px] font-semibold rounded-full">Paid ✓</span>
                                     {% else %}
@@ -134,7 +149,7 @@
                                 <option value="Inspection">Inspection</option>
                             </select>
                         </div>
-                        <button type="submit" class="w-full py-3.5 text-sm font-bold text-white bg-indigo-600 hover:bg-indigo-700 rounded-xl transition-all shadow-md shadow-indigo-100 uppercase tracking-wider">
+                        <button type="submit" class="w-full py-3.5 text-sm font-bold text-white bg-indigo-600 hover:bg-indigo-700 rounded-2xl transition-all shadow-lg shadow-indigo-200 uppercase tracking-wider">
                             Book Job
                         </button>
                     </form>

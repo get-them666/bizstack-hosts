@@ -7,10 +7,10 @@
         <!-- Header -->
         <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-4 mb-10">
             <div>
-                <h1 class="text-3xl sm:text-4xl font-extrabold tracking-tight text-slate-900">Portfolio</h1>
+                <h1 class="text-3xl sm:text-4xl font-black tracking-tight text-slate-900">Portfolio</h1>
                 <p class="mt-2 text-slate-600">Hosts, their properties, and the bookings you've attributed to each.</p>
             </div>
-            <a href="/dashboard" class="inline-flex items-center justify-center px-5 py-2.5 text-sm font-semibold text-white bg-indigo-600 hover:bg-indigo-700 rounded-xl transition-all shadow-md shadow-indigo-100">← Back to Dashboard</a>
+            <a href="/dashboard" class="inline-flex items-center justify-center px-5 py-2.5 text-sm font-semibold text-white bg-indigo-600 hover:bg-indigo-700 rounded-2xl transition-all shadow-lg shadow-indigo-200">← Back to Dashboard</a>
         </div>
 
         <!-- Create Host Account -->
@@ -253,8 +253,8 @@ document.addEventListener('DOMContentLoaded', function() {
         let html = '<div class="space-y-1">';
         html += '<p class="font-bold text-slate-900">' + escapeHtml(d.owner_of_record) + ' ';
         html += d.owner_is_entity
-            ? '<span class="text-[10px] font-bold uppercase px-1 py-0.5 rounded bg-violet-100 text-violet-700">Business</span>'
-            : '<span class="text-[10px] font-bold uppercase px-1 py-0.5 rounded bg-sky-100 text-sky-700">Homeowner</span>';
+            ? '<span class="text-[10px] font-bold uppercase px-1 py-0.5 rounded bg-indigo-100 text-indigo-700">Business</span>'
+            : '<span class="text-[10px] font-bold uppercase px-1 py-0.5 rounded bg-slate-100 text-slate-700">Homeowner</span>';
         html += '</p>';
         if (d.registered_agent) {
             html += '<p class="text-slate-600">Registered agent: ' + escapeHtml(d.registered_agent) + '</p>';

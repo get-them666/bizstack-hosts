@@ -47,9 +47,21 @@ class SignalWireService:
                 to=to,
                 body=body,
             )
+            # Record successful send for transport health monitoring
+            try:
+                import transport_health
+                transport_health.record("sms", True)
+            except Exception:
+                pass
             return True
         except Exception as e:
             print(f"❌ SignalWire SMS send failure: {e}")
+            # Record failed send for transport health monitoring
+            try:
+                import transport_health
+                transport_health.record("sms", False, str(e)[:500])
+            except Exception:
+                pass
             return False
 
     def send_link_sms(self, to: str, entry_link: str) -> bool:
