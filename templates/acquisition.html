@@ -35,7 +35,6 @@
                             </div>
                             <a href="{{ l.permalink }}" target="_blank" rel="noopener" class="text-sm text-indigo-600 hover:text-indigo-800">{{ l.title or '(no title)' }} ↗</a>
                             <div class="mt-1 flex flex-wrap gap-1.5">
-                                {% if l.funding %}<span class="text-[10px] font-semibold text-emerald-700 bg-emerald-50 border border-emerald-200 rounded-full px-2 py-0.5">💲 funding angle</span>{% endif %}
                                 <span class="text-[10px] font-semibold text-slate-500 bg-slate-50 border border-slate-200 rounded-full px-2 py-0.5">status: {{ l.status }}</span>
                             </div>
                         </div>
@@ -65,14 +64,12 @@
                         <tr class="border-b border-slate-50 align-middle">
                             <td class="px-5 py-3">
                                 <div class="font-semibold text-slate-800">{{ l['name'] }}</div>
-                                <div class="text-xs text-slate-500">{{ l['email'] or '' }}{% if l['campaign'] %} · {{ l['campaign'] }}{% endif %}</div>
                             </td>
                             <td class="px-3 py-3"><span class="text-xs font-medium text-slate-600 bg-slate-50 border border-slate-200 rounded-full px-2 py-0.5">{{ l['source'] or 'website' }}</span></td>
                             <td class="px-3 py-3"><span class="lead-status text-xs font-semibold px-2 py-0.5 rounded-full bg-amber-50 text-amber-700 border border-amber-200">{{ l['status'] }}</span></td>
                             <td class="px-5 py-3 text-right">
                                 <select onchange="setLeadStatus({{ l['id'] }}, this.value)" class="text-xs rounded-lg border border-slate-200 bg-white px-2 py-1.5">
                                     {% for s in ['new','contacted','quote','host','archive'] %}
-                                    <option value="{{ s }}" {% if l['status'] == s %}selected{% endif %}>{{ s }}</option>
                                     {% endfor %}
                                 </select>
                             </td>
