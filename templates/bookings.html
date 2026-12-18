@@ -1,0 +1,40 @@
+{% extends "base.html" %}
+{% block title %}Booked Cleans · Broom Service{% endblock %}
+{% block content %}
+<div class="max-w-7xl mx-auto px-4 py-8">
+  <div class="flex justify-between items-center mb-6">
+    <div><h1 class="text-2xl font-black text-slate-900">Booked Cleans</h1><p class="text-sm text-slate-500">Phone, SMS, and web bookings</p></div>
+    <div class="flex gap-2"><a href="/book" class="px-4 py-2 text-sm font-bold text-white bg-indigo-600 rounded-xl">+ New Booking</a><a href="/dashboard" class="px-4 py-2 text-sm font-semibold bg-white border rounded-xl">Dashboard</a></div>
+  </div>
+  {% if msg %}<div class="mb-4 rounded-xl bg-emerald-50 border border-emerald-200 px-4 py-3 text-sm font-semibold text-emerald-800">{{ msg }}</div>{% endif %}
+  <div class="bg-white rounded-2xl border shadow-sm overflow-x-auto">
+    <table class="min-w-full divide-y divide-slate-200 text-sm">
+      <thead class="bg-slate-50 text-left text-xs font-bold uppercase text-slate-500">
+        <tr><th class="px-4 py-3">ID</th><th class="px-4 py-3">When</th><th class="px-4 py-3">Customer</th><th class="px-4 py-3">Service & Address</th><th class="px-4 py-3">Price</th><th class="px-4 py-3">Source</th><th class="px-4 py-3">Status</th><th class="px-4 py-3">Actions</th></tr>
+      </thead>
+      <tbody class="divide-y divide-slate-100">
+        {% for b in bookings %}
+        <tr>
+          <td class="px-4 py-3 font-mono text-xs">#{{ b.id }}</td>
+          <td class="px-4 py-3 font-semibold whitespace-nowrap">{{ b.start_time.strftime('%b %d, %Y %I:%M %p') if b.start_time else '-' }}</td>
+          <td class="px-4 py-3"><div class="font-bold">{{ b.customer_name or 'Guest' }}</div><div class="text-xs text-slate-500">{{ b.phone }}</div></td>
+          <td class="px-4 py-3"><div class="font-semibold text-indigo-700">{{ b.service_type }}</div><div class="text-xs text-slate-600">{{ b.job_address or '' }} {{ b.property_details or '' }}</div></td>
+          <td class="px-4 py-3 font-bold">${{ '%.2f'|format((b.amount_cents or 0)/100) }} ({{ b.payment_status or 'unpaid' }})</td>
+          <td class="px-4 py-3 text-xs">{{ b.booking_source or 'web' }}</td>
+          <td class="px-4 py-3 text-xs font-semibold">{{ b.worker_status or 'scheduled' }}</td>
+          <td class="px-4 py-3 whitespace-nowrap">
+            <form method="post" action="/bookings/{{ b.id }}/status" class="inline-flex gap-1">
+              <button name="status_val" value="completed" class="px-2 py-1 text-xs rounded bg-emerald-50 text-emerald-700">Done</button>
+              <button name="status_val" value="canceled" class="px-2 py-1 text-xs rounded bg-slate-100 text-slate-700">Cancel</button>
+              <button name="status_val" value="delete" class="px-2 py-1 text-xs rounded bg-rose-50 text-rose-700">Del</button>
+            </form>
+          </td>
+        </tr>
+        {% else %}
+        <tr><td colspan="8" class="px-4 py-8 text-center text-slate-400">No booked cleans yet.</td></tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+</div>
+{% endblock %}

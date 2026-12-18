@@ -201,13 +201,15 @@ def build_tool_handlers(db, stripe_svc):
     it. See 76d6a01 on the construction side for the incident that motivated it.
     """
 
-    def check_booking_availability(start_time: str):
+    def check_booking_availability(start_time: str, service_type: str = "Turnover Cleaning"):
         try:
             requested = parse_booking_time(start_time)
         except (ValueError, TypeError):
             return {"ok": False, "error": "Could not parse the date/time. Ask the guest for a specific date and time (e.g. Friday at 2pm)."}
 
-        window_end = requested + timedelta(hours=BOOKING_HOURS)
+        svc = _normalize_booking_service(service_type) or "Turnover Cleaning"
+        mins = BOOKABLE_SERVICE_MINUTES.get(svc, 150)
+        window_end = requested + timedelta(minutes=mins)
         conflict_query = "SELECT COUNT(*) FROM calendar_events WHERE start_time < %s AND end_time > %s;"
         with db.cursor() as cur:
             cur.execute(conflict_query, (window_end, requested))
@@ -2941,6 +2943,9 @@ def _create_public_booking(db, *, customer_name: str, phone: str, email: str, se
     requested = (service_type or "").strip()
     if not requested:
         return {"ok": False, "error": "Please select a valid service type."}
+    if source == "ai-booking" and not email_s and phone_s:
+        digits = _re.sub(r"\D", "", phone_s)
+        email_s = f"phone-{digits}@booking.local"
     if not name or not phone_s or not email_s or not date_str or not time_str:
         return {"ok": False, "error": "Name, email, phone, date, and time are required."}
     if "@" not in email_s or "." not in email_s.split("@")[-1]:
@@ -11614,6 +11619,28 @@ async def thumbback_disconnect(request: Request, label: str = Form("default"),
     except Exception:
         pass
     return RedirectResponse(url="/dashboard", status_code=status.HTTP_303_SEE_OTHER)
+
+
+@app.get("/bookings", response_class=HTMLResponse)
+async def booked_cleans_page(request: Request, db=Depends(get_db)):
+    is_authed, _ = require_auth(request)
+    if not is_authed:
+        return RedirectResponse(url="/login", status_code=status.HTTP_303_SEE_OTHER)
+    with db.cursor() as cur:
+        cur.execute("SELECT id, customer_name, phone, booking_email, service_type, start_time, end_time, job_address, property_details, access_notes, payment_status, amount_cents, booking_source, worker_status FROM calendar_events WHERE COALESCE(company, 'broom') = 'broom' ORDER BY start_time DESC LIMIT 200;")
+        rows = cur.fetchall()
+    return templates.TemplateResponse(request=request, name="bookings.html", context={"bookings": rows, "msg": request.query_params.get("msg", "")})
+
+@app.post("/bookings/{booking_id}/status")
+async def update_booked_clean_status(booking_id: int, request: Request, status_val: str = Form(...), db=Depends(get_db)):
+    require_admin(request)
+    with db.cursor() as cur:
+        if status_val == "delete":
+            cur.execute("DELETE FROM calendar_events WHERE id = %s;", (booking_id,))
+        else:
+            cur.execute("UPDATE calendar_events SET worker_status = %s WHERE id = %s;", (status_val, booking_id))
+        db.commit()
+    return RedirectResponse(url="/bookings?msg=Updated", status_code=status.HTTP_303_SEE_OTHER)
 
 application = app
 
