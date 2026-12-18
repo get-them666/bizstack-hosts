@@ -47,6 +47,7 @@ import signalwire_security
 import skiptrace_service
 import skip_sherpa_service
 import resimply_service
+import suppression
 import training_service
 import enrichment
 import auto_reply
@@ -1304,6 +1305,12 @@ def _run_schema_migrations():
                     WHERE lead_id IS NOT NULL;
                 """)
                 inbound_email._ensure_schema(cur)
+                # The suppression_list table is the absolute pre-send gate.
+                # It must exist before any SMS/email webhook can honour an opt-out.
+                try:
+                    suppression.ensure_schema(conn)
+                except Exception as _exc:
+                    print(f"[migration] suppression schema skipped: {_exc}", flush=True)
                 cur.execute("""
                 CREATE TABLE IF NOT EXISTS users (
                     id SERIAL PRIMARY KEY,
@@ -2640,9 +2647,9 @@ async def submit_lead(
     response = {"status": "success", "lead_id": lead_id}
     if result.get("ok"):
         response["analysis_ready"] = True
-        response["analysis_url"] = f"/analysis/{lead_id}?k={_analysis_token(lead_id)}"
     else:
         response["analysis_ready"] = False
+    response["analysis_url"] = f"/analysis/{lead_id}?k={_analysis_token(lead_id)}"
     return JSONResponse(content=response)
 
 # --- Public financing application (both companies share one page) -----------

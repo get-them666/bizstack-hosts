@@ -1,0 +1,12 @@
+HTTP_500 on http://127.0.0.1:8000/dashboard
+HTTP_500 on http://127.0.0.1:8000/hosts
+HTTP_500 on http://127.0.0.1:8000/comms
+HTTP_404 on http://127.0.0.1:8000/services
+HTTP_404 on http://127.0.0.1:8000/about
+HTTP_500 on http://127.0.0.1:8000/portfolio
+HTTP_404 on http://127.0.0.1:8000/quote
+HTTP_404 on http://127.0.0.1:8000/contact
+HTTP_500 on http://127.0.0.1:8000/leads
+HTTP_404 on http://127.0.0.1:8000/projects
+HTTP_500 on http://127.0.0.1:8000/crew
+HTTP_404 on http://127.0.0.1:8000/payroll
