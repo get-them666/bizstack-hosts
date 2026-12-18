@@ -1,37 +1,111 @@
-{% extends "base.html" %}
+{% extends "app.html" %}
 {% block title %}Booked Cleans · Broom Service{% endblock %}
 {% block content %}
-<div class="max-w-7xl mx-auto px-4 py-8">
-  <div class="flex justify-between items-center mb-6">
-    <div><h1 class="text-2xl font-black text-slate-900">Booked Cleans</h1><p class="text-sm text-slate-500">Phone, SMS, and web bookings</p></div>
-    <div class="flex gap-2"><a href="/book" class="px-4 py-2 text-sm font-bold text-white bg-indigo-600 rounded-xl">+ New Booking</a><a href="/dashboard" class="px-4 py-2 text-sm font-semibold bg-white border rounded-xl">Dashboard</a></div>
+<div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-8 space-y-8">
+  <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
+    <div>
+      <h1 class="text-2xl font-black text-slate-900">Booked Cleans & Schedule</h1>
+      <p class="text-sm text-slate-500">Live turnovers, deep cleans, and inspections booked by phone assistant, SMS, or web.</p>
+    </div>
+    <div class="flex gap-2">
+      <a href="/book" class="px-4 py-2 text-sm font-bold text-white bg-indigo-600 hover:bg-indigo-500 rounded-xl shadow-sm">+ Book a Clean</a>
+      <a href="/dashboard" class="px-4 py-2 text-sm font-semibold text-slate-700 bg-white border border-slate-200 rounded-xl">Dashboard</a>
+    </div>
   </div>
-  {% if msg %}<div class="mb-4 rounded-xl bg-emerald-50 border border-emerald-200 px-4 py-3 text-sm font-semibold text-emerald-800">{{ msg }}</div>{% endif %}
-  <div class="bg-white rounded-2xl border shadow-sm overflow-x-auto">
+
+  {% if msg %}
+  <div class="rounded-xl bg-emerald-50 border border-emerald-200 px-4 py-3 text-sm font-semibold text-emerald-800">{{ msg }}</div>
+  {% endif %}
+
+  <!-- SUMMARY CARDS -->
+  <div class="grid grid-cols-1 sm:grid-cols-4 gap-4">
+    <div class="bg-slate-900 text-white rounded-2xl p-5 shadow-sm">
+      <div class="text-xs font-bold uppercase tracking-wider text-slate-400">Total Booked Cleans</div>
+      <div class="mt-2 text-3xl font-black">{{ bookings|length }}</div>
+    </div>
+    <div class="bg-white rounded-2xl border border-slate-200 p-5 shadow-sm">
+      <div class="text-xs font-bold uppercase tracking-wider text-slate-400">Phone / AI Bookings</div>
+      <div class="mt-2 text-3xl font-black text-indigo-600">{{ bookings|selectattr('booking_source', 'equalto', 'ai-booking')|list|length }}</div>
+    </div>
+    <div class="bg-white rounded-2xl border border-slate-200 p-5 shadow-sm">
+      <div class="text-xs font-bold uppercase tracking-wider text-slate-400">Paid</div>
+      <div class="mt-2 text-3xl font-black text-emerald-600">{{ bookings|selectattr('payment_status', 'equalto', 'paid')|list|length }}</div>
+    </div>
+    <div class="bg-white rounded-2xl border border-slate-200 p-5 shadow-sm">
+      <div class="text-xs font-bold uppercase tracking-wider text-slate-400">Unpaid / Pending</div>
+      <div class="mt-2 text-3xl font-black text-amber-600">{{ bookings|rejectattr('payment_status', 'equalto', 'paid')|list|length }}</div>
+    </div>
+  </div>
+
+  <!-- BOOKING CARDS GRID (ALL DETAILS CAPTURED BY BOT & PHONE ASSISTANT) -->
+  <div>
+    <h2 class="text-lg font-extrabold text-slate-900 mb-3">Appointment Cards</h2>
+    <div class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
+      {% for b in bookings %}
+      <div class="bg-white rounded-2xl border border-slate-200 p-5 shadow-sm flex flex-col justify-between space-y-4">
+        <div class="space-y-2">
+          <div class="flex items-center justify-between">
+            <span class="text-xs font-mono font-bold text-slate-400">#{{ b.id }} · {{ b.booking_source or 'web' }}</span>
+            <span class="px-2.5 py-0.5 rounded-full text-xs font-bold {% if b.payment_status == 'paid' %}bg-emerald-100 text-emerald-800{% else %}bg-amber-100 text-amber-800{% endif %}">
+              {{ b.payment_status or 'unpaid' }} · ${{ '%.2f'|format((b.amount_cents or 0)/100) }}
+            </span>
+          </div>
+          <div class="text-base font-black text-slate-900">{{ b.service_type }}</div>
+          <div class="text-sm font-bold text-indigo-700">
+            {{ b.start_time.strftime('%a, %b %d, %Y · %I:%M %p') if b.start_time else 'Date TBD' }}
+          </div>
+          <div class="pt-2 border-t border-slate-100 text-sm space-y-1">
+            <div><span class="font-semibold text-slate-700">Client:</span> {{ b.customer_name or 'Guest' }}</div>
+            <div><span class="font-semibold text-slate-700">Phone:</span> <a href="tel:{{ b.phone }}" class="text-indigo-600 font-semibold">{{ b.phone }}</a></div>
+            {% if b.booking_email and not b.booking_email.endswith('@booking.local') %}
+            <div><span class="font-semibold text-slate-700">Email:</span> {{ b.booking_email }}</div>
+            {% endif %}
+            {% if b.job_address %}
+            <div><span class="font-semibold text-slate-700">Address:</span> {{ b.job_address }}</div>
+            {% endif %}
+            {% if b.property_details %}
+            <div><span class="font-semibold text-slate-700">Property:</span> {{ b.property_details }}</div>
+            {% endif %}
+            {% if b.access_notes %}
+            <div class="text-amber-800 bg-amber-50 rounded-lg px-2 py-1 text-xs"><span class="font-bold">Access/Lockbox:</span> {{ b.access_notes }}</div>
+            {% endif %}
+          </div>
+        </div>
+        <div class="pt-3 border-t border-slate-100 flex items-center justify-between">
+          <span class="text-xs font-bold uppercase tracking-wider text-slate-500">{{ b.worker_status or 'scheduled' }}</span>
+          <form method="post" action="/bookings/{{ b.id }}/status" class="inline-flex gap-1">
+            <button name="status_val" value="completed" class="px-2.5 py-1 text-xs font-bold rounded-lg bg-emerald-50 text-emerald-700 hover:bg-emerald-100">Complete</button>
+            <button name="status_val" value="canceled" class="px-2.5 py-1 text-xs font-bold rounded-lg bg-slate-100 text-slate-700 hover:bg-slate-200">Cancel</button>
+            <button name="status_val" value="delete" onclick="return confirm('Delete booking #{{ b.id }}?')" class="px-2.5 py-1 text-xs font-bold rounded-lg bg-rose-50 text-rose-700 hover:bg-rose-100">Del</button>
+          </form>
+        </div>
+      </div>
+      {% else %}
+      <div class="col-span-full bg-white rounded-2xl border border-slate-200 p-10 text-center text-slate-400">No booked cleans yet.</div>
+      {% endfor %}
+    </div>
+  </div>
+
+  <!-- CALENDAR / TIMELINE SCHEDULE TABLE -->
+  <div class="bg-white rounded-2xl border border-slate-200 shadow-sm overflow-x-auto">
+    <div class="px-5 py-4 border-b border-slate-200 flex items-center justify-between">
+      <h2 class="text-base font-extrabold text-slate-900">Calendar Schedule</h2>
+      <span class="text-xs text-slate-400">Sorted by appointment date</span>
+    </div>
     <table class="min-w-full divide-y divide-slate-200 text-sm">
       <thead class="bg-slate-50 text-left text-xs font-bold uppercase text-slate-500">
-        <tr><th class="px-4 py-3">ID</th><th class="px-4 py-3">When</th><th class="px-4 py-3">Customer</th><th class="px-4 py-3">Service & Address</th><th class="px-4 py-3">Price</th><th class="px-4 py-3">Source</th><th class="px-4 py-3">Status</th><th class="px-4 py-3">Actions</th></tr>
+        <tr><th class="px-4 py-3">Date & Time</th><th class="px-4 py-3">Service</th><th class="px-4 py-3">Client & Phone</th><th class="px-4 py-3">Address</th><th class="px-4 py-3">Price</th><th class="px-4 py-3">Status</th></tr>
       </thead>
       <tbody class="divide-y divide-slate-100">
         {% for b in bookings %}
-        <tr>
-          <td class="px-4 py-3 font-mono text-xs">#{{ b.id }}</td>
-          <td class="px-4 py-3 font-semibold whitespace-nowrap">{{ b.start_time.strftime('%b %d, %Y %I:%M %p') if b.start_time else '-' }}</td>
-          <td class="px-4 py-3"><div class="font-bold">{{ b.customer_name or 'Guest' }}</div><div class="text-xs text-slate-500">{{ b.phone }}</div></td>
-          <td class="px-4 py-3"><div class="font-semibold text-indigo-700">{{ b.service_type }}</div><div class="text-xs text-slate-600">{{ b.job_address or '' }} {{ b.property_details or '' }}</div></td>
-          <td class="px-4 py-3 font-bold">${{ '%.2f'|format((b.amount_cents or 0)/100) }} ({{ b.payment_status or 'unpaid' }})</td>
-          <td class="px-4 py-3 text-xs">{{ b.booking_source or 'web' }}</td>
+        <tr class="hover:bg-slate-50">
+          <td class="px-4 py-3 font-bold whitespace-nowrap">{{ b.start_time.strftime('%b %d, %Y %I:%M %p') if b.start_time else '-' }}</td>
+          <td class="px-4 py-3 font-semibold text-indigo-700">{{ b.service_type }}</td>
+          <td class="px-4 py-3">{{ b.customer_name }} · <span class="text-slate-500">{{ b.phone }}</span></td>
+          <td class="px-4 py-3 text-slate-600">{{ b.job_address or '—' }}</td>
+          <td class="px-4 py-3 font-bold">${{ '%.2f'|format((b.amount_cents or 0)/100) }}</td>
           <td class="px-4 py-3 text-xs font-semibold">{{ b.worker_status or 'scheduled' }}</td>
-          <td class="px-4 py-3 whitespace-nowrap">
-            <form method="post" action="/bookings/{{ b.id }}/status" class="inline-flex gap-1">
-              <button name="status_val" value="completed" class="px-2 py-1 text-xs rounded bg-emerald-50 text-emerald-700">Done</button>
-              <button name="status_val" value="canceled" class="px-2 py-1 text-xs rounded bg-slate-100 text-slate-700">Cancel</button>
-              <button name="status_val" value="delete" class="px-2 py-1 text-xs rounded bg-rose-50 text-rose-700">Del</button>
-            </form>
-          </td>
         </tr>
-        {% else %}
-        <tr><td colspan="8" class="px-4 py-8 text-center text-slate-400">No booked cleans yet.</td></tr>
         {% endfor %}
       </tbody>
     </table>
