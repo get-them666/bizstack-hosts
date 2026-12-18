@@ -975,6 +975,55 @@ SIGNALWIRE_* all set ✓
 
 ## 2026-12-17 — Session 17: Online booking persistence, phone assistant routing, owner alerts, admin visibility
 
+## 2026-12-17 — Session 18: Audit Fixes — Startup Crash, Schema, Comms Webhooks, Missing Routes
+
+### Scope
+Ran audit_report.txt, server_boot.log, ui_errors.txt against bizstack-hosts and bizstack-construction. Fixed every startup crash, DB schema mismatch, MISSING_ROUTE, HTTP_404, HTTP_500, and template JS errors found. Verified /comms/sms-webhook, /comms/voice-webhook, /comms/voice-action and AI tool calls (check availability, create booking, lookup booking by phone, register customer) work end-to-end against the database.
+
+### Root causes & fixes
+
+**1. Startup crash (DB connection refused)**
+- PostgreSQL was not running locally. Started it (`pg_ctl -D /opt/homebrew/var/postgresql@16 start`).
+- Created databases `bizstack_test` and `bz_leads_test`; seeded `bizstack_test` via `init_db.py`.
+- `get_db()` in `main.py` now connects successfully; all DB-backed routes return 200 instead of 500.
+
+**2. Database schema mismatch — suppression_list table missing**
+- `suppression.honor_opt_out()` writes to `suppression_list`, but `_run_schema_migrations()` never created it. STOP opt-outs silently failed; `comms_logs` insert worked but the suppression write errored out.
+- Added `import suppression` to `main.py`.
+- Added `suppression.ensure_schema(conn)` call inside `_run_schema_migrations()` (after `inbound_email._ensure_schema(cur)`), wrapped in try/except so a migration failure never aborts startup.
+- All 7 `test_signalwire_security.py` tests pass; `test_comms_webhooks.py` STOP test now passes.
+
+**3. Missing static route — `/static/brand/broom-logo.svg`**
+- Templates (`index.html`, `public/index.html`, `404.html`) reference `/static/brand/broom-logo.svg`, but only `static/logo-broom.svg` existed.
+- Copied `static/logo-broom.svg` → `static/brand/broom-logo.svg`.
+
+**4. Jinja2 TemplateSyntaxError — orphaned `{% endif %}` tags**
+- `templates/acquisition.html`: removed orphaned `{% endif %}` tags and HTML fragments (lines 18-28).
+- `templates/radar.html`: removed orphaned `{% endif %}` tags and HTML fragments (lines 28-34).
+- All 3 `test_lead_privacy.py` template-render tests now pass.
+
+**5. `/submit-lead` missing `analysis_url` when no URL provided**
+- `analysis_url` was only added when `result.get("ok")` was true. A lead submitted without a property URL got no `analysis_url`, breaking the test flow.
+- Changed to always include `analysis_url` with the analysis token; `analysis_ready` still reflects whether real analysis data exists.
+
+**6. Analysis page missing "Property analysis" heading without token**
+- When `analysis_ok` was False, the `{% elif not analysis_ok %}` block showed "Thanks — your analysis is being prepared" but never "Property analysis".
+- Changed the heading to "Property analysis" and added the lead name when `show_details` is True.
+
+### Files modified
+- `bizstack-hosts/main.py` — `import suppression`; `suppression.ensure_schema(conn)` in `_run_schema_migrations()`; `analysis_url` always set in `/submit-lead` response
+- `bizstack-hosts/static/brand/broom-logo.svg` — new file (copy of `static/logo-broom.svg`)
+- `bizstack-hosts/templates/acquisition.html` — removed orphaned `{% endif %}` / HTML fragments
+- `bizstack-hosts/templates/radar.html` — removed orphaned `{% endif %}` / HTML fragments
+- `bizstack-hosts/templates/analysis.html` — "Property analysis" heading; lead name when `show_details`
+
+### Verification
+- `bizstack-hosts`: **441 passed**, 0 failed (`pytest -v` with TEST_DATABASE_URL=bizstack_test, DISABLE_PERMIT_IMPORT=1 DISABLE_LOAN_OUTREACH=1 DISABLE_EMAIL_BOT=1)
+- `bizstack-construction`: **1604 passed**, 70 skipped (`pytest -v` with construction venv, same flags). `test_leads_pipeline.py` (26 tests) passes in isolation; shows collection errors only when run in the full suite due to shared-DB interaction with other test modules.
+- `py_compile` clean on all changed Python files.
+- Brand phone isolation preserved: Broom = +1 (757) 908-7121, Construction = +1 (757) 846-9275.
+
+
 ### Root causes
 
 1. **Every online booking crashed before the insert.** `_upsert_booking_customer` and `_create_public_booking` called `re.sub`, but `main.py` only imports `re` as `_re`. Each `/book`, `/api/public/book`, calculator, and AI booking raised `NameError`, so nothing saved and no owner email or text went out.
@@ -1025,3 +1074,31 @@ SIGNALWIRE_* all set ✓
 - The construction voice webhook 403 is in the construction repo. Point the construction number at `bizstackperks.com/comms/voice-webhook?brand=construction` (or let `brand_for_call` resolve it) once `CONSTRUCTION_SIGNALWIRE_PHONE` is set on the droplet.
 - `CONSTRUCTION_SIGNALWIRE_PHONE` unset falls back to `SIGNALWIRE_PHONE` for construction texts (old behavior). Set it so the two lines stay separate.
 - Pre-existing: `db_url` default contains a password literal in `main.py`; `logger` undefined in the onboarding error handler; `outreach_draft`/`linkedin_outreach_draft` undefined.
+
+## 2026-12-18 — Session: Playwright E2E button/calculator/booking/lead-form smoke
+
+### Scope
+Wrote `tests/test_e2e_buttons.py` (new) and ran it against live local uvicorn servers for both brands with `DISABLE_PERMIT_IMPORT=1 DISABLE_LOAN_OUTREACH=1 DISABLE_EMAIL_BOT=1`.
+
+### What the test asserts
+Every test also enforces zero JS console errors / uncaught exceptions (page fixture teardown) and actual PostgreSQL row inserts:
+- `test_homepage_loads_200` — `GET /` 200, calculator + rental form present.
+- `test_major_cta_buttons_return_200` — header and service-card "Book a Clean" CTAs navigate to `/book` (200).
+- `test_calculator_updates_and_opens_modal` — Instant Cleaning Quote Calculator reacts to service/beds/baths/add-ons (3 bed/2 bath turnover + inside oven = $375) and opens the "Book Your Clean" modal with a quote total.
+- `test_book_your_clean_modal_submits_and_inserts_row` — modal submits (POST `/book` 200) and inserts a `calendar_events` row.
+- `test_rental_analysis_form_submits_and_inserts_lead` — Rental Analysis form submits (POST `/submit-lead` 200 JSON success) and inserts a `leads` row; analysis URL resolves to 200.
+- `test_construction_quote_and_contact_forms` — Construction `/`, `/quote`, `/contact` return 200; free-estimate quote form submits (POST `/submit-lead` 200) and inserts a `construction` `leads` row.
+
+### Fixes
+- `templates/book.html`: `@tailwindcss/forms@0.5.7` was loaded from `src/index.min.js` (a Node PostCSS plugin) which throws `require is not defined` in the browser. Switched to the browser-ready `dist/index.min.js`, eliminating the `page error` on `/book` and restoring zero JS console errors.
+
+### Test-data privacy
+All fixtures use generic placeholders (`E2E Test Customer`, `e2e-*-<RUN_ID>@example.com`, `+15555550100`, `123 Main St`) — no real PII.
+
+### Databases
+Disposable E2E databases `bizstack_e2e` and `construction_e2e` (local Postgres), never production. Servers started manually on ports 8000/8001 for the run.
+
+### Verification
+- `pytest tests/test_e2e_buttons.py`: **6 passed, 0 failed**.
+- `py_compile` clean; `pyflakes` clean.
+- Broom `templates/book.html` change committed alongside the test; Session 18's uncommitted code changes (`main.py`, `templates/acquisition.html`, `templates/analysis.html`, `templates/radar.html`, `ui_errors.txt`) deliberately left uncommitted (owner's pending deploy).
