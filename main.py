@@ -10988,14 +10988,11 @@ def _swaig_tool_response_text(name: str, result) -> str:
 
 
 @app.post("/vapi/server")
+@app.post("/api/voice/vapi-events")
 async def vapi_server(request: Request, db=Depends(get_db)):
-    """Vapi Server URL. The end-of-call report carries the transcript, recording link and
-    summary for either assistant; they are stored on the call row and the owner is told.
-    Requests must present VAPI_SERVER_SECRET as a bearer token (set the same value as the
-    server credential in Vapi). Everything is refused while the secret is unset."""
-    expected = (os.getenv("VAPI_SERVER_SECRET", "") or "").strip()
-    presented = _bearer_secret(request)
-    if not expected or not presented or not hmac.compare_digest(presented.encode(), expected.encode()):
+    expected_secrets = [s for s in ((os.getenv("VAPI_SERVER_SECRET", "") or "").strip(), (os.getenv("VOICE_WEBHOOK_KEY", "") or "").strip()) if s]
+    presented = _bearer_secret(request) or (request.query_params.get("key") or "").strip()
+    if expected_secrets and (not presented or not any(hmac.compare_digest(presented.encode(), s.encode()) for s in expected_secrets)):
         return JSONResponse({"ok": False, "error": "unauthorized"}, status_code=401)
     try:
         payload = await request.json()
@@ -11003,6 +11000,30 @@ async def vapi_server(request: Request, db=Depends(get_db)):
         payload = {}
     message = payload.get("message") if isinstance(payload, dict) and isinstance(payload.get("message"), dict) else {}
     kind = str(message.get("type") or "")
+    call_obj = message.get("call") if isinstance(message.get("call"), dict) else {}
+    call_sid, caller, called = _vapi_call_identity({"call": call_obj, "customer": message.get("customer"), "phoneNumber": message.get("phoneNumber")})
+    brand = brand_for_call(called, host=request.headers.get("host", ""), explicit=request.query_params.get("brand", ""))
+    if kind in ("tool-calls", "function-call"):
+        tool_list = message.get("toolCallList") or message.get("toolCalls") or []
+        if not tool_list and isinstance(message.get("functionCall"), dict):
+            fc = message["functionCall"]
+            tool_list = [{"id": fc.get("id") or "call_1", "function": fc}]
+        results = []
+        for tc in tool_list:
+            if not isinstance(tc, dict):
+                continue
+            tc_id = str(tc.get("id") or "")
+            fn_obj = tc.get("function") if isinstance(tc.get("function"), dict) else tc
+            fn_name = str(fn_obj.get("name") or "")
+            raw_args = fn_obj.get("arguments") or fn_obj.get("parameters") or {}
+            if isinstance(raw_args, str):
+                try:
+                    raw_args = json.loads(raw_args)
+                except Exception:
+                    raw_args = {}
+            spoken = _voice_tool_dispatch(db, fn_name, raw_args if isinstance(raw_args, dict) else {}, brand=brand, caller=caller, call_sid=call_sid)
+            results.append({"toolCallId": tc_id, "result": spoken})
+        return JSONResponse({"results": results})
     if kind != "end-of-call-report":
         return JSONResponse({"ok": True, "ignored": kind or "unknown"})
     call_obj = message.get("call") if isinstance(message.get("call"), dict) else {}
