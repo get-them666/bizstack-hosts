@@ -97,6 +97,20 @@
             <p class="text-xs text-slate-400 text-center">Need help? Call or text our AI assistant anytime: <a href="tel:+17579087121" class="text-indigo-600 font-semibold">(757) 908-7121</a> · <a href="sms:+17579087121?body=Hi%20Broom%20Service%2C%20I%27d%20like%20to%20book%20a%20cleaning." class="text-indigo-600 font-semibold">Text</a></p>
         </form>
 
+        {% if booking_id and not payment_link %}
+        <div class="mt-6 rounded-2xl bg-emerald-50 border border-emerald-200 p-6">
+            <p class="text-sm font-bold text-emerald-800">Booking received — #{{ booking_id }}</p>
+            <p class="mt-1 text-sm text-emerald-700">Your {{ service_type }} is requested for {{ booking_date }} at {{ booking_time }}. We'll text {{ phone }} with your confirmation and payment details shortly.</p>
+        </div>
+        {% endif %}
+
+        {% if request_only %}
+        <div class="mt-6 rounded-2xl bg-sky-50 border border-sky-200 p-6">
+            <p class="text-sm font-bold text-sky-800">Request received</p>
+            <p class="mt-1 text-sm text-sky-700">Thanks {{ customer_name }}. We've passed your cleaning request to the team, and they'll confirm pricing and timing by text.</p>
+        </div>
+        {% endif %}
+
         {% if vision_quote_on %}
         <section id="pq" class="mt-8 bg-white rounded-2xl border border-slate-200 p-6">
             <h2 class="text-lg font-black tracking-tight text-slate-900">Not ready to book? Get a ballpark from a photo</h2>

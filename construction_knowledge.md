@@ -391,7 +391,7 @@ to the public assistant.
     instant-quote tool (ballparks a range from an address in minutes).
   - **Owner:** construction.bizstackperks.com dashboard (`/dashboard`, `/leads`,
     `/payments`, permits); master dashboard at bizstackperks.com.
-  - Default phone for anyone: **+1 (757) 846-9275** (call or text) for BuildStack Construction. Broom Service: **+1 (757) 908-7121**.
+  - Default phone for anyone: **+1 (757) 846-9275** (call or text) for BuildStack Construction. Never give out any other company's phone number.
 - Privacy: never pass a crew member's or customer's contact info to a third party; only
   the owner/office details are shared freely.
 

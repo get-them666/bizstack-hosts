@@ -37,13 +37,18 @@ class SignalWireService:
             and self.from_number
         )
 
-    def send_sms(self, to: str, body: str) -> bool:
-        """Send an outbound SMS to a guest via SignalWire."""
+    def construction_from(self) -> str:
+        """Sender for BuildStack Construction texts. Falls back to SIGNALWIRE_PHONE only
+        when CONSTRUCTION_SIGNALWIRE_PHONE is unset, so existing sends keep working."""
+        return (os.getenv("CONSTRUCTION_SIGNALWIRE_PHONE", "") or self.from_number).strip()
+
+    def send_sms(self, to: str, body: str, from_number: str = "") -> bool:
+        """Send an outbound SMS via SignalWire. ``from_number`` selects the brand line."""
         if not self.is_configured() or not to or not body:
             return False
         try:
             self.client.messages.create(
-                from_=self.from_number,
+                from_=from_number or self.from_number,
                 to=to,
                 body=body,
             )
@@ -146,6 +151,6 @@ class SignalWireService:
         """Text a secure link from Buildstack Construction (deposit checkout, estimate, or scheduling page)."""
         body = (
             "Hi! Here is the secure link from Buildstack Construction Co.: "
-            f"{link}. Reply here or call (757) 908-7121 anytime and we'll help."
+            f"{link}. Reply here or call (757) 846-9275 anytime and we'll help."
         )
-        return self.send_sms(to, body)
+        return self.send_sms(to, body, from_number=self.construction_from())

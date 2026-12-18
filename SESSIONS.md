@@ -972,3 +972,56 @@ SIGNALWIRE_* all set ✓
 - No deploy performed. No .env changes. No production touched.
 - The optional square-footage surcharge the owner asked about was not added (left as an option).
 - `git status` in this worktree shows the modified files plus the new test; nothing committed by this session.
+
+## 2026-12-17 — Session 17: Online booking persistence, phone assistant routing, owner alerts, admin visibility
+
+### Root causes
+
+1. **Every online booking crashed before the insert.** `_upsert_booking_customer` and `_create_public_booking` called `re.sub`, but `main.py` only imports `re` as `_re`. Each `/book`, `/api/public/book`, calculator, and AI booking raised `NameError`, so nothing saved and no owner email or text went out.
+2. **Owner email called a function that does not exist.** `documents_service.send_text_email` is undefined. Owner email went to `MAIL_TO`/`SMTP_FROM`, not `NOTIFY_EMAIL`, and bookings never sent an owner SMS.
+3. **Calculator bookings always failed.** The calculator's service labels ("Airbnb / Short-Term Rental Turnover (Weekly)") did not match the allowed list.
+4. **Times were stored in the server timezone.** Naive local datetimes were inserted into `timestamptz`, so a 10:00 Eastern booking landed as 10:00 in the database's zone.
+5. **Schema changes ran inside the booking transaction.** `ALTER TABLE` for `access_notes`, `property_details`, and `booking_email` ran before the commit and could roll back the insert.
+6. **Phone calls were not persisted.** The SignalWire greeting recorded a 30-second clip and nothing else. Vapi turns used `callSid`/`call_id` keys that do not exist in Vapi's payload, so every turn created a new row and texted the owner again. Calls to the construction number were not routed to the construction persona.
+7. **Construction voice endpoint rejects SignalWire.** `construction.bizstackperks.com/voice.swml` returns `403 "Inbound webhook secret missing or invalid"`. That app is separate and lives outside this repo.
+8. **STOP opt-outs never reached suppression.** `suppression.honor_opt_out(db, lid, "sms", Body)` raised `TypeError` (keyword-only signature).
+9. **Rate limit shared one bucket.** Behind Caddy every client looked like the proxy, so 8 bookings in 5 minutes blocked everyone. The vision throttle used the first, client-supplied X-Forwarded-For hop, which can be rotated.
+10. **Netlify leads went elsewhere.** `netlify/functions/submit-lead.mts` wrote to a Netlify database. "Book a Clean" linked to `/book`, which does not exist on Netlify (404).
+
+### What changed
+
+- `main.py`: schema bootstrap moved into `_run_schema_migrations()` and extended (`calendar_events.booking_source`, `booking_email`, `property_details`, `access_notes`; `bot_calls` brand/transcript/recording/outcome columns). Booking rewritten: validation, lock, save and commit, then customer/lead, Stripe, owner alert, and customer text, each best effort. Non-bookable requests (e.g., "Standard Residential Clean") are saved as leads with an owner alert. `/api/calendar/book` requires admin and uses Eastern time. `/submit-lead` and financing alert the owner through `owner_alerts`. LaML rewritten: `/comms/voice-webhook` (brand-aware greeting, Gather speech, voicemail fallback), `/comms/voice-action`, `/comms/voice-transcribe` (always XML), new `/comms/voice-status`. `/comms/sms-webhook` brand-aware, STOP writes suppression. `/vapi/llm` keys calls on `call.id`, one row per call, transcript per turn, start alert once. New `/vapi/server` for end-of-call reports (bearer secret, fails closed). Caller tools limited to a guest allowlist; owner tools behind `VOICE_OWNER_TOOLS_ENABLED`. Construction catalog forcing for kitchen/cabinet/flooring questions (`_vapi_catalog_search_plan`). `/dashboard` and `/comms` show calls and bookings. `_client_ip` uses the last X-Forwarded-For hop.
+- New modules: `brand_routing.py` (brand from dialled number, `?brand=`, or construction host), `owner_alerts.py` (alert row + `NOTIFY_EMAIL` email + owner SMS when `OWNER_SMS_ENABLED`, all logged to `comms_logs`, never raises), `phone_calls.py` (call persistence, atomic owner-notification claim, summaries, stale-call sweep).
+- `ai_agent.py`, `con_ai_agent.py`: agents refuse tools they were not offered; prompt clock uses `APP_TIMEZONE`.
+- `signalwire_service.py`: `send_sms(from_number=)`; construction texts use `CONSTRUCTION_SIGNALWIRE_PHONE` and the construction number in copy (was the Broom number).
+- `construction_bot.py`: construction phone defaults (was Broom number); construction texts from the construction line.
+- `construction_knowledge.md`: removed the Broom number.
+- Templates: `dashboard.html` (recent bookings + recent calls), `comms.html` (calls log), `book.html` (confirmation / request-received states).
+- Netlify: `submit-lead.mts` forwards to `BACKEND_URL` (default `https://bizstackperks.com`); `netlify.toml` 302 for `/book`.
+- `.env.example`: new variable names only (`BROOM_SIGNALWIRE_PHONE`, `CONSTRUCTION_SIGNALWIRE_PHONE`, `CONSTRUCTION_PHONE`, `VAPI_SERVER_SECRET`, `VOICE_OWNER_TOOLS_ENABLED`). `.env` untouched.
+- Tests: `conftest.py` (throwaway DB fixtures; refuses names without "test"), `test_public_booking.py` (extended), `test_comms_webhooks.py`, `test_admin_visibility.py`, and `test_no_pii_leak.py` allowlists `/comms/voice-action` as a provider webhook.
+
+### Verification
+
+- `TEST_DATABASE_URL=postgresql://postgres@127.0.0.1:55432/bizstack_test pytest -q`: **428 passed**, 0 failed (local throwaway Postgres 16).
+- `pytest -q` without a database: **408 passed, 20 skipped** (database tests skip).
+- `py_compile` clean on every changed Python file; pyflakes clean on new modules.
+- `test_no_pii_leak.py`: `/comms/voice-action` now allowlisted. Three routes still fail, and they already fail at `HEAD`: `GET /analysis/{lead_id}`, `GET /api/messages/roster`, `POST /api/channels/thumbtack/webhook`.
+- Not verified: the Netlify function and redirect (no Node toolchain run; not deployed); live SignalWire, Vapi, and SMTP/Gmail delivery; OpenAI summaries (fallback summary tested, model path not).
+
+### Not deployed, not committed
+
+- Working tree only. Deploy and push steps are in the session summary.
+- **Netlify cutover blocked** on two inputs from the owner: the export of leads from the Netlify database, and confirmation that nothing else (ads, Google Business) links to `broomservice.netlify.app`. Plan: redirect-only site after a deploy-preview test of `/submit-lead` precedence.
+
+### Open items (owner decisions and risks)
+
+- `VOICE_OWNER_TOOLS_ENABLED` is off, so callers can no longer trigger owner tools (payroll, accounting, outbound email, worker assignment). Turn it on only if the owner relied on that.
+- Vapi forwarding to the owner's cell (`/vapi/llm`) is still broken: a closed cursor is reused, the exception is caught, and no transfer happens. Left alone because fixing it starts live transfers 24/7.
+- Owner email depends on `EMAIL_TRANSPORT=gmail`, and the Google project was suspended (Session 14). If Gmail is dead, email alerts fail silently. SMS and the in-app alert row still work. Check `[owner-alert]` lines after deploy.
+- SignalWire webhooks are not signature-validated; anyone can post to `/comms/sms-webhook` or `/comms/voice-webhook` and trigger AI bookings. Next hardening step.
+- `OWNER_MOBILE` default `+12526655891` remains in `owner_alerts.py` (copied from existing code). Remove once production env is confirmed.
+- Bookings saved before this deploy may have shifted start times (stored in the server timezone). Check them against the calendar; not auto-corrected.
+- The construction voice webhook 403 is in the construction repo. Point the construction number at `bizstackperks.com/comms/voice-webhook?brand=construction` (or let `brand_for_call` resolve it) once `CONSTRUCTION_SIGNALWIRE_PHONE` is set on the droplet.
+- `CONSTRUCTION_SIGNALWIRE_PHONE` unset falls back to `SIGNALWIRE_PHONE` for construction texts (old behavior). Set it so the two lines stay separate.
+- Pre-existing: `db_url` default contains a password literal in `main.py`; `logger` undefined in the onboarding error handler; `outreach_draft`/`linkedin_outreach_draft` undefined.
