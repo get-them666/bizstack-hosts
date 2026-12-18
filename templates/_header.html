@@ -17,7 +17,7 @@
 
             <nav class="hidden lg:flex items-center gap-0.5 flex-1 min-w-0 justify-center">
                 {% if actor_role == 'admin' or user %}
-                <a href="/bookings" class="text-sm font-semibold text-slate-200 hover:text-white">Booked Cleans</a> <a href="/dashboard" class="nav-link {{ act('/dashboard') }}">Dashboard</a>
+                <a href="/bookings" class="nav-link {{ act('/bookings') }}">Booked Cleans</a> <a href="/dashboard" class="nav-link {{ act('/dashboard') }}">Dashboard</a>
                 <a href="/hosts" class="nav-link {{ act('/hosts') }}">Hosts</a>
                 <a href="/crew" class="nav-link {{ act('/crew') }}">Team</a>
                 <div class="nav-dropdown" tabindex="0">
