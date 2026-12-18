@@ -10292,7 +10292,9 @@ def _voice_tool_dispatch(db, name: str, args: dict, *, brand: str = BROOM, calle
         handlers = _call_handlers(db, brand, call_sid=call_sid, caller=caller)
         if name not in handlers:
             return _CALLER_REFUSAL
+        print(f"VAPI-TOOL-IN name={name} caller={caller} args={args}", flush=True)
         result = handlers[name](**args)
+        print(f"VAPI-TOOL-OUT name={name} result={result}", flush=True)
     except TypeError as e:
         print(f"⚠️ VAPI-TOOL bad args: {e}", flush=True)
         return "I didn't catch all the details. Could you repeat the date and time?"
@@ -10885,9 +10887,11 @@ def _swaig_tool_response_text(name: str, result) -> str:
     if name == "quote_cleaning":
         if not result.get("ok"):
             return str(result.get("error") or "I can quote Turnover, Deep, Linen, or Inspection.")
-        return (f"{result.get('service_type')} is ${result.get('low_est'):,.0f}"
-                + (f" to ${result.get('high_est'):,.0f}" if result.get("high_est") != result.get("low_est") else "")
-                + f". {result.get('note', '')}")
+        price = result.get("final_price") if result.get("final_price") is not None else result.get("low_est")
+        price_str = f"${float(price):,.0f}" if price is not None else "flat-rate"
+        size_str = f" for {result.get('size_range')}" if result.get("size_range") else ""
+        note_str = f" {result.get('note')}" if result.get("note") else ""
+        return f"{result.get('service_type')}{size_str} is {price_str}.{note_str}"
     if name == "quote_hosting":
         if not result.get("ok"):
             return str(result.get("error") or "I can quote co-hosting packages.")
