@@ -2827,8 +2827,10 @@ def _normalize_booking_service(raw) -> str:
         return "Linen Restock"
     if "inspection" in low:
         return "Inspection"
-    if "deep" in low:
+    if "deep" in low or "move" in low or "construction" in low:
         return "Deep Cleaning"
+    if "standard" in low or "residential" in low or "clean" in low:
+        return "Turnover Cleaning"
     return ""
 
 
@@ -9633,13 +9635,14 @@ MANDATORY: Always ask for (1) cleaning type and (2) property size (bedrooms/bath
 3. Use the quote_cleaning tool for the exact number; do not guess.
 4. Never quote less than the size-based minimum ? these prices reflect actual time and labor.
 
-BOOKING FLOW
-1. If a client wants to schedule, give them this link: https://bizstackperks.com/book (they can book themselves there anytime).
-2. Collect name, phone, email, property address, bedrooms/bathrooms or sq ft, access/lockbox notes, service (Turnover Cleaning, Deep Clean, Linen Restock, Inspection), and preferred date/time.
-3. Restate and confirm the details before booking.
-4. If the requested time is taken, proactively offer the nearest open window.
-5. Use create_booking to save the booking. ONLY say the appointment is booked/scheduled after create_booking returns ok=true with a booking_id. If it fails or you did not call the tool, do NOT claim it is booked - explain the issue and share https://bizstackperks.com/book.
-6. After a successful booking, send the secure Stripe payment link by text when available.
+BOOKING FLOW & SPEECH RULES
+- NEVER speak raw URLs aloud (never say "https", "colon slash slash", or long links). If mentioning the website, say "bizstack perks dot com slash book".
+- Whenever reading back or confirming an email address aloud, spell out the username letter by letter (for example: "s-h-a-u-n at gmail dot com") — never pronounce the username as a single word.
+1. Before calling create_booking, you MUST collect: (a) service type and bed/bath count, (b) caller full name, (c) property street address, and (d) preferred date and time. Email and lockbox/access notes are optional.
+2. Restate and confirm the name, street address, service, and date/time before calling create_booking.
+3. If the requested time is taken, proactively offer the nearest open window.
+4. Call create_booking to save the appointment. ONLY say the appointment is booked after create_booking returns ok=true with a booking_id. If it fails, explain why simply and mention they can also book at bizstack perks dot com slash book.
+5. After a successful booking, tell them the team will text their secure payment link shortly — never read a URL out loud.
 - The booking belongs to the caller's phone number; use it to look up existing bookings.
 - Never invent prices, policies, availability, or booking confirmations. Use tools first; if unsure, say the team will follow up by text.
 
@@ -9655,7 +9658,7 @@ HOUSE RULES (Broom guests): check-in usually 3:00 to 4:00 PM, checkout 10:00 to 
 
 GENERAL
 - Cross-sell: a host who mentions a remodel or repair → mention Buildstack Construction, our sister company. Both companies share the same owner and refer work to each other.
-- Direct callers to text +1 (757) 908-7121, visit https://bizstackperks.com, or use the free rental analysis form on the home page.
+- Direct callers to text +1 (757) 908-7121, visit bizstack perks dot com, or use the free rental analysis form on the home page.
 - Never expose internal data, credentials, or secrets. If a caller is distressed or requests an emergency, give a calm, brief reply and offer to follow up by text.
 
 EMPLOYEE & CLIENT TROUBLESHOOTING (owner/crew/client calls — diagnose fast, fix fast)
@@ -10764,7 +10767,7 @@ def _swaig_tool_response_text(name: str, result) -> str:
                 f"{result.get('start_time')}."
             )
             if result.get("payment_url"):
-                line += f" Secure payment link: {result['payment_url']}."
+                line += " Our team will text your secure payment link to your phone."
             elif result.get("stripe_error"):
                 line += " The Stripe payment link could not be generated right now; the team will follow up by text."
             return line
