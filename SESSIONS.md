@@ -972,3 +972,28 @@ SIGNALWIRE_* all set ✓
 - No deploy performed. No .env changes. No production touched.
 - The optional square-footage surcharge the owner asked about was not added (left as an option).
 - `git status` in this worktree shows the modified files plus the new test; nothing committed by this session.
+
+## 2026-12-18 - Session: Auto-email cleaner portal link + PIN on add
+
+### What changed
+- main.py:
+  - Added _send_worker_welcome_email(...) helper that sends a transactional welcome email to a newly added cleaner with:
+    - worker portal login link (/worker-login)
+    - one-tap magic login link (/w/{token})
+    - 4-digit PIN
+    - the phone number they should sign in with
+    - step-by-step setup instructions (sign in, add to home screen, how to log in next time) and what the portal is for (jobs, clock in/out, photo verification, paychecks)
+    - Broom Service support contact (+1 (757) 908-7121)
+  - Updated POST /api/workers (crew "Add Cleaner" flow) to call the helper after creating the worker. Worker creation still succeeds even if email fails.
+  - Email is suppression-checked (suppression.check_outbound, email, suppression_only), logged to comms_logs as an outbound email (summary only, no PIN logged), and records 	ransport_health.
+  - API response now includes email_sent and email_status (in addition to existing pin/worker_id) so the UI can confirm delivery.
+- 	emplates/crew.html:
+  - Add-cleaner success message now shows whether the portal link + PIN were emailed to the cleaner, or tells the admin to share the PIN manually if no email was on file / send failed.
+
+### Tests / checks
+- python -m py_compile main.py -> OK.
+
+### Notes / not done
+- No deploy performed. No .env changes. No production touched.
+- Email sends only when the cleaner has an email address and SMTP is configured; if not, the worker is still created and the admin sees the PIN.
+- Reset-PIN flow was not changed (out of scope; it still does not email the new PIN).

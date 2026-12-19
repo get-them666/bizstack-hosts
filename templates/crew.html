@@ -357,8 +357,17 @@ document.getElementById('worker-form').addEventListener('submit', async function
     const data = await res.json();
     const el = document.getElementById('worker-created');
     el.classList.remove('hidden');
-    el.textContent = data.pin ? `Created! Give them PIN: ${data.pin}` : 'Created!';
-    setTimeout(() => { window.location.reload(); }, 2500);
+    if (data.pin) {
+        const emailNote = data.email_sent
+            ? ' Portal link + PIN emailed to the cleaner.'
+            : (data.email_status && data.email_status !== 'no email on file'
+                ? ` Email not sent (${data.email_status}).`
+                : ' No email on file, so share the PIN manually.');
+        el.textContent = `Created! PIN: ${data.pin}.${emailNote}`;
+    } else {
+        el.textContent = 'Created!';
+    }
+    setTimeout(() => { window.location.reload(); }, 4000);
 });
 
 document.querySelectorAll('.reset-pin').forEach(btn => {
