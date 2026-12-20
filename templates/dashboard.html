@@ -73,28 +73,57 @@
                     <!-- Simple Calendar Grid -->
                     <div id="calendar-grid" class="grid grid-cols-7 gap-1 text-center"></div>
 
+                    {% if new_bookings_count and new_bookings_count > 0 %}
+                    <div id="new-booking-banner" class="mt-6 rounded-2xl border border-rose-200 bg-rose-50 px-4 py-3 text-sm text-rose-800 flex items-center justify-between gap-3">
+                        <div><strong>🔔 {{ new_bookings_count }} new unassigned booking{{ 's' if new_bookings_count != 1 else '' }}</strong> need dispatch. Review details and mark dispatched.</div>
+                        <audio id="new-booking-audio" preload="auto"><source src="data:audio/wav;base64,UklGRiQAAABXQVZFZm10IBAAAAABAAEAQB8AAEAfAAABAAgAZGF0YQAAAAA=" type="audio/wav"></audio>
+                    </div>
+                    {% endif %}
                     <!-- Upcoming Events List -->
-                    <h4 class="text-sm font-bold text-slate-900 mt-8 mb-4 uppercase tracking-wider">Upcoming Operations</h4>
+                    <div class="flex items-center justify-between mt-8 mb-4">
+                        <h4 class="text-sm font-bold text-slate-900 uppercase tracking-wider">Upcoming Operations</h4>
+                        {% if new_bookings_count and new_bookings_count > 0 %}
+                        <span class="px-2 py-1 bg-rose-100 text-rose-700 font-semibold text-xs rounded-md">{{ new_bookings_count }} unassigned</span>
+                        {% endif %}
+                    </div>
                     <div id="upcoming-events" class="space-y-3">
                         {% if events %}
 {% for e in events %}
-                            <div class="p-4 rounded-2xl bg-slate-50 border border-slate-100 flex items-center justify-between gap-3">
-                                <div class="flex items-center gap-3 min-w-0">
-                                    <div class="w-9 h-9 rounded-lg bg-white border border-slate-200 flex items-center justify-center text-indigo-600 text-xs font-bold shrink-0">
-                                        {% set d = e['start_time'].strftime('%d') %}{{ d }}
+                            <div class="p-4 rounded-2xl {% if e.get('dispatch_status') == 'unassigned' %}bg-rose-50 border-rose-200{% else %}bg-slate-50 border-slate-100{% endif %} border flex flex-col gap-3">
+                                <div class="flex items-start justify-between gap-3">
+                                    <div class="flex items-center gap-3 min-w-0">
+                                        <div class="w-9 h-9 rounded-lg bg-white border border-slate-200 flex items-center justify-center text-indigo-600 text-xs font-bold shrink-0">
+                                            {% set d = e['start_time'].strftime('%d') %}{{ d }}
+                                        </div>
+                                        <div class="min-w-0">
+                                            <p class="text-sm font-bold text-slate-800 truncate">{{ e['customer_name'] }}</p>
+                                            <p class="text-xs text-slate-500">{{ e['start_time']|format_eastern("%b %-d at %-I:%M %p") }} · {{ e['service_type'] }}</p>
+                                            <p class="text-xs text-slate-500 truncate">{{ e.get('job_address') or 'No address' }}{% if e.get('unit_apt') %} Unit {{ e.get('unit_apt') }}{% endif %}</p>
+                                        </div>
                                     </div>
-                                    <div class="min-w-0">
-                                        <p class="text-sm font-bold text-slate-800 truncate">{{ e['customer_name'] }}</p>
-                                        <p class="text-xs text-slate-500">{{ e['start_time']|format_eastern("%b %-d at %-I:%M %p") }} · {{ e['service_type'] }}</p>
+                                    <div class="flex items-center gap-2 shrink-0">
+                                        {% if e.get('dispatch_status') == 'dispatched' %}
+                                        <span class="px-2 py-1 bg-emerald-50 text-emerald-700 text-[10px] font-semibold rounded-full">Dispatched</span>
+                                        {% else %}
+                                        <span class="px-2 py-1 bg-rose-100 text-rose-700 text-[10px] font-semibold rounded-full">Unassigned</span>
+                                        <button type="button" data-dispatch-id="{{ e['id'] }}" class="mark-dispatched-btn px-2 py-1 bg-indigo-600 text-white text-[10px] font-semibold rounded-full hover:bg-indigo-500">Mark Dispatched</button>
+                                        {% endif %}
                                     </div>
                                 </div>
-                                <div class="flex items-center gap-2 shrink-0">
+                                <div class="grid grid-cols-1 sm:grid-cols-2 gap-2 text-[11px] text-slate-600">
+                                    <div><span class="font-semibold text-slate-700">Client:</span> {{ e.get('customer_name') or '' }} · {{ e.get('phone') or '' }}{% if e.get('booking_email') %} · {{ e.get('booking_email') }}{% endif %}</div>
+                                    <div><span class="font-semibold text-slate-700">Property:</span> {{ e.get('bedrooms') or '?' }} bed / {{ e.get('bathrooms') or '?' }} bath{% if e.get('sqft') %} · {{ e.get('sqft') }} sq ft{% endif %}</div>
+                                    <div><span class="font-semibold text-slate-700">Access:</span> {{ e.get('access_code') or e.get('access_notes') or 'N/A' }}</div>
+                                    <div><span class="font-semibold text-slate-700">Parking:</span> {{ e.get('parking_notes') or 'N/A' }}</div>
+                                    <div class="sm:col-span-2"><span class="font-semibold text-slate-700">Notes:</span> {{ e.get('special_notes') or e.get('property_details') or 'N/A' }}</div>
+                                </div>
+                                <div class="flex items-center gap-2 flex-wrap">
                                     <form method="POST" action="/api/calendar-events/{{ e['id'] }}/generate-agreement"
                                           onsubmit="return confirm('Generate Service Agreement and email to client with signing link?\n\nThis will also create a client portal account if one does not exist.');">
-                                        <button type="submit" class="px-2 py-1 bg-violet-50 text-violet-700 text-[10px] font-semibold rounded-full hover:bg-violet-100">✉️ Send Agreement</button>
+                                        <button type="submit" class="px-2 py-1 bg-violet-50 text-violet-700 text-[10px] font-semibold rounded-full hover:bg-violet-100">Send Agreement</button>
                                     </form>
                                     {% if e['payment_status'] == 'paid' %}
-                                    <span class="px-2 py-1 bg-emerald-50 text-emerald-700 text-[10px] font-semibold rounded-full">Paid ✓</span>
+                                    <span class="px-2 py-1 bg-emerald-50 text-emerald-700 text-[10px] font-semibold rounded-full">Paid</span>
                                     {% else %}
                                     <span class="px-2 py-1 bg-amber-50 text-amber-700 text-[10px] font-semibold rounded-full">Unpaid</span>
                                     <a href="#" data-event-id="{{ e['id'] }}" class="payment-link-btn px-2 py-1 bg-indigo-50 text-indigo-700 text-[10px] font-semibold rounded-full hover:bg-indigo-100">Send link to host</a>
@@ -237,6 +266,31 @@ document.addEventListener('DOMContentLoaded', function() {
             }
         });
     });
+
+    // Mark dispatched
+    document.querySelectorAll('.mark-dispatched-btn').forEach(btn => {
+        btn.addEventListener('click', async function() {
+            const id = this.dataset.dispatchId;
+            this.textContent = 'Saving...';
+            try {
+                const res = await fetch('/api/calendar-events/' + id + '/dispatch', {method:'POST'});
+                const data = await res.json();
+                if (data.ok) { window.location.reload(); }
+                else { alert(data.error || 'Could not mark dispatched'); this.textContent = 'Mark Dispatched'; }
+            } catch (e) { alert('Could not mark dispatched'); this.textContent = 'Mark Dispatched'; }
+        });
+    });
+
+    // Visual/audio cue for new unassigned bookings
+    const banner = document.getElementById('new-booking-banner');
+    if (banner) {
+        try {
+            const ctx = new (window.AudioContext || window.webkitAudioContext)();
+            const o = ctx.createOscillator(); const g = ctx.createGain();
+            o.type='sine'; o.frequency.value=880; g.gain.value=0.03;
+            o.connect(g); g.connect(ctx.destination); o.start(); setTimeout(()=>{o.stop(); ctx.close();}, 180);
+        } catch (e) { /* ignore autoplay restrictions */ }
+    }
 });
 </script>
 {% endblock %}

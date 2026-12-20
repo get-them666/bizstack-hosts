@@ -34,9 +34,52 @@ from __future__ import annotations
 import hashlib
 import logging
 import os
+import sys
 from datetime import datetime, timezone
 
 logger = logging.getLogger("broom")
+
+
+def _load_bid_signing():
+    """Return the shared Construction ``bid_signing`` module, or None.
+
+    The module lives in a sibling checkout (bizstack-construction), which is
+    not present in the Broom container. Look it up on the import path, then in
+    the optional BID_SIGNING_DIR directory. Callers fall back to the local
+    broom_signatures table when it is unavailable.
+    """
+    try:
+        import bid_signing  # type: ignore
+        return bid_signing
+    except ImportError:
+        pass
+    extra = (os.getenv("BID_SIGNING_DIR") or "").strip()
+    if extra and os.path.isdir(extra) and extra not in sys.path:
+        sys.path.insert(0, extra)
+        try:
+            import bid_signing  # type: ignore
+            return bid_signing
+        except ImportError:
+            return None
+    return None
+
+
+def _ensure_broom_signatures_table(cur) -> None:
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS broom_signatures (
+            id SERIAL PRIMARY KEY,
+            event_id INTEGER NOT NULL,
+            signer_name VARCHAR(160) NOT NULL,
+            signer_email VARCHAR(255),
+            signed_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            ip VARCHAR(64),
+            user_agent VARCHAR(400),
+            method VARCHAR(20) DEFAULT 'drawn',
+            image_png BYTEA,
+            document_sha256 CHAR(64),
+            signer_role VARCHAR(20) NOT NULL DEFAULT 'owner'
+        )
+    """)
 
 
 def _build_job_dict_from_event(event: dict, host: dict | None = None, property: dict | None = None) -> dict:
@@ -94,13 +137,10 @@ def get_owner_signature(conn, job_id: int, source: str = "booking") -> dict | No
 
     For bookings, reads from a synthetic bid_id stored in app_settings.
     """
-    # Reuse the Construction bid_signing infrastructure
-    # Create a synthetic bid_id for Broom jobs
-    import sys
-    sys.path.insert(0, '/Users/shaunoleary/bizstack-construction')
-    import bid_signing
-
-    bid_signing.ensure_schema(conn)
+    # Reuse the Construction bid_signing infrastructure when present on this host.
+    bid_signing = _load_bid_signing()
+    if bid_signing is not None:
+        bid_signing.ensure_schema(conn)
 
     # Look up the synthetic bid_id from app_settings
     with conn.cursor() as cur:
@@ -110,18 +150,40 @@ def get_owner_signature(conn, job_id: int, source: str = "booking") -> dict | No
         )
         setting = cur.fetchone()
 
-    if setting and setting.get("value"):
+    if bid_signing is not None and setting and setting.get("value"):
         synthetic_bid_id = int(setting["value"])
         row = bid_signing.latest(conn, synthetic_bid_id, "broom", role="owner")
+        if not row:
+            return None
+        try:
+            png = bid_signing.image_png(conn, int(row["id"]))
+        except Exception:
+            return None
     else:
-        row = None
+        # Local fallback (broom_signatures). The table may not exist yet.
+        try:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "SELECT id, signer_name, signed_at, image_png FROM broom_signatures "
+                    "WHERE event_id = %s AND signer_role = 'owner' "
+                    "ORDER BY signed_at DESC, id DESC LIMIT 1;",
+                    (job_id,),
+                )
+                row = cur.fetchone()
+        except Exception:
+            conn.rollback()
+            return None
+        if not row:
+            return None
+        png = row.get("image_png")
+        if png is None:
+            return None
+        row = {"id": row["id"], "signed_at": row.get("signed_at"),
+               "signer_name": row.get("signer_name")}
 
-    if not row:
+    if not png:
         return None
     try:
-        png = bid_signing.image_png(conn, int(row["id"]))
-        if not png:
-            return None
         when = row.get("signed_at")
         return {
             "png": png,
@@ -135,9 +197,7 @@ def get_owner_signature(conn, job_id: int, source: str = "booking") -> dict | No
 def save_owner_signature(conn, job_id: int, source: str, *,
                          signature_data: str, signer_name: str) -> dict:
     """Save the owner's drawn signature for this Broom job."""
-    import sys
-    sys.path.insert(0, '/Users/shaunoleary/bizstack-construction')
-    import bid_signing
+    bid_signing = _load_bid_signing()
 
     # Create or reuse a synthetic bid_id
     with conn.cursor() as cur:
@@ -147,45 +207,34 @@ def save_owner_signature(conn, job_id: int, source: str, *,
         )
         setting = cur.fetchone()
 
+    synthetic_bid_id = None
     if setting and setting.get("value"):
-        synthetic_bid_id = int(setting["value"])
-    else:
-        # Create a minimal bid_opportunities row to anchor the signature
-        # Note: This requires the Construction database schema to be accessible
-        # For now, we'll store signatures in a Broom-specific table
-        with conn.cursor() as cur:
-            cur.execute("""
-                CREATE TABLE IF NOT EXISTS broom_signatures (
-                    id SERIAL PRIMARY KEY,
-                    event_id INTEGER NOT NULL,
-                    signer_name VARCHAR(160) NOT NULL,
-                    signer_email VARCHAR(255),
-                    signed_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT CURRENT_TIMESTAMP,
-                    ip VARCHAR(64),
-                    user_agent VARCHAR(400),
-                    method VARCHAR(20) DEFAULT 'drawn',
-                    image_png BYTEA,
-                    document_sha256 CHAR(64),
-                    signer_role VARCHAR(20) NOT NULL DEFAULT 'owner'
-                )
-            """)
-            cur.execute(
-                "INSERT INTO broom_signatures (event_id, signer_name, image_png, signer_role) "
-                "VALUES (%s, %s, %s, 'owner') RETURNING id, signed_at;",
-                (job_id, signer_name, signature_data.encode() if isinstance(signature_data, str) else signature_data),
-            )
-            row = cur.fetchone()
-        conn.commit()
-        return {"id": row["id"], "signed_at": row["signed_at"], "signer_name": signer_name}
+        try:
+            synthetic_bid_id = int(setting["value"])
+        except (TypeError, ValueError):
+            synthetic_bid_id = None
 
-    # If we have a synthetic bid_id, use the Construction bid_signing module
-    return bid_signing.save(
-        conn, synthetic_bid_id,
-        signature_data=signature_data,
-        signer_name=signer_name,
-        company="broom",
-        signer_role="owner",
-    )
+    if bid_signing is not None and synthetic_bid_id is not None:
+        # If we have a synthetic bid_id, use the Construction bid_signing module
+        return bid_signing.save(
+            conn, synthetic_bid_id,
+            signature_data=signature_data,
+            signer_name=signer_name,
+            company="broom",
+            signer_role="owner",
+        )
+
+    # Local fallback: store the drawn signature in the Broom-owned table.
+    with conn.cursor() as cur:
+        _ensure_broom_signatures_table(cur)
+        cur.execute(
+            "INSERT INTO broom_signatures (event_id, signer_name, image_png, signer_role) "
+            "VALUES (%s, %s, %s, 'owner') RETURNING id, signed_at;",
+            (job_id, signer_name, signature_data.encode() if isinstance(signature_data, str) else signature_data),
+        )
+        row = cur.fetchone()
+    conn.commit()
+    return {"id": row["id"], "signed_at": row["signed_at"], "signer_name": signer_name}
 
 
 def create_signing_request(conn, job: dict, to_email: str, agreement_pdf: bytes) -> dict:

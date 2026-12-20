@@ -170,7 +170,7 @@ def test_reply_suppression():
 # --- 4. The draft-clearing UPDATE that caused the infinite re-send ---------
 def test_draft_cleared_regardless_of_status():
     print("\n[4] staged draft is cleared for ANY lead status")
-    src = open("auto_reply.py").read()
+    src = open("auto_reply.py", encoding="utf-8").read()
     block = src[src.index("def _fire_sent_effect"):src.index("def _strip_draft_marker")]
     check(
         "no 'AND status = \\'new\\'' guard on the draft clear",
@@ -183,7 +183,7 @@ def test_draft_cleared_regardless_of_status():
 # --- 5. SMS is not nested inside the email branch -------------------------
 def test_sms_not_nested_in_email_branch():
     print("\n[5] text is an independent channel")
-    src = open("auto_reply.py").read()
+    src = open("auto_reply.py", encoding="utf-8").read()
     body = src[src.index("def ensure_lead_reply"):src.index("def fire_lead_draft")]
     # The text block must be dedented to the function body level (4 spaces),
     # i.e. NOT nested inside `if email and _smoke_recipient_email(email):`
@@ -250,7 +250,7 @@ def test_external_id_precedence():
 # --- 7. Inbound records even when sender is not a known lead -------------
 def test_inbound_records_unmatched_sender():
     print("\n[7] inbound from a non-lead is still recorded")
-    src = open("inbound_email.py").read()
+    src = open("inbound_email.py", encoding="utf-8").read()
     body = src[src.index("def _ingest"):src.index("def _make_ext_id")]
     check(
         "no early `continue` that drops unmatched senders",
@@ -264,7 +264,7 @@ def test_inbound_records_unmatched_sender():
 # --- 8. Webhook auth accepts the header Resend actually sends ------------
 def test_webhook_auth_headers():
     print("\n[8] inbound webhook accepts real Resend headers")
-    src = open("main.py").read()
+    src = open("main.py", encoding="utf-8").read()
     check("svix-signature is checked", "svix-signature" in src, "Svix header not handled")
     check("company is inferred, not hardcoded", "_company_for_recipients" in src)
     body = src[src.index("def email_inbound_webhook"):]
@@ -275,7 +275,7 @@ def test_webhook_auth_headers():
 # --- 9. channel VARCHAR(10) overflow ------------------------------------
 def test_channel_width():
     print("\n[9] no channel value exceeds VARCHAR(10)")
-    src = open("main.py").read()
+    src = open("main.py", encoding="utf-8").read()
     check("no 'voice-transcription' channel value", "VALUES ('inbound', 'voice-transcription'" not in src)
     check("OUTBOUND_SMS_TO defined", "OUTBOUND_SMS_TO" in src)
 
@@ -283,7 +283,7 @@ def test_channel_width():
 # --- 10. Monitoring endpoint uses a real table ---------------------------
 def test_bot_health_table():
     print("\n[10] bot_health queries a table that exists")
-    src = open("auto_reply.py").read()
+    src = open("auto_reply.py", encoding="utf-8").read()
     body = src[src.index("def bot_health"):]
     # ignore the explanatory comment that names the old broken table
     code = "\n".join(l for l in body.splitlines() if not l.strip().startswith("#"))
@@ -294,7 +294,7 @@ def test_bot_health_table():
 
 def test_gmail_is_the_inbound_path():
     print("\n[11] Gmail is the inbound path (mail moved off Zoho/Resend)")
-    src = open("inbound_email.py").read()
+    src = open("inbound_email.py", encoding="utf-8").read()
     check("poll_gmail_inbox exists", "def poll_gmail_inbox" in src)
     check("uses a stable gmail external_id", 'f"gmail|{mid}"' in src)
     check("reads google_tokens for a refresh token", "refresh_token" in src)
@@ -308,7 +308,7 @@ def test_gmail_is_the_inbound_path():
         "lender replies would be dropped as unmatched leads",
     )
 
-    bot = open("email_bot.py").read()
+    bot = open("email_bot.py", encoding="utf-8").read()
     check("worker loop polls Gmail", "_poll_gmail_inbound()" in bot)
     # Gmail must run BEFORE the dead Zoho path
     gi = bot.index("_poll_gmail_inbound()")

@@ -157,8 +157,8 @@ def run_due(conn) -> dict:
             summary["skipped"].append("SignalWire not configured")
             continue
 
-        swml_url = (f"{_app_base()}/comms/outbound-voice.swml"
-                    f"?to={urllib.parse.quote(to)}&lead_id={row['lead_id']}")
+        import signalwire_security
+        swml_url = signalwire_security.outbound_url(_app_base(), to, row["lead_id"])
         try:
             sid = signalwire.create_ai_outbound_call(to, swml_url)
         except Exception as exc:  # noqa: BLE001 - record and move on

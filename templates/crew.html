@@ -374,7 +374,16 @@ document.querySelectorAll('.reset-pin').forEach(btn => {
     btn.addEventListener('click', async function() {
         const res = await fetch(`/api/workers/${this.dataset.id}/reset-pin`, {method: 'POST'});
         const data = await res.json();
-        alert(`New PIN for this cleaner: ${data.pin}`);
+        if (!res.ok) {
+            alert(data.detail || 'Could not reset PIN.');
+            return;
+        }
+        const emailNote = data.email_sent
+            ? ' Portal link + new PIN emailed to the cleaner.'
+            : (data.email_status && data.email_status !== 'no email on file'
+                ? ` Email not sent (${data.email_status}).`
+                : ' No email on file, so share the PIN manually.');
+        alert(`New PIN for this cleaner: ${data.pin}.${emailNote}`);
     });
 });
 

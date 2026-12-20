@@ -384,7 +384,10 @@ def build_maps_tools(db):
 
     def maps_geocode(address: str = "") -> dict:
         """Get latitude/longitude and a normalized address for a street address."""
-        import open_geo
+        try:
+            import open_geo
+        except ImportError:
+            return {"ok": False, "error": "Maps lookup is not available in this deployment."}
 
         if not (address or "").strip():
             return {"ok": False, "error": "What is the address?"}
@@ -392,7 +395,10 @@ def build_maps_tools(db):
 
     def maps_directions(origin: str = "", destination: str = "") -> dict:
         """Driving distance and minutes between two addresses, plus an Apple Maps link."""
-        import open_geo
+        try:
+            import open_geo
+        except ImportError:
+            return {"ok": False, "error": "Maps lookup is not available in this deployment."}
 
         if not (origin or "").strip() or not (destination or "").strip():
             return {"ok": False, "error": "Need both an origin and a destination address."}
@@ -734,7 +740,10 @@ def build_contact_tools(db, owner_email: str):
             return {"ok": False, "error": f"Lead id must be a number, got {lead_id!r}."}
 
         import skiptrace_service
-        from bizstack_leads import store as lead_store
+        try:
+            from bizstack_leads import store as lead_store
+        except ImportError:
+            lead_store = None
 
         with db.cursor() as cur:
             cur.execute("SELECT id, name, email, phone FROM leads WHERE id = %s;", (lid,))
@@ -757,7 +766,8 @@ def build_contact_tools(db, owner_email: str):
             db.commit()
         # Contact details determine the cached work queue. Without this the
         # newly reachable lead stayed filed under "needs contact info".
-        lead_store.recompute(db, lid)
+        if lead_store is not None:
+            lead_store.recompute(db, lid)
 
         return {
             "ok": True,
@@ -921,7 +931,10 @@ def build_contact_tools(db, owner_email: str):
         subject = (subject or "").strip()
         address = (lead.get("address") or "").strip()
         if not (body or "").strip() or not subject:
-            from lead_enrich_loop import first_touch_draft
+            try:
+                from lead_enrich_loop import first_touch_draft
+            except ImportError:
+                return {"ok": False, "error": "Email drafting is not available in this deployment; provide a subject and body."}
             default_subject, default_body = first_touch_draft(lead.get("name"), address)
             subject = subject or default_subject
             if not (body or "").strip():
@@ -949,7 +962,10 @@ def build_contact_tools(db, owner_email: str):
         Prefer this over looping contact_lookup yourself: one call, one bill,
         and the per-request tool budget cannot cut the batch in half.
         """
-        import lead_enrich_loop
+        try:
+            import lead_enrich_loop
+        except ImportError:
+            return {"ok": False, "error": "Lead enrichment is not available in this deployment."}
         try:
             n = int(limit)
         except (TypeError, ValueError):

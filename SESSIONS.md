@@ -997,3 +997,47 @@ SIGNALWIRE_* all set ✓
 - No deploy performed. No .env changes. No production touched.
 - Email sends only when the cleaner has an email address and SMTP is configured; if not, the worker is still created and the admin sees the PIN.
 - Reset-PIN flow was not changed (out of scope; it still does not email the new PIN).
+
+## 2026-12-19 - Session: Full-stack audit & security/bug fixes (hosts)
+
+### What changed
+- `main.py`:
+  - Analysis page (`/analysis/{lead_id}`) now requires an HMAC token (`?k=`) from `submit_lead`; name, listing URL and map URL are only rendered with a valid token (template `templates/analysis.html` updated to match).
+  - Admin guards (`require_admin`) added to: `POST /api/workers`, `/api/workers/{id}/assign`, `/api/events/{id}/complete`, `/api/workers/{id}/paycheck`, `POST /api/calendar/book`, `GET /api/payments/create-link/{id}`, `/api/alerts`, `/api/alerts/read`.
+  - Login hardening: removed hardcoded `shaun@example.com` / `password123` admin fallback (admin login only works when `ADMIN_EMAIL` + `ADMIN_PASSWORD` are set), constant-time password/PIN comparisons, sliding-window lockout on admin/host/worker login failures.
+  - Google OAuth callback now verifies the state cookie and no longer auto-creates accounts for unknown emails (only existing users/workers/crew or configured `ADMIN_EMAIL` may sign in).
+  - Worker magic-link request: per-IP/per-phone rate limit, generic response whether or not the phone exists, no magic URL printed to logs or put in the redirect query, generic error if SMS is not configured (`templates/worker_login.html` now shows `success` messages).
+  - Fail-closed webhooks: `email_inbound_webhook`, `hospitable_webhook`, `turno_webhook` return 503 when their secret is unset instead of accepting unauthenticated requests.
+  - SignalWire LaML webhooks (`inbound_sms_webhook`, `voice_webhook`, `voice_action`, `voice_transcribe`) now validate `X-SignalWire-Signature` / `X-Twilio-Signature` when `SIGNALWIRE_VALIDATE_WEBHOOKS=1` (opt-in so live calls aren't rejected before staging test).
+  - Vapi: `vapi_llm`, `voice_debug`, `vapi_webhook` accept optional `VAPI_WEBHOOK_SECRET` (header/Bearer/query) when set.
+  - Voice tools split into `VOICE_GUEST_TOOLS` vs owner/back-office tools; owner tools (payroll, worker assignment, accounting, email/outbound calls, lead lists, etc.) require `VOICE_OWNER_TOOLS_ENABLED=1`. Materials tools (`estimate_materials`, `get_material_price`, `search_materials`) kept on the guest list so the construction voice assistant still works.
+  - `/comms/outbound-voice.swml` now requires a per-call HMAC token (`outbound_token` in `signalwire_security.py`); updated callers in `main.py` (`make_outbound_call`), `outbound_campaign.py`, `scheduled_calls.py` to use `signalwire_security.outbound_url()`.
+  - Worker photo responses changed `Cache-Control` from `public` to `private`.
+  - `create_manual_booking`: invalid start time redirects with error instead of 500; naive datetimes localised.
+- `signalwire_security.py` (new, ported from origin): form-signature check plus outbound SWML token helpers.
+- `broom_job_documents.py`: removed hardcoded `/Users/shaunoleary/...` path, made `bid_signing` optional with local `broom_signatures` fallback; added missing `sys` import.
+- `copilot_ops.py`: guarded lazy imports of modules that only exist in the construction repo (`open_geo`, `bizstack_leads`, `lead_enrich_loop`) returning clear errors / skipping optional cache recompute.
+- `Procfile`: `uvicorn main:application` -> `uvicorn main:app`.
+- `templates/acquisition.html`, `templates/radar.html`: removed orphaned Jinja/HTML fragments that caused TemplateSyntaxError at render time; radar now actually auto-refreshes while a scan runs. Added missing `static/brand/broom-logo.svg` asset referenced by `index.html`/`public/404.html`.
+- `.env.example`: documented `SIGNALWIRE_VALIDATE_WEBHOOKS`, `SIGNALWIRE_SIGNING_KEY`, `VAPI_WEBHOOK_SECRET`, `VOICE_OWNER_TOOLS_ENABLED`.
+- `test_dedup.py`, `test_skiptrace_contact.py`: explicit UTF-8 reads (Windows cp1252 failures).
+
+### Tests / checks
+- `python -m py_compile main.py broom_job_documents.py signalwire_security.py copilot_ops.py outbound_campaign.py scheduled_calls.py` -> OK.
+- `python -m pytest -q` -> 408 passed, 1 cache-permission warning.
+- Jinja parse + static asset audit -> 0 issues across 45 templates.
+- Template form/fetch URL vs FastAPI route/method audit -> no real mismatches.
+- Netlify TS: `npm ci` + `tsc --noEmit` on `netlify/functions/*.mts`, `db/*.ts` -> OK.
+- Guard smoke test via TestClient (no DB): alerts/create-link/workers/assign/complete -> 401 when anonymous; outbound SWML bad token -> 403, valid token -> 200.
+- Live uvicorn smoke: `/`, `/health`, `/robots.txt`, `/login`, `/host-login`, `/worker-login`, `/book`, `/swagger`, static assets -> 200. DB-backed pages returned 500 only because local Postgres auth failed with the placeholder `DATABASE_URL`; not re-tested with real DB.
+
+### Notes / not done
+- No deploy, no commits, no `.env` changes, no DB changes.
+- Still open/known: `voice_swml` config routes are unauthenticated (static config, same as origin); local Magic token has no expiry column check (out of scope); `copilot_ops` absent-module tools are unregistered in hosts except `build_financial_tools`.
+
+## 2026-12-19 - Local dev database connection fixed
+
+- Root cause: main.py fell back to a hardcoded local DSN (postgresql://shaun:...@localhost:5432/bizstack) but the local PostgreSQL 17 service had no shaun role or izstack database, and .env was never loaded by Python (no dotenv call anywhere), so background workers raised KeyError: 'DATABASE_URL' and the outreach loop connected without a password.
+- Created the local shaun login role and izstack database on the existing local PostgreSQL 17 service (additive only; no existing objects changed) and added DATABASE_URL to .env (gitignored).
+- main.py now calls load_dotenv() in a guarded try/except at import time: .env is honored in development and the call is a no-op in production, where env vars are injected directly.
+- Verified: py_compile clean; full suite 408 passed; live uvicorn smoke - / and /robots.txt 200, /dashboard and /leads 303 to /login, /login 200; emailbot worker and outreach scheduler start with no database errors. Remaining startup notices are absent external credentials (Gmail token, SMTP), not code defects.

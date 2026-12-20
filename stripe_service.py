@@ -156,34 +156,45 @@ class StripeService:
         )
         return session.url
 
-    def create_worker_account(self, name: str, email: str = "", phone: str = "") -> str:
-        """Create a Stripe Connect Express account for a crew member. Returns the account id."""
+    def create_worker_account(self, name: str, email: str = "", phone: str = "", *, platform: str = "broom", description: str = "") -> str:
+        """Create a Stripe Connect Express account for a worker/crew member. Returns the account id."""
         if not self.is_configured():
             raise RuntimeError("STRIPE_SECRET_KEY is not configured.")
         parts = (name or "").strip().split()
         first = parts[0] if parts else None
         last = " ".join(parts[1:]) if len(parts) > 1 else None
+        platform = (platform or "broom").strip().lower()
+        if platform == "construction":
+            product_description = description or "Independent contractor with Buildstack Construction"
+            meta = {"platform": "buildstack", "crew_name": name or ""}
+        else:
+            product_description = description or "Cleaning professional with Broom Service"
+            meta = {"platform": "broom", "worker_name": name or ""}
         account = stripe.Account.create(
             type="express",
             country="US",
             email=email or None,
-            capabilities={"transfers": {"requested": True}},
+            capabilities={
+                "card_payments": {"requested": True},
+                "transfers": {"requested": True},
+            },
             business_type="individual",
             business_profile={
-                "product_description": "Independent contractor with Buildstack Construction",
-                "mcc": "1521",
+                "product_description": product_description,
+                "mcc": "7349",
             },
-            individual={"first_name": first, "last_name": last or name or "Crew Member"},
-            metadata={"platform": "buildstack", "crew_name": name or ""},
+            individual={"first_name": first, "last_name": last or name or "Worker"},
+            metadata=meta,
         )
         return account.id
 
-    def account_link(self, account_id: str, redirect_base: str = "") -> str:
+    def account_link(self, account_id: str, redirect_base: str = "", return_path: str = "/crew/pay") -> str:
         """Create a Stripe hosted onboarding link for a Connect account. Returns the URL."""
         if not self.is_configured():
             return ""
-        base = redirect_base or self._base_url()
-        return_url = base.rstrip("/") + "/crew/pay"
+        base = (redirect_base or self._base_url()).rstrip("/")
+        path = return_path if str(return_path or "").startswith("/") else "/crew/pay"
+        return_url = base + path
         try:
             link = stripe.AccountLink.create(
                 account=account_id,
@@ -195,20 +206,65 @@ class StripeService:
         except Exception:
             return ""
 
-    def transfer_to_worker(self, stripe_account_id: str, amount_cents: int, memo: str = "") -> bool:
-        """Transfer money to a crew member's connected account. Returns True on success."""
-        if not self.is_configured() or not stripe_account_id:
-            return False
+    def get_account(self, account_id: str) -> dict:
+        """Fetch a Connect account's payout status. Returns safe summary dict."""
+        if not self.is_configured() or not account_id:
+            return {"ok": False, "error": "Stripe not configured"}
         try:
-            stripe.Transfer.create(
+            acct = stripe.Account.retrieve(account_id)
+            return {
+                "ok": True,
+                "id": acct.get("id"),
+                "charges_enabled": bool(acct.get("charges_enabled")),
+                "payouts_enabled": bool(acct.get("payouts_enabled")),
+                "details_submitted": bool(acct.get("details_submitted")),
+            }
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
+
+    def transfer_to_worker(self, stripe_account_id: str, amount_cents: int, memo: str = "") -> bool:
+        """Transfer money to a connected account. Returns True on success."""
+        result = self.transfer_to_worker_detailed(stripe_account_id, amount_cents, memo)
+        return bool(result.get("ok"))
+
+    def transfer_to_worker_detailed(self, stripe_account_id: str, amount_cents: int, memo: str = "") -> dict:
+        """Transfer money to a connected account. Returns dict with ok/id/error."""
+        if not self.is_configured() or not stripe_account_id:
+            return {"ok": False, "error": "Stripe not configured or worker not connected"}
+        try:
+            transfer = stripe.Transfer.create(
                 amount=int(amount_cents),
                 currency="usd",
                 destination=stripe_account_id,
                 transfer_group=memo or "",
+                metadata={"memo": memo or ""},
             )
-            return True
-        except Exception:
-            return False
+            return {"ok": True, "id": transfer.get("id")}
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
+
+    def payout_to_connected_account(self, stripe_account_id: str, amount_cents: int, *, instant: bool = True) -> dict:
+        """Create a payout from a connected account to their own card/bank.
+
+        Tries instant when requested (eligible debit cards incl. many prepaid cards),
+        then falls back to standard if instant is unavailable.
+        """
+        if not self.is_configured() or not stripe_account_id:
+            return {"ok": False, "error": "Stripe not configured or worker not connected"}
+        methods = ["instant", "standard"] if instant else ["standard"]
+        last_error = ""
+        for method in methods:
+            try:
+                payout = stripe.Payout.create(
+                    amount=int(amount_cents),
+                    currency="usd",
+                    method=method,
+                    stripe_account=stripe_account_id,
+                )
+                return {"ok": True, "id": payout.get("id"), "method": method, "status": payout.get("status")}
+            except Exception as exc:
+                last_error = str(exc)
+        return {"ok": False, "error": last_error or "Payout failed"}
 
     def construct_connect_event(self, payload: bytes, signature: str):
         """Validate a Connect webhook. In dev (no secret configured) returns a harmless no-op."""

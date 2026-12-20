@@ -240,7 +240,7 @@ def test_owner_save_sql_placeholder_count():
     An inline version of this statement had 8 placeholders and 9 params, which
     psycopg accepts at import and rejects on the first real click.
     """
-    src = open(APP_MODULE).read()
+    src = open(APP_MODULE, encoding="utf-8").read()
     m = re.search(r"_OWNER_SAVE_SQL = \((.*?)\n\)", src, re.S)
     assert m, "_OWNER_SAVE_SQL not found — was it renamed?"
     body = m.group(1)
@@ -251,7 +251,7 @@ def test_owner_save_sql_placeholder_count():
 
 
 def test_owner_save_sql_does_not_clobber_real_email():
-    src = open(APP_MODULE).read()
+    src = open(APP_MODULE, encoding="utf-8").read()
     m = re.search(r"_OWNER_SAVE_SQL = \((.*?)\n\)", src, re.S)
     body = m.group(1)
     # The real value must be the ELSE branch, and a @lead.local sentinel must
@@ -268,7 +268,7 @@ def _load_owner_draft_body():
     """
     import pathlib
     src = pathlib.Path(__file__).resolve().parent / APP_MODULE
-    text = src.read_text()
+    text = src.read_text(encoding="utf-8")
     ns = {}
     # _owner_draft_body only needs its own body, not the module globals. Slice to
     # the next top-level def, not just @app.post -- on the construction site the
@@ -331,7 +331,7 @@ def test_draft_property_line_is_omitted_when_there_are_no_facts():
 
 def _read_route(name, window=2200):
     """Source of one route, taken to the next top-level decorator."""
-    src = open(APP_MODULE).read()
+    src = open(APP_MODULE, encoding="utf-8").read()
     start = src.index(f"async def {name}")
     # Stop at the next route decorator so a window can't spill into a neighbour
     # and make a missing field look present.
@@ -358,7 +358,7 @@ def test_resimply_settings_saves_all_five_fields():
 
 def test_settings_page_does_not_verify_when_unconfigured():
     """A live verify() on every page load would add a 401 round trip when idle."""
-    src = open(APP_MODULE).read()
+    src = open(APP_MODULE, encoding="utf-8").read()
     idx = src.find('name="settings.html"')
     assert idx > 0, "settings page not found"
     start = src.rfind("async def", 0, idx)
@@ -373,7 +373,7 @@ def test_push_is_opt_in_and_defaults_off():
     """The lead must be saved and drafted whether or not the push is ticked."""
     tpl = "templates/construction/skiptrace.html" if APP_MODULE == "construction_main.py" \
         else "templates/skiptrace.html"
-    html = open(tpl).read()
+    html = open(tpl, encoding="utf-8").read()
     assert 'id="st-c-push"' in html, "no push checkbox on the page"
     # No `checked` attribute => off by default.
     import re
@@ -386,7 +386,7 @@ def test_push_failure_does_not_hide_the_save_confirmation():
     """A failed push is expected until the key works; the lead is still saved."""
     tpl = "templates/construction/skiptrace.html" if APP_MODULE == "construction_main.py" \
         else "templates/skiptrace.html"
-    html = open(tpl).read()
+    html = open(tpl, encoding="utf-8").read()
     assert "renderResimplyResult" in html
     assert "The lead is saved and drafted regardless." in html
 
@@ -395,7 +395,7 @@ def test_dnc_phones_are_rendered_disabled_not_hidden():
     """Shown but unselectable: visible, informed, but not one click from being used."""
     tpl = "templates/construction/skiptrace.html" if APP_MODULE == "construction_main.py" \
         else "templates/skiptrace.html"
-    html = open(tpl).read()
+    html = open(tpl, encoding="utf-8").read()
     assert "DO NOT CALL" in html
     assert "' disabled'" in html or "' disabled'" in html.replace("'", '"') or "disabled" in html
     assert "dnc_count" in html

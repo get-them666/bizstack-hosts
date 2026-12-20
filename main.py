@@ -1,4 +1,12 @@
 import os
+
+try:  # load local .env in development; a no-op where env vars are injected
+    from dotenv import load_dotenv
+
+    load_dotenv()
+except ImportError:
+    pass
+
 import json
 import base64
 import math
@@ -36,6 +44,7 @@ import site_theme
 from signalwire_service import SignalWireService
 import vapi_service
 import thumbback
+import signalwire_security
 import channel_sync
 import legal_forms
 import documents_service
@@ -1155,11 +1164,39 @@ def build_tool_handlers(db, stripe_svc):
             return {"ok": True, "role": role, "pages": [g for g in guide.get(role, []) if "construction" not in g.lower()] or guide["owner"]}
         return {"ok": True, "role": role, "pages": guide.get(role, guide["anyone"])}
 
+    def estimate_materials(project_type="", sqft=0, include=None, live=False):
+        svc = materials_service.BusinessMaterialsService()
+        try:
+            result = svc.estimate_materials(project_type=project_type, sqft=sqft, include=include, live=bool(live))
+            return {"ok": True, "estimate": result}
+        except Exception as e:
+            return {"ok": False, "error": str(e)}
+
+    def get_material_price(sku):
+        svc = materials_service.BusinessMaterialsService()
+        try:
+            cents = svc.get_price(sku)
+        except Exception as e:
+            return {"ok": False, "sku": sku, "error": str(e)}
+        if cents is None or cents <= 0:
+            return {"ok": False, "sku": sku, "error": "Sku not found in price book."}
+        return {"ok": True, "sku": sku, "price_cents": int(cents), "price_dollars": round(cents / 100, 2)}
+
+    def search_materials(category="", brand="", query="", store="", limit=8):
+        svc = materials_service.BusinessMaterialsService()
+        try:
+            return svc.search_materials(category=category, brand=brand, query=query, store=store, limit=limit)
+        except Exception as e:
+            return {"ok": False, "error": str(e)}
+
     return {
         "check_booking_availability": check_booking_availability,
         "create_booking": create_booking,
         "lookup_bookings": lookup_bookings,
         "register_customer": register_customer,
+        "estimate_materials": estimate_materials,
+        "get_material_price": get_material_price,
+        "search_materials": search_materials,
         "get_business_summary": get_business_summary,
         "list_upcoming_schedule": list_upcoming_schedule,
         "list_customers": list_customers,
@@ -1494,6 +1531,10 @@ async def lifecycle(app: FastAPI):
                 """)
                 cur.execute("ALTER TABLE workers ADD COLUMN IF NOT EXISTS magic_token VARCHAR(64);")
                 cur.execute("ALTER TABLE workers ADD COLUMN IF NOT EXISTS magic_token_expires_at TIMESTAMP WITH TIME ZONE;")
+                cur.execute("ALTER TABLE workers ADD COLUMN IF NOT EXISTS stripe_account_id VARCHAR(255);")
+                cur.execute("ALTER TABLE workers ADD COLUMN IF NOT EXISTS stripe_payouts_enabled BOOLEAN DEFAULT FALSE;")
+                cur.execute("ALTER TABLE workers ADD COLUMN IF NOT EXISTS stripe_details_submitted BOOLEAN DEFAULT FALSE;")
+                cur.execute("ALTER TABLE workers ADD COLUMN IF NOT EXISTS stripe_payouts_updated_at TIMESTAMP WITH TIME ZONE;")
                 cur.execute("""
                 CREATE TABLE IF NOT EXISTS worker_paychecks (
                     id SERIAL PRIMARY KEY,
@@ -1505,6 +1546,11 @@ async def lifecycle(app: FastAPI):
                     created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
                 );
                 """)
+                cur.execute("ALTER TABLE worker_paychecks ADD COLUMN IF NOT EXISTS payout_status VARCHAR(30) DEFAULT 'unpaid';")
+                cur.execute("ALTER TABLE worker_paychecks ADD COLUMN IF NOT EXISTS stripe_transfer_id VARCHAR(255);")
+                cur.execute("ALTER TABLE worker_paychecks ADD COLUMN IF NOT EXISTS stripe_payout_id VARCHAR(255);")
+                cur.execute("ALTER TABLE worker_paychecks ADD COLUMN IF NOT EXISTS payout_method VARCHAR(30);")
+                cur.execute("ALTER TABLE worker_paychecks ADD COLUMN IF NOT EXISTS paid_at TIMESTAMP WITH TIME ZONE;")
                 cur.execute("""
                 CREATE TABLE IF NOT EXISTS worker_timeclocks (
                     id SERIAL PRIMARY KEY,
@@ -2192,6 +2238,33 @@ async def health_check():
 def _site_base(request: Request) -> str:
     return os.getenv("APP_BASE_URL", "").rstrip("/") or str(request.base_url).rstrip("/")
 
+
+def _signalwire_signed_url(request: Request) -> str:
+    """The public URL SignalWire requested, rebuilt from APP_BASE_URL so proxies don't change it."""
+    query = f"?{request.url.query}" if request.url.query else ""
+    return f"{_site_base(request)}{request.url.path}{query}"
+
+
+def _signalwire_forbidden(request: Request, params: dict) -> bool:
+    """True when SIGNALWIRE_VALIDATE_WEBHOOKS is on and the request signature is missing/invalid."""
+    return not signalwire_security.webhook_allowed(
+        url=_signalwire_signed_url(request), params=params, headers=request.headers
+    )
+
+
+def _vapi_secret_ok(request: Request) -> bool:
+    """Optional shared-secret gate for Vapi endpoints (active only when VAPI_WEBHOOK_SECRET is set)."""
+    secret = (os.getenv("VAPI_WEBHOOK_SECRET") or "").strip()
+    if not secret:
+        return True
+    provided = (
+        request.headers.get("x-vapi-secret")
+        or (request.headers.get("authorization") or "").removeprefix("Bearer ").strip()
+        or request.query_params.get("secret")
+        or ""
+    ).strip()
+    return bool(provided) and hmac.compare_digest(provided, secret)
+
 @app.get("/robots.txt", response_class=Response)
 async def robots_txt(request: Request):
     base = _site_base(request)
@@ -2273,12 +2346,55 @@ def _otp_enabled(db, role: str = "admin") -> bool:
         return False
     return documents_service.smtp_configured(_smtp_cfg(db))
 
+_LOGIN_FAILURES: dict[str, list[float]] = {}
+_RATE_BUCKETS: dict[str, list[float]] = {}
+_LOGIN_MAX_FAILURES = 8
+_LOGIN_FAILURE_WINDOW = 900
+
+
+def _throttle_key(request, identifier: str = "") -> str:
+    ip = _client_ip(request) if request is not None else "local"
+    return f"{ip}:{str(identifier or '').strip().lower()}"
+
+
+def _login_locked(key: str) -> bool:
+    now = time.time()
+    fails = [t for t in _LOGIN_FAILURES.get(key, []) if now - t < _LOGIN_FAILURE_WINDOW]
+    _LOGIN_FAILURES[key] = fails
+    return len(fails) >= _LOGIN_MAX_FAILURES
+
+
+def _record_login_failure(key: str) -> None:
+    now = time.time()
+    fails = [t for t in _LOGIN_FAILURES.get(key, []) if now - t < _LOGIN_FAILURE_WINDOW]
+    fails.append(now)
+    _LOGIN_FAILURES[key] = fails[-50:]
+
+
+def _clear_login_failures(key: str) -> None:
+    _LOGIN_FAILURES.pop(key, None)
+
+
+def _rate_limited(bucket: str, key: str, limit: int, window_seconds: int) -> bool:
+    """Sliding-window in-memory throttle. Returns True when the caller is over the limit."""
+    now = time.time()
+    full_key = f"{bucket}:{key}"
+    hits = [t for t in _RATE_BUCKETS.get(full_key, []) if now - t < window_seconds]
+    if len(hits) >= limit:
+        _RATE_BUCKETS[full_key] = hits
+        return True
+    hits.append(now)
+    _RATE_BUCKETS[full_key] = hits[-100:]
+    return False
+
+
 def _resolve_credentials(db, identifier: str, secret: str):
     ident = (identifier or "").strip()
     secret = (secret or "").strip()
-    admin_email = os.getenv("ADMIN_EMAIL", "shaun@example.com")
-    admin_password = os.getenv("ADMIN_PASSWORD", "password123")
-    if ident.lower() == admin_email.lower() and secret == admin_password:
+    admin_email = (os.getenv("ADMIN_EMAIL") or "").strip()
+    admin_password = (os.getenv("ADMIN_PASSWORD") or "").strip()
+    if (admin_email and admin_password and ident.lower() == admin_email.lower()
+            and hmac.compare_digest(secret, admin_password)):
         return {
             "role": "admin", "id": 0,
             "email": (os.getenv("ADMIN_OTP_EMAIL") or admin_email),
@@ -2288,7 +2404,7 @@ def _resolve_credentials(db, identifier: str, secret: str):
         with db.cursor() as cur:
             cur.execute("SELECT * FROM hosts WHERE email ILIKE %s AND status = 'active' AND password_hash IS NOT NULL;", (ident,))
             host = cur.fetchone()
-        if host and host["password_hash"] == _hash_password(secret):
+        if host and hmac.compare_digest(str(host["password_hash"]), _hash_password(secret)):
             return {"role": "host", "id": host["id"], "email": host["email"], "name": host["name"]}
     digits = _digits(ident)
     with db.cursor() as cur:
@@ -2349,9 +2465,14 @@ def _finish_login(actor: dict, request: Request | None = None) -> RedirectRespon
 
 @app.post("/api/auth/login")
 async def api_login(identifier: str = Form(...), secret: str = Form(...), request: Request = None, db=Depends(get_db)):
+    throttle_key = _throttle_key(request, identifier)
+    if _login_locked(throttle_key):
+        return RedirectResponse(url="/login?error=Too+many+failed+attempts.+Please+wait+a+few+minutes+and+try+again.", status_code=status.HTTP_303_SEE_OTHER)
     actor = _resolve_credentials(db, identifier, secret)
     if not actor:
+        _record_login_failure(throttle_key)
         return RedirectResponse(url="/login?error=Invalid+email%2Fphone+or+password%2FPIN", status_code=status.HTTP_303_SEE_OTHER)
+    _clear_login_failures(throttle_key)
     email = (actor.get("email") or "").strip()
     if _otp_enabled(db, actor["role"]) and not email:
         return RedirectResponse(url="/login?error=No+email+on+file+%E2%80%94+ask+the+office+to+add+one", status_code=status.HTTP_303_SEE_OTHER)
@@ -2472,51 +2593,56 @@ async def google_oauth_start(request: Request, service: str = "broom"):
 
 
 @app.get("/auth/google/callback")
-async def google_oauth_callback(request: Request, code: str = None, error: str = None, db=Depends(get_db)):
+async def google_oauth_callback(request: Request, code: str = None, error: str = None, state: str = None, db=Depends(get_db)):
     """Handle Google OAuth callback."""
-    state = request.cookies.get("google_oauth_state")
+    cookie_state = request.cookies.get("google_oauth_state")
     service = request.cookies.get("google_oauth_service", "broom")
     if error:
         return RedirectResponse(url=f"/login?error=Google+OAuth+cancelled%3A+{error}", status_code=status.HTTP_303_SEE_OTHER)
     if not code:
         return RedirectResponse(url="/login?error=No+authorization+code+from+Google", status_code=status.HTTP_303_SEE_OTHER)
+    if not cookie_state or not state or not hmac.compare_digest(cookie_state, state):
+        return RedirectResponse(url="/login?error=Google+sign-in+expired+%E2%80%94+please+try+again", status_code=status.HTTP_303_SEE_OTHER)
     try:
-        user = google_oauth.handle_google_callback(service, code, state)
+        user = google_oauth.handle_google_callback(service, code, cookie_state)
         user_email = user["user_email"]
         user_name = user["user_name"]
-        # Resolve or create local account
+        # Only existing accounts (or the configured admin) may sign in via Google.
         actor = None
         if service == "broom":
             with db.cursor() as cur:
                 cur.execute("SELECT * FROM users WHERE email ILIKE %s;", (user_email,))
                 actor = cur.fetchone()
-            if not actor:
-                # Check if admin
-                admin_email = os.getenv("ADMIN_EMAIL", "").lower()
-                role = "admin" if user_email == admin_email else "worker"
+            admin_email = (os.getenv("ADMIN_EMAIL") or "").strip().lower()
+            if not actor and admin_email and user_email.lower() == admin_email:
                 with db.cursor() as cur:
                     cur.execute("""
                         INSERT INTO users (email, name, role, created_at)
-                        VALUES (%s, %s, %s, NOW()) RETURNING *;
-                    """, (user_email, user_name, role))
-                    actor = cur.fetchone()
-                    db.commit()
-        else:
-            # Construction - check crew table
-            with db.cursor() as cur:
-                cur.execute("SELECT * FROM crew WHERE email ILIKE %s;", (user_email,))
-                actor = cur.fetchone()
-            if not actor:
-                with db.cursor() as cur:
-                    cur.execute("""
-                        INSERT INTO crew (email, name, is_active, created_at)
-                        VALUES (%s, %s, TRUE, NOW()) RETURNING *;
+                        VALUES (%s, %s, 'admin', NOW()) RETURNING *;
                     """, (user_email, user_name))
                     actor = cur.fetchone()
                     db.commit()
+            if not actor:
+                with db.cursor() as cur:
+                    cur.execute(
+                        "SELECT id, name, email FROM workers WHERE LOWER(email) = LOWER(%s) AND is_active = TRUE;",
+                        (user_email,),
+                    )
+                    worker = cur.fetchone()
+                if worker:
+                    actor = {"role": "worker", "id": worker["id"], "email": worker["email"], "name": worker.get("name") or user_name}
+        else:
+            # Construction - existing crew only
+            with db.cursor() as cur:
+                cur.execute("SELECT * FROM crew WHERE email ILIKE %s AND is_active = TRUE;", (user_email,))
+                actor = cur.fetchone()
         if not actor:
-            return RedirectResponse(url="/login?error=Failed+to+create+account", status_code=status.HTTP_303_SEE_OTHER)
-        role = actor.get("role", "worker")
+            try:
+                google_oauth.delete_google_tokens(service, user_email)
+            except Exception:
+                pass
+            return RedirectResponse(url="/login?error=No+account+found+for+that+Google+email.+Ask+the+office+to+add+you.", status_code=status.HTTP_303_SEE_OTHER)
+        role = actor.get("role") or "worker"
         actor_dict = {"role": role, "id": actor["id"], "email": user_email, "name": user_name}
         return _finish_login(actor_dict, request)
     except Exception as e:
@@ -2647,7 +2773,7 @@ async def submit_lead(
     response = {"status": "success", "lead_id": lead_id}
     if result.get("ok"):
         response["analysis_ready"] = True
-        response["analysis_url"] = f"/analysis/{lead_id}"
+        response["analysis_url"] = f"/analysis/{lead_id}?k={_analysis_token(lead_id)}"
     else:
         response["analysis_ready"] = False
     return JSONResponse(content=response)
@@ -2762,6 +2888,12 @@ async def finance_apply(
 
     return RedirectResponse(url="/finance?sent=1", status_code=status.HTTP_303_SEE_OTHER)
 
+def _analysis_token(lead_id) -> str:
+    """Signed token for the analysis link returned to the lead who submitted the form. Without it the
+    page shows property figures only, never the lead's name or listing address."""
+    return hmac.new(auth_service._secret(), f"analysis:{int(lead_id)}".encode(), hashlib.sha256).hexdigest()[:32]
+
+
 @app.get("/analysis/{lead_id}", response_class=HTMLResponse)
 async def view_analysis(lead_id: int, request: Request, db=Depends(get_db)):
     with db.cursor() as cur:
@@ -2776,7 +2908,10 @@ async def view_analysis(lead_id: int, request: Request, db=Depends(get_db)):
         analysis = {}
 
     data = analysis.get("data") if analysis else None
-    map_url = rental_analysis.map_embed_url(lead["listing_url"] or "")
+    show_details = hmac.compare_digest(str(request.query_params.get("k") or ""), _analysis_token(lead_id))
+    if not show_details:
+        lead = {**lead, "name": "", "listing_url": ""}
+    map_url = rental_analysis.map_embed_url(lead["listing_url"] or "") if show_details else ""
 
     return templates.TemplateResponse(
         request=request,
@@ -2785,6 +2920,7 @@ async def view_analysis(lead_id: int, request: Request, db=Depends(get_db)):
             "lead": lead,
             "data": data,
             "map_url": map_url,
+            "show_details": show_details,
             "analysis_ok": bool(analysis.get("ok") and data),
             "error": analysis.get("error") if not analysis.get("ok") else "",
         },
@@ -3032,6 +3168,11 @@ def _book_page_ctx(request: Request, **overrides):
     }
     ctx.update(overrides)
     return ctx
+
+
+@app.get("/bookings")
+async def bookings_redirect():
+    return RedirectResponse(url="/dashboard", status_code=307)
 
 
 @app.get("/book", response_class=HTMLResponse)
@@ -3463,7 +3604,9 @@ def _company_for_recipients(body) -> str:
 @app.post("/api/email/inbound")
 async def email_inbound_webhook(request: Request):
     secret = (os.getenv("INBOUND_EMAIL_SECRET", "") or "").strip()
-    if secret and not _inbound_secret_ok(request, secret):
+    if not secret:
+        return JSONResponse(content={"ok": False, "error": "inbound email secret not configured"}, status_code=503)
+    if not _inbound_secret_ok(request, secret):
         return JSONResponse(content={"ok": False, "error": "unauthorized"}, status_code=401)
     try:
         body = await request.json()
@@ -4602,11 +4745,16 @@ async def read_host_login(request: Request):
 
 @app.post("/api/host/auth/login")
 async def host_login(email: str = Form(...), password: str = Form(...), request: Request = None, db=Depends(get_db)):
+    throttle_key = _throttle_key(request, email)
+    if _login_locked(throttle_key):
+        return RedirectResponse(url="/host-login?error=Too+many+failed+attempts.+Please+wait+a+few+minutes+and+try+again.", status_code=status.HTTP_303_SEE_OTHER)
     with db.cursor() as cur:
         cur.execute("SELECT * FROM hosts WHERE email ILIKE %s AND status = 'active' AND password_hash IS NOT NULL;", (email.strip(),))
         host = cur.fetchone()
-    if not host or host["password_hash"] != _hash_password(password):
+    if not host or not hmac.compare_digest(str(host["password_hash"]), _hash_password(password)):
+        _record_login_failure(throttle_key)
         return RedirectResponse(url="/host-login?error=Invalid+email+or+password", status_code=status.HTTP_303_SEE_OTHER)
+    _clear_login_failures(throttle_key)
 
     actor = {"role": "host", "id": host["id"], "email": host["email"], "name": host["name"]}
     if _otp_enabled(db, "host") and not (host.get("email") or "").strip():
@@ -5200,11 +5348,13 @@ async def _send_worker_welcome_email(
     worker_email: str,
     worker_phone: str,
     pin: str,
+    kind: str = "welcome",
 ) -> dict:
     """Send a worker their portal link, PIN, and setup instructions.
 
+    kind: "welcome" for a newly added cleaner, "pin_reset" for a PIN reset.
     Returns {"sent": bool, "reason": str}. Never raises to the caller; worker
-    creation must not fail because an email could not be delivered.
+    creation/reset must not fail because an email could not be delivered.
     """
     worker_email = (worker_email or "").strip()
     if not worker_email:
@@ -5226,11 +5376,22 @@ async def _send_worker_welcome_email(
         phone_display = (worker_phone or "").strip() or "the phone number on file with the office"
         first_name = (worker_name or "").strip().split()[0] if (worker_name or "").strip() else "there"
 
-        subject = "Your Broom Service cleaner portal - login link and PIN"
+        if kind == "pin_reset":
+            subject = "Your Broom Service cleaner portal PIN was reset"
+            intro = (
+                "Your Broom Service cleaner portal PIN was reset by the office. "
+                "Use the new PIN below to sign in. Your one-tap login link still works too."
+            )
+        else:
+            subject = "Your Broom Service cleaner portal - login link and PIN"
+            intro = (
+                "Welcome to the Broom Service team! Your cleaner portal is ready. "
+                "Use it to see your assigned jobs, clock in/out at job sites, and view your pay."
+            )
+
         body = (
             f"Hi {first_name},\n\n"
-            f"Welcome to the Broom Service team! Your cleaner portal is ready. "
-            f"Use it to see your assigned jobs, clock in/out at job sites, and view your pay.\n\n"
+            f"{intro}\n\n"
             f"YOUR LOGIN DETAILS\n"
             f"Portal link: {login_url}\n"
             f"One-tap login link (no PIN needed): {magic_url}\n"
@@ -5258,20 +5419,21 @@ async def _send_worker_welcome_email(
             return {"sent": False, "reason": "email not configured"}
 
         await documents_service.send_email(cfg, worker_email, subject, body)
-        transport_health.record("email", True, "worker welcome")
+        label = "worker pin reset" if kind == "pin_reset" else "worker welcome"
+        transport_health.record("email", True, label)
 
         try:
             with db.cursor() as cur:
                 cur.execute(
                     "INSERT INTO comms_logs (direction, channel, sender, recipient, message_body) "
                     "VALUES ('outbound', 'email', 'system', %s, %s);",
-                    (worker_email, f"[Worker portal welcome] Sent portal link + PIN to {worker_name} (worker_id={worker_id})"),
+                    (worker_email, f"[{label}] Sent portal link + PIN to {worker_name} (worker_id={worker_id})"),
                 )
                 db.commit()
         except Exception as log_exc:
             print(f"[worker-welcome] comms_log write failed: {log_exc}", flush=True)
 
-        print(f"[worker-welcome] Sent portal credentials to worker {worker_id} <{worker_email}>", flush=True)
+        print(f"[worker-welcome] Sent portal credentials ({kind}) to worker {worker_id} <{worker_email}>", flush=True)
         return {"sent": True, "reason": "sent"}
     except Exception as exc:
         try:
@@ -5292,6 +5454,7 @@ async def create_worker(
     pay_rate: float = Form(0),
     db=Depends(get_db),
 ):
+    require_admin(request)
     pin = f"{secrets.randbelow(10000):04d}"
     with db.cursor() as cur:
         cur.execute(
@@ -5330,14 +5493,36 @@ async def set_worker_rate(worker_id: int, pay_rate: float = Form(...), request: 
     return JSONResponse(content={"status": "success", "pay_rate_cents": int(round(pay_rate * 100))})
 
 @app.post("/api/workers/{worker_id}/reset-pin")
-async def reset_worker_pin(worker_id: int, request: Request = None, db=Depends(get_db)):
+async def reset_worker_pin(worker_id: int, request: Request, db=Depends(get_db)):
     require_admin(request)
     pin = f"{secrets.randbelow(10000):04d}"
     with db.cursor() as cur:
-        cur.execute("UPDATE workers SET pin_hash = %s WHERE id = %s;", (_hash_pin(pin), worker_id))
+        cur.execute(
+            "UPDATE workers SET pin_hash = %s WHERE id = %s RETURNING id, name, email, phone;",
+            (_hash_pin(pin), worker_id),
+        )
+        worker = cur.fetchone()
         db.commit()
-    # Never return the plaintext PIN in an API response
-    return JSONResponse(content={"status": "success", "worker_id": worker_id})
+    if not worker:
+        raise HTTPException(status_code=404, detail="Worker not found")
+
+    email_result = await _send_worker_welcome_email(
+        db=db,
+        request=request,
+        worker_id=worker["id"],
+        worker_name=worker.get("name") or "Cleaner",
+        worker_email=worker.get("email") or "",
+        worker_phone=worker.get("phone") or "",
+        pin=pin,
+        kind="pin_reset",
+    )
+    return JSONResponse(content={
+        "status": "success",
+        "worker_id": worker["id"],
+        "pin": pin,
+        "email_sent": bool(email_result.get("sent")),
+        "email_status": email_result.get("reason", ""),
+    })
 
 @app.post("/api/workers/{worker_id}/deactivate")
 async def deactivate_worker(worker_id: int, request: Request = None, db=Depends(get_db)):
@@ -5362,14 +5547,19 @@ async def delete_worker(worker_id: int, request: Request, db=Depends(get_db)):
     return RedirectResponse(url="/crew", status_code=303)
 
 @app.post("/api/workers/{worker_id}/assign")
-async def assign_worker_job(worker_id: int, event_id: int = Form(...), pay_rate: str = Form(""), job_address: str = Form(""), db=Depends(get_db)):
+async def assign_worker_job(request: Request, worker_id: int, event_id: int = Form(...), pay_rate: str = Form(""), job_address: str = Form(""), db=Depends(get_db)):
+    require_admin(request)
+    try:
+        pay_rate_value = float(pay_rate.strip()) if pay_rate and pay_rate.strip() else None
+    except ValueError:
+        raise HTTPException(status_code=400, detail="Pay rate must be a number")
     with db.cursor() as cur:
         cur.execute("SELECT pay_rate_cents FROM workers WHERE id = %s;", (worker_id,))
         worker = cur.fetchone()
         if not worker:
             raise HTTPException(status_code=404, detail="Worker not found")
-        if pay_rate and pay_rate.strip():
-            pay_cents = int(round(float(pay_rate.strip()) * 100))
+        if pay_rate_value is not None:
+            pay_cents = int(round(pay_rate_value * 100))
         else:
             pay_cents = worker["pay_rate_cents"]
         # Auto-resolve the job site address from the host's property if left blank.
@@ -5382,16 +5572,23 @@ async def assign_worker_job(worker_id: int, event_id: int = Form(...), pay_rate:
     return RedirectResponse(url="/crew", status_code=303)
 
 @app.post("/api/events/{event_id}/complete")
-async def complete_worker_job(event_id: int, db=Depends(get_db)):
+async def complete_worker_job(event_id: int, request: Request, db=Depends(get_db)):
+    require_admin(request)
     with db.cursor() as cur:
         cur.execute("UPDATE calendar_events SET worker_status = 'completed' WHERE id = %s;", (event_id,))
         db.commit()
     return RedirectResponse(url="/crew", status_code=303)
 
 @app.post("/api/workers/{worker_id}/paycheck")
-async def generate_paycheck(worker_id: int, period_start: str = Form(...), period_end: str = Form(...), db=Depends(get_db)):
-    period_start_d = date.fromisoformat(period_start)
-    period_end_d = date.fromisoformat(period_end)
+async def generate_paycheck(request: Request, worker_id: int, period_start: str = Form(...), period_end: str = Form(...), db=Depends(get_db)):
+    require_admin(request)
+    try:
+        period_start_d = date.fromisoformat(period_start)
+        period_end_d = date.fromisoformat(period_end)
+    except ValueError:
+        raise HTTPException(status_code=400, detail="Pay period dates must be YYYY-MM-DD")
+    if period_end_d < period_start_d:
+        raise HTTPException(status_code=400, detail="Pay period end must be on or after the start")
     with db.cursor() as cur:
         cur.execute("""
             SELECT COUNT(*) AS job_count, COALESCE(SUM(worker_pay_cents), 0) AS gross_cents
@@ -5421,7 +5618,8 @@ async def generate_paycheck(worker_id: int, period_start: str = Form(...), perio
 async def view_paycheck(paycheck_id: int, request: Request, db=Depends(get_db)):
     with db.cursor() as cur:
         cur.execute("""
-            SELECT p.*, w.name AS worker_name, w.email AS worker_email, w.phone AS worker_phone, w.pay_rate_cents
+            SELECT p.*, w.name AS worker_name, w.email AS worker_email, w.phone AS worker_phone, w.pay_rate_cents,
+                   w.stripe_account_id, w.stripe_payouts_enabled, w.stripe_details_submitted
             FROM worker_paychecks p JOIN workers w ON w.id = p.worker_id
             WHERE p.id = %s;
         """, (paycheck_id,))
@@ -5430,8 +5628,9 @@ async def view_paycheck(paycheck_id: int, request: Request, db=Depends(get_db)):
         return RedirectResponse(url="/login", status_code=303)
     is_authed, user_email = require_auth(request)
     actor = current_actor(request)
+    is_admin = bool(actor and actor.get("role") == "admin")
     can_stub_pdf = bool(
-        (actor and actor.get("role") == "admin")
+        is_admin
         or ((actor and actor.get("role") == "worker") and _feature_enabled(db, "worker", "paystubs"))
     )
     return templates.TemplateResponse(
@@ -5443,18 +5642,98 @@ async def view_paycheck(paycheck_id: int, request: Request, db=Depends(get_db)):
             "gross": row["gross_cents"] / 100,
             "per_job": (row["gross_cents"] / row["job_count"] / 100) if row["job_count"] else None,
             "can_stub_pdf": can_stub_pdf,
+            "is_admin": is_admin,
+            "stripe_configured": stripe_svc.is_configured(),
+            "pay_error": request.query_params.get("pay_error", ""),
+            "pay_ok": request.query_params.get("pay_ok", ""),
         },
     )
+
+
+@app.post("/api/paychecks/{paycheck_id}/pay")
+async def pay_worker_paycheck(paycheck_id: int, request: Request, db=Depends(get_db)):
+    require_admin(request)
+    with db.cursor() as cur:
+        cur.execute("""
+            SELECT p.*, w.name AS worker_name, w.email AS worker_email, w.phone AS worker_phone,
+                   w.stripe_account_id, w.stripe_payouts_enabled
+            FROM worker_paychecks p
+            JOIN workers w ON w.id = p.worker_id
+            WHERE p.id = %s;
+        """, (paycheck_id,))
+        row = cur.fetchone()
+    if not row:
+        raise HTTPException(status_code=404, detail="Paycheck not found")
+
+    back = f"/crew/paycheck/{paycheck_id}"
+    if (row.get("payout_status") or "unpaid") in ("paid", "processing"):
+        return RedirectResponse(url=back + f"?pay_error=Already+{urllib.parse.quote(row.get('payout_status') or 'paid')}", status_code=303)
+    if not stripe_svc.is_configured():
+        return RedirectResponse(url=back + "?pay_error=Stripe+is+not+configured", status_code=303)
+    account_id = (row.get("stripe_account_id") or "").strip()
+    if not account_id:
+        return RedirectResponse(url=back + "?pay_error=Worker+has+not+set+up+payouts+yet", status_code=303)
+
+    acct = stripe_svc.get_account(account_id)
+    if not acct.get("ok"):
+        return RedirectResponse(url=back + f"?pay_error={urllib.parse.quote('Could not verify worker Stripe account')}", status_code=303)
+    if not acct.get("payouts_enabled"):
+        return RedirectResponse(url=back + "?pay_error=Worker+payout+setup+is+not+complete+yet", status_code=303)
+
+    amount = int(row.get("gross_cents") or 0)
+    if amount <= 0:
+        return RedirectResponse(url=back + "?pay_error=Paycheck+amount+is+zero", status_code=303)
+
+    memo = f"broom-paycheck-{paycheck_id}"
+    transfer = stripe_svc.transfer_to_worker_detailed(account_id, amount, memo)
+    if not transfer.get("ok"):
+        return RedirectResponse(url=back + f"?pay_error={urllib.parse.quote(transfer.get('error') or 'Transfer failed')}", status_code=303)
+
+    payout = stripe_svc.payout_to_connected_account(account_id, amount, instant=True)
+    payout_status = "paid" if payout.get("ok") else "processing"
+    payout_id = payout.get("id") if payout.get("ok") else None
+    payout_method = payout.get("method") if payout.get("ok") else None
+
+    with db.cursor() as cur:
+        cur.execute(
+            """UPDATE worker_paychecks
+               SET payout_status = %s,
+                   stripe_transfer_id = %s,
+                   stripe_payout_id = %s,
+                   payout_method = %s,
+                   paid_at = NOW()
+               WHERE id = %s;""",
+            (payout_status, transfer.get("id"), payout_id, payout_method, paycheck_id),
+        )
+        try:
+            cur.execute(
+                "INSERT INTO comms_logs (direction, channel, sender, recipient, message_body) VALUES (%s, %s, %s, %s, %s);",
+                ("outbound", "email", "system", (row.get("worker_email") or row.get("worker_name") or "worker"),
+                 f"[Payout] Paycheck #{paycheck_id} for {row.get('worker_name')} ${amount/100:.2f} transfer={transfer.get('id')} payout={payout_id or 'pending'} method={payout_method or 'standard/queued'} status={payout_status}"),
+            )
+        except Exception:
+            pass
+        db.commit()
+
+    msg = "Paid+successfully" if payout_status == "paid" else "Transfer+sent+(payout+processing)"
+    if not payout.get("ok") and payout.get("error"):
+        msg = "Transfer+sent+but+instant+payout+failed+(" + urllib.parse.quote(str(payout.get("error"))[:80]) + ")"
+        # transfer already happened; mark processing
+    return RedirectResponse(url=back + f"?pay_ok={msg}", status_code=303)
 
 # --- WORKER PORTAL ---
 
 @app.get("/worker-login", response_class=HTMLResponse)
 async def read_worker_login(request: Request):
     error = request.query_params.get("error")
-    return templates.TemplateResponse(request=request, name="worker_login.html", context={"error": error, "user": None})
+    success = request.query_params.get("success")
+    return templates.TemplateResponse(request=request, name="worker_login.html", context={"error": error, "success": success, "user": None})
 
 @app.post("/api/worker/auth/login")
 async def worker_login(phone: str = Form(...), pin: str = Form(...), request: Request = None, db=Depends(get_db)):
+    throttle_key = _throttle_key(request, _digits(phone)[-10:])
+    if _login_locked(throttle_key):
+        return RedirectResponse(url="/worker-login?error=Too+many+failed+attempts.+Please+wait+a+few+minutes+and+try+again.", status_code=status.HTTP_303_SEE_OTHER)
     phone_digits = _digits(phone)
     with db.cursor() as cur:
         cur.execute("SELECT * FROM workers WHERE is_active = TRUE;")
@@ -5462,11 +5741,13 @@ async def worker_login(phone: str = Form(...), pin: str = Form(...), request: Re
     match = None
     for w in candidates:
         if (_digits(w.get("phone")) and _digits(w["phone"])[-10:] == phone_digits[-10:] and _digits(w["phone"])
-                and w["pin_hash"] == _hash_pin(pin.strip())):
+                and hmac.compare_digest(str(w["pin_hash"] or ""), _hash_pin(pin.strip()))):
             match = w
             break
     if not match:
+        _record_login_failure(throttle_key)
         return RedirectResponse(url="/worker-login?error=Invalid+phone+or+PIN", status_code=status.HTTP_303_SEE_OTHER)
+    _clear_login_failures(throttle_key)
 
     actor = {"role": "worker", "id": match["id"], "email": match.get("email") or "", "name": match["name"]}
     if _otp_enabled(db, "worker") and not (match.get("email") or "").strip():
@@ -5503,6 +5784,9 @@ async def worker_logout():
 async def worker_request_magic_link(phone: str = Form(...), request: Request = None, db=Depends(get_db)):
     """Worker self-serve: request a magic login link by phone number."""
     phone_digits = _digits(phone)
+    ip = _client_ip(request) if request is not None else "local"
+    if _rate_limited("magic-link-ip", ip, 10, 900) or _rate_limited("magic-link-phone", phone_digits[-10:], 3, 900):
+        return RedirectResponse(url="/worker-login?error=Too+many+requests.+Please+wait+a+few+minutes+and+try+again.", status_code=status.HTTP_303_SEE_OTHER)
     with db.cursor() as cur:
         cur.execute("SELECT * FROM workers WHERE is_active = TRUE;")
         candidates = cur.fetchall()
@@ -5512,28 +5796,22 @@ async def worker_request_magic_link(phone: str = Form(...), request: Request = N
         if wp and wp[-10:] == phone_digits[-10:]:
             match = w
             break
+    # Do not reveal whether the phone number belongs to an account.
     if not match:
-        return RedirectResponse(url="/worker-login?error=No+account+found+for+that+phone+number", status_code=status.HTTP_303_SEE_OTHER)
+        return RedirectResponse(url="/worker-login?success=If+that+number+has+an+account%2C+a+login+link+has+been+sent+by+text.", status_code=status.HTTP_303_SEE_OTHER)
+
+    if not signalwire.configured():
+        return RedirectResponse(url="/worker-login?error=Text+messaging+is+not+configured+yet.+Ask+your+manager+for+a+login+link.", status_code=status.HTTP_303_SEE_OTHER)
 
     token = _issue_magic_token(db, match["id"])
     magic_url = _magic_link_url(request, token)
+    try:
+        await signalwire.send_sms(match["phone"], f"Your Broom Service login link: {magic_url}")
+    except Exception as e:
+        print(f"[MAGIC LINK] SMS send failed: {e}", flush=True)
+        return RedirectResponse(url="/worker-login?error=Could+not+send+the+login+link+right+now.+Please+try+again+or+ask+your+manager.", status_code=status.HTTP_303_SEE_OTHER)
 
-    # Send via SMS if SignalWire is configured
-    sent = False
-    if signalwire.configured():
-        try:
-            await signalwire.send_sms(match["phone"], f"Your Broom Service login link: {magic_url}")
-            sent = True
-        except Exception as e:
-            print(f"[MAGIC LINK] SMS send failed: {e}")
-
-    # Also log for development/debugging
-    print(f"[MAGIC LINK] For {match['name']} ({match['phone']}): {magic_url}")
-
-    if sent:
-        return RedirectResponse(url="/worker-login?success=Login+link+sent+via+SMS", status_code=status.HTTP_303_SEE_OTHER)
-    else:
-        return RedirectResponse(url=f"/worker-login?success=Login+link+generated+(SMS+not+configured).+Check+server+logs.&link={urllib.parse.quote(magic_url)}", status_code=status.HTTP_303_SEE_OTHER)
+    return RedirectResponse(url="/worker-login?success=If+that+number+has+an+account%2C+a+login+link+has+been+sent+by+text.", status_code=status.HTTP_303_SEE_OTHER)
 
 MAGIC_LINK_TTL_DAYS = int(os.getenv("WORKER_MAGIC_LINK_DAYS", "30"))
 
@@ -5583,11 +5861,79 @@ async def worker_magic_link(worker_id: int, request: Request, db=Depends(get_db)
     })
 
 
+def _refresh_worker_payout_status(db, worker: dict) -> dict:
+    """Refresh Stripe Connect payout status for a worker. Stores only Stripe IDs/status."""
+    account_id = (worker or {}).get("stripe_account_id")
+    if not account_id or not stripe_svc.is_configured():
+        return worker or {}
+    info = stripe_svc.get_account(account_id)
+    if not info.get("ok"):
+        return worker
+    with db.cursor() as cur:
+        cur.execute(
+            """UPDATE workers
+               SET stripe_payouts_enabled = %s,
+                   stripe_details_submitted = %s,
+                   stripe_payouts_updated_at = NOW()
+               WHERE id = %s
+               RETURNING *;""",
+            (bool(info.get("payouts_enabled")), bool(info.get("details_submitted")), worker["id"]),
+        )
+        row = cur.fetchone()
+        db.commit()
+    return row or worker
+
+
+@app.post("/api/worker/payout/setup")
+async def worker_payout_setup(request: Request, db=Depends(get_db)):
+    worker = _require_worker(request, db)
+    if not worker:
+        return RedirectResponse(url="/worker-login", status_code=status.HTTP_303_SEE_OTHER)
+    if not stripe_svc.is_configured():
+        return RedirectResponse(url="/worker?payout_error=Stripe+is+not+configured", status_code=303)
+    try:
+        account_id = (worker.get("stripe_account_id") or "").strip()
+        if not account_id:
+            account_id = stripe_svc.create_worker_account(
+                worker.get("name") or "Worker",
+                worker.get("email") or "",
+                worker.get("phone") or "",
+                platform="broom",
+            )
+            with db.cursor() as cur:
+                cur.execute("UPDATE workers SET stripe_account_id = %s WHERE id = %s;", (account_id, worker["id"]))
+                db.commit()
+        base = str(request.base_url).rstrip("/")
+        link = stripe_svc.account_link(account_id, redirect_base=base, return_path="/worker/payout/return")
+        if not link:
+            return RedirectResponse(url="/worker?payout_error=Could+not+create+Stripe+setup+link", status_code=303)
+        return RedirectResponse(url=link, status_code=303)
+    except stripe.error.StripeError as exc:
+        msg = getattr(exc, "user_message", None) or str(exc)
+        print(f"[worker-payout] setup failed for worker {worker.get('id')}: {msg}", flush=True)
+        return RedirectResponse(url=f"/worker?payout_error={urllib.parse.quote(msg[:180])}", status_code=303)
+    except Exception as exc:
+        print(f"[worker-payout] setup failed for worker {worker.get('id')}: {exc}", flush=True)
+        return RedirectResponse(url="/worker?payout_error=Could+not+start+payout+setup.+Please+try+again.", status_code=303)
+
+
+@app.get("/worker/payout/return", response_class=HTMLResponse)
+async def worker_payout_return(request: Request, db=Depends(get_db)):
+    worker = _require_worker(request, db)
+    if not worker:
+        return RedirectResponse(url="/worker-login", status_code=status.HTTP_303_SEE_OTHER)
+    _refresh_worker_payout_status(db, worker)
+    return RedirectResponse(url="/worker?payout=updated", status_code=303)
+
+
 @app.get("/worker", response_class=HTMLResponse)
 async def worker_portal(request: Request, db=Depends(get_db)):
     worker = _require_worker(request, db)
     if not worker:
         return RedirectResponse(url="/worker-login", status_code=status.HTTP_303_SEE_OTHER)
+
+    if request.query_params.get("payout") == "updated":
+        worker = _refresh_worker_payout_status(db, worker)
 
     features = _features(db, "worker")
 
@@ -5634,7 +5980,7 @@ async def worker_portal(request: Request, db=Depends(get_db)):
         """, (worker["id"],))
         totals = cur.fetchone()
         cur.execute("""
-            SELECT id, period_start, period_end, job_count, gross_cents
+            SELECT id, period_start, period_end, job_count, gross_cents, payout_status, paid_at
             FROM worker_paychecks WHERE worker_id = %s ORDER BY created_at DESC;
         """, (worker["id"],))
         paychecks = cur.fetchall()
@@ -5645,6 +5991,13 @@ async def worker_portal(request: Request, db=Depends(get_db)):
             FROM worker_quiz_results WHERE worker_id = %s ORDER BY created_at DESC LIMIT 1;
         """, (worker["id"],))
         quiz = cur.fetchone()
+
+    payout = {
+        "connected": bool((worker.get("stripe_account_id") or "").strip()),
+        "payouts_enabled": bool(worker.get("stripe_payouts_enabled")),
+        "details_submitted": bool(worker.get("stripe_details_submitted")),
+        "stripe_configured": stripe_svc.is_configured(),
+    }
 
     return templates.TemplateResponse(
         request=request,
@@ -5657,6 +6010,9 @@ async def worker_portal(request: Request, db=Depends(get_db)):
             "paychecks": paychecks,
             "quiz": quiz,
             "features": features,
+            "payout": payout,
+            "payout_error": request.query_params.get("payout_error", ""),
+            "payout_updated": request.query_params.get("payout", "") == "updated",
             "job_coords_map": {
                 j["id"]: {"lat": j["job_lat"], "lng": j["job_lng"]} for j in jobs if j["job_lat"] is not None and j["job_lng"] is not None
             },
@@ -5914,7 +6270,7 @@ async def photo_image(photo_id: int, request: Request, db=Depends(get_db)):
     return Response(
         content=bytes(row["file_data"] or b""),
         media_type=row["file_type"] or "image/jpeg",
-        headers={"Cache-Control": "public, max-age=86400"},
+        headers={"Cache-Control": "private, max-age=86400"},
     )
 
 @app.get("/api/photos", response_class=JSONResponse)
@@ -6609,9 +6965,7 @@ async def ws_messages(websocket: WebSocket):
 
 @app.get("/api/alerts", response_class=JSONResponse)
 async def alerts_list(request: Request, db=Depends(get_db)):
-    actor = current_actor(request)
-    if not actor:
-        raise HTTPException(status_code=401, detail="Login required")
+    require_admin(request)
     with db.cursor() as cur:
         cur.execute("SELECT * FROM alerts ORDER BY id DESC LIMIT 30;")
         rows = cur.fetchall()
@@ -6626,9 +6980,7 @@ async def alerts_list(request: Request, db=Depends(get_db)):
 
 @app.post("/api/alerts/read")
 async def alerts_mark_read(request: Request, ids: str = Form(""), db=Depends(get_db)):
-    actor = current_actor(request)
-    if not actor:
-        raise HTTPException(status_code=401, detail="Login required")
+    require_admin(request)
     with db.cursor() as cur:
         if (ids or "").strip() and (ids or "").strip() != "all":
             wanted = [int(x) for x in ids.split(",") if x.strip().isdigit()]
@@ -7954,16 +8306,17 @@ async def run_channel_sync(request: Request, db=Depends(get_db)):
 async def hospitable_webhook(request: Request, db=Depends(get_db)):
     body_bytes = await request.body()
     secret = (os.getenv("HOSPITABLE_WEBHOOK_SECRET", "") or _get_setting(db, "hospitable_webhook_secret") or "").strip()
-    if secret:
-        sig = (
-            request.headers.get("Signature")
-            or request.headers.get("x-hospitable-signature")
-            or request.headers.get("x-signature")
-            or ""
-        )
-        expected = hmac.new(secret.encode(), body_bytes, hashlib.sha256).hexdigest()
-        if not hmac.compare_digest(sig, expected):
-            return JSONResponse({"status": "error", "message": "invalid signature"}, status_code=403)
+    if not secret:
+        return JSONResponse({"status": "error", "message": "webhook secret not configured"}, status_code=503)
+    sig = (
+        request.headers.get("Signature")
+        or request.headers.get("x-hospitable-signature")
+        or request.headers.get("x-signature")
+        or ""
+    ).strip()
+    expected = hmac.new(secret.encode(), body_bytes, hashlib.sha256).hexdigest()
+    if not sig or not hmac.compare_digest(sig, expected):
+        return JSONResponse({"status": "error", "message": "invalid signature"}, status_code=403)
     try:
         payload = json.loads(body_bytes.decode("utf-8"))
     except Exception:
@@ -8058,16 +8411,17 @@ async def run_turno_sync(request: Request, db=Depends(get_db)):
 async def turno_webhook(request: Request, db=Depends(get_db)):
     body_bytes = await request.body()
     secret = (os.getenv("TURNO_WEBHOOK_SECRET", "") or _get_setting(db, "turno_webhook_secret") or "").strip()
-    if secret:
-        sig = (
-            request.headers.get("Signature")
-            or request.headers.get("x-turno-signature")
-            or request.headers.get("x-signature")
-            or ""
-        )
-        expected = hmac.new(secret.encode(), body_bytes, hashlib.sha256).hexdigest()
-        if not hmac.compare_digest(sig, expected):
-            return JSONResponse({"status": "error", "message": "invalid signature"}, status_code=403)
+    if not secret:
+        return JSONResponse({"status": "error", "message": "webhook secret not configured"}, status_code=503)
+    sig = (
+        request.headers.get("Signature")
+        or request.headers.get("x-turno-signature")
+        or request.headers.get("x-signature")
+        or ""
+    ).strip()
+    expected = hmac.new(secret.encode(), body_bytes, hashlib.sha256).hexdigest()
+    if not sig or not hmac.compare_digest(sig, expected):
+        return JSONResponse({"status": "error", "message": "invalid signature"}, status_code=403)
     try:
         payload = json.loads(body_bytes.decode("utf-8")) if body_bytes else {}
     except Exception:
@@ -8849,6 +9203,7 @@ async def mark_event_dispatched(event_id: int, request: Request, db=Depends(get_
 
 @app.post("/api/calendar/book")
 async def create_manual_booking(
+    request: Request,
     customer_name: str = Form(""),
     phone: str = Form(""),
     start_time: str = Form(...),
@@ -8856,7 +9211,13 @@ async def create_manual_booking(
     property_id: str = Form(""),
     db=Depends(get_db)
 ):
-    parsed_start = datetime.fromisoformat(start_time)
+    require_admin(request)
+    try:
+        parsed_start = datetime.fromisoformat(start_time)
+    except ValueError:
+        return RedirectResponse(url="/dashboard?error=Please+pick+a+valid+start+time", status_code=303)
+    if parsed_start.tzinfo is None:
+        parsed_start = parsed_start.replace(tzinfo=APP_TZ)
     parsed_end = parsed_start + timedelta(hours=1)
 
     host_id = None
@@ -9017,8 +9378,9 @@ def _first_clean_coupon(db, event_id, customer_name, phone):
     return coupon.id
 
 @app.get("/api/payments/create-link/{event_id}")
-async def create_payment_link(event_id: int, db=Depends(get_db)):
+async def create_payment_link(event_id: int, request: Request, db=Depends(get_db)):
     """Create (or re-create) a Stripe Checkout link for an unpaid booking."""
+    require_admin(request)
     with db.cursor() as cur:
         cur.execute("SELECT * FROM calendar_events WHERE id = %s;", (event_id,))
         event = cur.fetchone()
@@ -9183,6 +9545,8 @@ async def business_summary(db=Depends(get_db)):
 @app.post("/comms/sms-webhook")
 async def inbound_sms_webhook(request: Request, db=Depends(get_db)):
     form = await request.form()
+    if _signalwire_forbidden(request, dict(form)):
+        return Response(content="Forbidden", status_code=403)
     From = form.get("From", "")
     To = form.get("To", "") or form.get("Called", "") or ""
     Body = form.get("Body", "")
@@ -9280,6 +9644,8 @@ async def inbound_sms_webhook(request: Request, db=Depends(get_db)):
 @app.post("/comms/voice-webhook")
 async def voice_webhook(request: Request, db=Depends(get_db)):
     form = await request.form()
+    if _signalwire_forbidden(request, dict(form)):
+        return Response(content="Forbidden", status_code=403)
     CallSid = form.get("CallSid", "unknown")
     From = form.get("From", "unknown")
     To = form.get("To", form.get("Called", "unknown"))
@@ -9323,6 +9689,8 @@ async def voice_webhook(request: Request, db=Depends(get_db)):
 @app.post("/comms/voice-action")
 async def voice_action(request: Request, db=Depends(get_db)):
     form = await request.form()
+    if _signalwire_forbidden(request, dict(form)):
+        return Response(content="Forbidden", status_code=403)
     RecordingUrl = form.get("RecordingUrl", "")
     RecordingSid = form.get("RecordingSid", "")
     company = (request.query_params.get("company") or "broom").strip().lower()
@@ -9338,6 +9706,8 @@ async def voice_action(request: Request, db=Depends(get_db)):
 @app.post("/comms/voice-transcribe")
 async def voice_transcribe(request: Request, db=Depends(get_db)):
     form = await request.form()
+    if _signalwire_forbidden(request, dict(form)):
+        return Response(content="Forbidden", status_code=403)
     TranscriptionText = form.get("TranscriptionText", "")
     From = form.get("From", "unknown")
     To = form.get("To", form.get("Called", ""))
@@ -9406,7 +9776,7 @@ async def outbound_call_route(
 
     # Build SWML URL for the outbound call
     base_url = os.getenv("APP_BASE_URL", "https://bizstackperks.com").rstrip("/")
-    twiml_url = f"{base_url}/comms/outbound-voice.swml?to={to}&lead_id={lead_id}"
+    twiml_url = signalwire_security.outbound_url(base_url, to, lead_id)
 
     try:
         sid = signalwire.create_outbound_call(to, twiml_url)
@@ -9734,6 +10104,42 @@ def _build_voice_swml(prompt: str, ai_params_extra: dict | None = None) -> dict:
                                     ),
                                 },
                                 {
+                                    "function": "estimate_materials",
+                                    "description": "Build a line-item material cost estimate for a construction project type (e.g. whole-home, kitchen, bath, roofing, drywall, deck/fence, handyman, masonry, plumbing, electrical). Use to quote current, real material costs — never quote materials from memory.",
+                                    "parameters": _swaig_parameters(
+                                        {
+                                            "project_type": {"type": "string", "description": "Project type: whole-home, kitchen, bath, roofing, drywall, deck/fence, handyman, masonry, plumbing, electrical, etc."},
+                                            "sqft": {"type": "number", "description": "Approximate square footage the work covers."},
+                                            "live": {"type": "boolean", "description": "Try a live materials API if configured; else price book."},
+                                        },
+                                        ["project_type"],
+                                        "Convert the caller's project scope to sqft first when possible.",
+                                    ),
+                                },
+                                {
+                                    "function": "get_material_price",
+                                    "description": "Look up the current price for a single material SKU (e.g. stud_2x4x8, drywall_sheet_1/2, shingles_per_square, pex_a_1/2_per_ft, copper_wire_per_lb). Use for specific 'what does X cost' questions.",
+                                    "parameters": _swaig_parameters(
+                                        {"sku": {"type": "string", "description": "Material SKU to look up."}},
+                                        ["sku"],
+                                    ),
+                                },
+                                {
+                                    "function": "search_materials",
+                                    "description": "Search the Buildstack materials catalog for specific products by brand, style, color, category, or text — returns real brands with model numbers and store SKU/item numbers (Home Depot, Lowe's) plus 2026 retail ballpark prices. Use when a caller asks for a specific brand/style (e.g. 'Hampton Bay shaker cabinets', 'GAF Timberline HDZ shingles charcoal', 'LVP flooring', 'MOEN kitchen faucet') so you can name exact products + item numbers instead of guessing. Never invent a brand or SKU — only return what this tool returns.",
+                                    "parameters": _swaig_parameters(
+                                        {
+                                            "category": {"type": "string", "description": "Optional category: cabinets, countertops, flooring, roofing, fixtures."},
+                                            "brand": {"type": "string", "description": "Optional brand, e.g. Hampton Bay, GAF, MOEN, Delta, TrafficMaster, Shaw."},
+                                            "query": {"type": "string", "description": "Optional free-text search, e.g. 'shaker', 'charcoal', 'kitchen faucet', 'LVP'."},
+                                            "store": {"type": "string", "description": "Optional store: Home Depot or Lowe's."},
+                                            "limit": {"type": "integer", "description": "Max results to return (default 8)."},
+                                        },
+                                        [],
+                                        "Search the catalog when the caller names a brand, style, or asks what a material costs.",
+                                    ),
+                                },
+                                {
                                     "function": "send_sms_message",
                                     "description": "Send a text message (e.g. a Stripe payment link) to a phone number. Use after creating a booking so the guest receives the payment link.",
                                     "parameters": _swaig_parameters(
@@ -10026,12 +10432,18 @@ async def voice_swml():
 @app.api_route("/comms/outbound-voice.swml", methods=["GET", "POST"])
 async def outbound_voice_swml(request: Request, db=Depends(get_db)):
     to = request.query_params.get("to") or request.query_params.get("To") or ""
+    lead_id = request.query_params.get("lead_id") or ""
+    token = request.query_params.get("k") or ""
     if not to:
         try:
             form = dict(await request.form())
             to = form.get("to") or form.get("To") or ""
+            lead_id = lead_id or form.get("lead_id") or ""
+            token = token or form.get("k") or ""
         except Exception:
             pass
+    if not signalwire_security.outbound_token_ok(to, lead_id, token):
+        return JSONResponse({"error": "Forbidden"}, status_code=403)
     digits = "".join(ch for ch in str(to or "") if ch.isdigit())
     greeting = ""
     if len(digits) >= 10:
@@ -10068,6 +10480,23 @@ async def outbound_voice_swml(request: Request, db=Depends(get_db)):
     ))
 
 
+def _env_flag(name: str) -> bool:
+    return (os.getenv(name, "") or "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def _voice_tool_allowlist() -> set:
+    """Tools a caller may trigger over the phone/voice channel.
+
+    Owner/back-office tools in VOICE_ALLOWED_TOOLS (payroll, assigning workers,
+    accounting summaries, outbound email/calls, lead list, etc.) are opt-in via
+    VOICE_OWNER_TOOLS_ENABLED because nothing on the voice path authenticates
+    the caller.
+    """
+    if _env_flag("VOICE_OWNER_TOOLS_ENABLED"):
+        return set(VOICE_ALLOWED_TOOLS)
+    return set(VOICE_GUEST_TOOLS)
+
+
 def _voice_openai_tools() -> list:
     """Derive OpenAI function schemas from the canonical SWAIG function list."""
     try:
@@ -10075,10 +10504,11 @@ def _voice_openai_tools() -> list:
         funcs = sw["sections"]["main"][1]["ai"]["SWAIG"].get("functions", [])
     except Exception:
         funcs = []
+    allowed = _voice_tool_allowlist()
     out = []
     for f in funcs:
         name = f.get("function")
-        if not name or name not in VOICE_ALLOWED_TOOLS:
+        if not name or name not in allowed:
             continue
         out.append({
             "type": "function",
@@ -10093,7 +10523,7 @@ def _voice_openai_tools() -> list:
 
 def _voice_tool_dispatch(db, name: str, args: dict) -> str:
     """Run one voice tool and turn its result into spoken text."""
-    if name not in VOICE_ALLOWED_TOOLS:
+    if name not in _voice_tool_allowlist():
         return "I'm not able to do that yet, but the team will follow up by text."
     if not isinstance(args, dict):
         return "I didn't catch all the details. Could you repeat the date and time?"
@@ -10143,12 +10573,58 @@ def _vapi_messages_to_openai(payload: dict) -> list:
     return conversation
 
 
-def _vapi_assistant_text(client, model, messages, tools, db) -> str:
+_CATALOG_CATEGORY_KEYWORDS = {
+    "cabinets": ("cabinet", "cabinets", "cabinetry"),
+    "countertops": ("counter", "counters", "countertop", "countertops"),
+    "flooring": ("flooring", "floor", "floors", "hardwood", "vinyl plank", "lvp", "carpet"),
+    "fixtures": ("fixture", "fixtures", "faucet", "faucets", "shower", "toilet", "sink"),
+    "roofing": ("roof", "roofing", "shingle", "shingles"),
+}
+
+_CATALOG_PLAN_CONTEXT_TURNS = 4
+
+
+def _vapi_catalog_search_plan(messages):
+    """Work out which material categories this turn is really asking about.
+
+    The model tends to answer brand/price questions straight from memory instead
+    of calling search_materials, which is how it starts quoting item numbers that
+    aren't in the catalog. Scanning the recent conversation for actual category
+    words gives the caller something concrete to force a real catalog lookup on.
+    System turns are skipped on purpose: the voice prompt always lists the whole
+    catalog, so it would match every single question.
+    """
+    if not messages:
+        return None
+    recent = [m for m in messages if isinstance(m, dict) and m.get("role") != "system"]
+    recent = recent[-_CATALOG_PLAN_CONTEXT_TURNS:]
+    found = []
+    for message in recent:
+        content = str(message.get("content") or "").lower()
+        if not content:
+            continue
+        for category, words in _CATALOG_CATEGORY_KEYWORDS.items():
+            if category in found:
+                continue
+            if any(word in content for word in words):
+                found.append(category)
+    return found or None
+
+
+def _vapi_assistant_text(client, model, messages, tools, db,
+                         tool_choice=None, material_categories=None) -> str:
     """Run the voice conversation through OpenAI, executing allowed tools, and
     return the final assistant text. Mirrors the SWML tool loop.
+
+    tool_choice forces one tool call on the opening turn (used to pin
+    search_materials), and material_categories rewrites that first lookup so the
+    model's own brand/store picks can't filter the catalog down to nothing.
     """
+    material_categories = [c for c in list(material_categories or []) if c]
     for turn in range(6):
         call_kwargs = {"model": model, "messages": messages, "tools": tools, "temperature": 0.7}
+        if turn == 0 and tool_choice:
+            call_kwargs["tool_choice"] = tool_choice
         resp = client.chat.completions.create(**call_kwargs)
         msg = resp.choices[0].message
         tool_calls = getattr(msg, "tool_calls", None)
@@ -10166,6 +10642,12 @@ def _vapi_assistant_text(client, model, messages, tools, db) -> str:
                 args = {}
             if not isinstance(args, dict):
                 args = {}
+            if turn == 0 and material_categories and tc.function.name == "search_materials":
+                args.pop("brand", None)
+                args.pop("store", None)
+                args["category"] = " ".join(material_categories)
+                args["query"] = ""
+                args["limit"] = 9
             try:
                 result = _voice_tool_dispatch(db, tc.function.name, args)
             except Exception as e:
@@ -10214,6 +10696,8 @@ async def vapi_llm(request: Request, db=Depends(get_db)):
     and the owner's personal cell is configured, the first message will instruct
     the AI to transfer the call immediately.
     """
+    if not _vapi_secret_ok(request):
+        return JSONResponse({"error": "Unauthorized"}, status_code=401)
     try:
         payload = await request.json()
     except Exception:
@@ -10354,7 +10838,15 @@ async def vapi_llm(request: Request, db=Depends(get_db)):
             if not any(t.get("function", {}).get("name") == "transfer_call" for t in tools):
                 tools.append(transfer_tool)
 
-    text = _vapi_assistant_text(client, model, messages, tools, db)
+    material_categories = _vapi_catalog_search_plan(messages)
+    forced_choice = None
+    if material_categories and tools and any(t.get("function", {}).get("name") == "search_materials" for t in tools):
+        forced_choice = {"type": "function", "function": {"name": "search_materials"}}
+    else:
+        material_categories = None
+    text = _vapi_assistant_text(client, model, messages, tools, db,
+                                tool_choice=forced_choice,
+                                material_categories=material_categories)
     completion_id = "chatcmpl-" + str(uuid.uuid4()).replace("-", "")
     if payload.get("stream"):
         return _vapi_sse_response(text, model, completion_id)
@@ -10376,6 +10868,9 @@ VOICE_ALLOWED_TOOLS = {
     "create_booking",
     "lookup_bookings",
     "register_customer",
+    "estimate_materials",
+    "get_material_price",
+    "search_materials",
     "send_sms_message",
     "get_rental_analysis",
     "list_leads",
@@ -10403,6 +10898,22 @@ VOICE_ALLOWED_TOOLS = {
     "reorder_report",
     "find_people",
     "navigation_guide",
+}
+
+# Callers (phone / voice assistant) may only trigger these without authentication.
+# Owner tools above stay off the voice path unless VOICE_OWNER_TOOLS_ENABLED is set.
+VOICE_GUEST_TOOLS = {
+    "check_booking_availability",
+    "create_booking",
+    "lookup_bookings",
+    "register_customer",
+    "quote_cleaning",
+    "quote_hosting",
+    "navigation_guide",
+    # Read-only catalog lookups used by the construction voice assistant.
+    "estimate_materials",
+    "get_material_price",
+    "search_materials",
 }
 
 
@@ -10441,6 +10952,66 @@ def _swaig_tool_response_text(name: str, result) -> str:
         if result.get("ok"):
             return "Text sent."
         return str(result.get("error") or "Text couldn't be sent.")
+    if name == "estimate_materials":
+        est = (result.get("estimate") or {}) if result.get("ok") else {}
+        lines = est.get("lines") or []
+        if result.get("ok") and lines:
+            total_low = est.get("total_low_dollars") or 0
+            total_high = est.get("total_high_dollars") or 0
+            return f"Materials ballpark: ${total_low:,.0f} to ${total_high:,.0f}. Source: {est.get('source', 'price book')}."
+        return str(result.get("error") or "I can't pull material pricing on that right now.")
+    if name == "get_material_price":
+        if result.get("ok"):
+            return f"{result.get('sku')} is about ${result.get('price_dollars'):,.2f}."
+        return str(result.get("error") or "I couldn't find that material.")
+    if name == "search_materials":
+        items = result.get("items") or []
+        if not items:
+            return "I don't have that exact product in the catalog yet, but the builder gives exact brands and item numbers on the free in-person quote."
+
+        def _describe_material(it):
+            brand = it.get("brand") or ""
+            model = it.get("model") or ""
+            color = it.get("color") or ""
+            sku = it.get("sku") or ""
+            how = f" (item {sku})" if sku else f" (model {model})" if model else ""
+            if it.get("unit") == "sqft":
+                if it.get("price_high_dollars"):
+                    return f"{brand} {it.get('name', '')} {color} at roughly ${it.get('price_dollars'):.0f} to ${it.get('price_high_dollars'):.0f} per square foot{how}"
+                return f"{brand} {it.get('name', '')} {color} at about ${it.get('price_dollars'):.2f} per square foot{how}"
+            if it.get("price_high_dollars"):
+                return f"{brand} {it.get('name', '')} {color} roughly ${it.get('price_dollars'):,.0f} to ${it.get('price_high_dollars'):,.0f} each{how}"
+            return f"{brand} {it.get('name', '')} {color} about ${it.get('price_dollars'):,.2f} each{how}"
+
+        def _category_of(it):
+            return str(it.get("category") or "").strip().lower()
+
+        categories = []
+        for it in items:
+            cat = _category_of(it)
+            if cat and cat not in categories:
+                categories.append(cat)
+
+        if len(categories) > 1:
+            spoken = []
+            for cat in categories:
+                first = next(it for it in items if _category_of(it) == cat)
+                spoken.append(f"{cat.title()} option, {_describe_material(first)}")
+            retailers = []
+            for it in items:
+                for part in str(it.get("store") or "").split("/"):
+                    part = part.strip()
+                    if part and part not in retailers:
+                        retailers.append(part)
+            out = "; next, ".join(spoken)
+            if retailers:
+                out += f". Available at {' and '.join(retailers)}."
+            return out + " Tell me the style or brand you want and I'll check more."
+
+        spoken = [_describe_material(it) for it in items[:5]]
+        return "; next, ".join(spoken[:3]) + (
+            f". Available at {items[0].get('store')}." if items and items[0].get("store") else ""
+        ) + (" Tell me the style or brand you want and I'll check more." if len(items) > 3 else "")
     if name == "get_rental_analysis":
         analysis = result.get("analysis") or {}
         if result.get("ok") and analysis:
@@ -10652,7 +11223,7 @@ async def voice_tool(request: Request, db=Depends(get_db)):
         flush=True,
     )
 
-    if not function_name or function_name not in VOICE_ALLOWED_TOOLS:
+    if not function_name or function_name not in _voice_tool_allowlist():
         return JSONResponse({"response": "I'm not able to do that yet, but the team will follow up by text."})
 
     if not isinstance(args, dict):
@@ -10674,6 +11245,8 @@ async def voice_tool(request: Request, db=Depends(get_db)):
 
 @app.api_route("/api/voice/debug", methods=["GET", "POST"])
 async def voice_debug(request: Request, db=Depends(get_db)):
+    if not _vapi_secret_ok(request):
+        return JSONResponse({"error": "Unauthorized"}, status_code=401)
     raw = await request.body()
     body = None
     try:
@@ -11261,6 +11834,8 @@ def _vapi_extract_tool_calls(payload: dict) -> list[dict]:
 
 @app.post("/api/vapi/webhook")
 async def vapi_webhook(request: Request, db=Depends(get_db)):
+    if not _vapi_secret_ok(request):
+        return JSONResponse({"ok": False, "error": "Unauthorized"}, status_code=401)
     try:
         payload = await request.json()
     except Exception:

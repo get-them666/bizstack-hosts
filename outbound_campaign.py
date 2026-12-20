@@ -638,7 +638,8 @@ def run(db, limit=None, apply: bool = False, include_permits: bool = False,
 
 
 def _dial(wire, to: str, lead_id: int, base: str) -> str:
-    swml_url = f"{base}/comms/outbound-voice.swml?to={to}&lead_id={int(lead_id)}"
+    import signalwire_security
+    swml_url = signalwire_security.outbound_url(base, to, lead_id)
     try:
         return wire.create_ai_outbound_call(to, swml_url) or ""
     except Exception as exc:

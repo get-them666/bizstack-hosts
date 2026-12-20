@@ -25,14 +25,6 @@
     </div>
     {% endif %}
 
-    ">
-    </div>
-    {% endif %}
-
-    ">
-    </div>
-    {% endif %}
-
     {% if scanned or seen or errors %}
     <div class="mt-4 rounded-xl border p-4 text-sm {% if errors %}bg-amber-50 border-amber-200 text-amber-800{% else %}bg-emerald-50 border-emerald-200 text-emerald-800{% endif %}">
         {% if scanned %}Found <b>{{ scanned }}</b> new lead(s){% endif %}{% if seen %} · <b>{{ seen }}</b> already captured{% endif %}{% if errors %} · scanner notes: {{ errors }}{% endif %}
@@ -87,7 +79,9 @@
 </div>
 
 <script>
-
+{% if scan_running %}
+setTimeout(() => location.reload(), 15000);
+{% endif %}
 document.querySelectorAll('.copy-draft').forEach(btn => {
     btn.addEventListener('click', async function() {
         try {
