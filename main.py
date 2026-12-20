@@ -9665,6 +9665,19 @@ async def payments_success(request: Request, db=Depends(get_db)):
 async def payments_cancel(request: Request):
     return templates.TemplateResponse(request=request, name="payment_cancel.html", context={})
 
+def _payment_company(metadata: dict | None, lead: dict | None = None, default: str = "construction") -> str:
+    """Which brand's books a Stripe payment belongs to.
+
+    Checkout metadata is authoritative (it is written by the app that created
+    the session); the lead row is the fallback for older sessions.
+    """
+    for candidate in ((metadata or {}).get("company"), (lead or {}).get("company")):
+        value = str(candidate or "").strip().lower()
+        if value in {"construction", "broom"}:
+            return value
+    return default
+
+
 @app.post("/api/payments/webhook")
 async def payments_webhook(request: Request, db=Depends(get_db)):
     payload = await request.body()
@@ -9692,10 +9705,13 @@ async def payments_webhook(request: Request, db=Depends(get_db)):
         payment_intent = session.get("payment_intent")
         amount_total = session.get("amount_total", 0)
         currency = session.get("currency", "usd")
-        lead_id = session.get("metadata", {}).get("lead_id")
+        metadata = session.get("metadata") or {}
+        lead_id = metadata.get("lead_id")
 
         if lead_id:
-            # Construction project deposit
+            # Project deposits recorded here are for the Construction brand
+            # (construction_bot creates them); metadata wins when present.
+            company = _payment_company(metadata, default="construction")
             with db.cursor() as cur:
                 cur.execute(
                     "UPDATE leads SET deposit_status = 'paid', stripe_session_id = %s, deposit_cents = %s, "
@@ -9705,25 +9721,28 @@ async def payments_webhook(request: Request, db=Depends(get_db)):
                 )
                 cur.execute(
                     "INSERT INTO payments (lead_id, stripe_session_id, stripe_payment_intent_id, amount_cents, currency, company) "
-                    "SELECT %s, %s, %s, %s, %s, 'construction' "
+                    "SELECT %s, %s, %s, %s, %s, %s "
                     "WHERE NOT EXISTS (SELECT 1 FROM payments WHERE stripe_session_id = %s);",
-                    (int(lead_id), session.get("id"), payment_intent, amount_total, currency, session.get("id")),
+                    (int(lead_id), session.get("id"), payment_intent, amount_total, currency, company, session.get("id")),
                 )
                 db.commit()
             return Response(content='{"received": true}', media_type="application/json")
 
-        event_id = session.get("metadata", {}).get("event_id")
+        event_id = metadata.get("event_id")
         if event_id:
+            # Cleaning bookings are Broom Service revenue; never let them
+            # default to the Construction books.
+            company = _payment_company(metadata, default="broom")
             with db.cursor() as cur:
                 cur.execute(
                     "UPDATE calendar_events SET payment_status = 'paid', stripe_session_id = %s, amount_cents = %s WHERE id = %s;",
                     (session.get("id"), amount_total, int(event_id))
                 )
                 cur.execute(
-                    """INSERT INTO payments (booking_id, stripe_session_id, stripe_payment_intent_id, amount_cents, currency)
-                    VALUES (%s, %s, %s, %s, %s)
+                    """INSERT INTO payments (booking_id, stripe_session_id, stripe_payment_intent_id, amount_cents, currency, company)
+                    VALUES (%s, %s, %s, %s, %s, %s)
                     ON CONFLICT (booking_id) DO NOTHING;""",
-                    (int(event_id), session.get("id"), payment_intent, amount_total, currency)
+                    (int(event_id), session.get("id"), payment_intent, amount_total, currency, company)
                 )
                 cur.execute("SELECT customer_name, service_type FROM calendar_events WHERE id = %s;", (int(event_id),))
                 evt = cur.fetchone()
