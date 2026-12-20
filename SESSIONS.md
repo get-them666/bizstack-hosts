@@ -1170,3 +1170,11 @@ Disposable E2E databases `bizstack_e2e` and `construction_e2e` (local Postgres),
 - `pytest tests/test_e2e_buttons.py`: **6 passed, 0 failed**.
 - `py_compile` clean; `pyflakes` clean.
 - Broom `templates/book.html` change committed alongside the test; Session 18's uncommitted code changes (`main.py`, `templates/acquisition.html`, `templates/analysis.html`, `templates/radar.html`, `ui_errors.txt`) deliberately left uncommitted (owner's pending deploy).
+
+## 2026-12-19 - Deploy: merged audit hardening to production (hosts)
+
+- Reconciled local work with `origin/main` (remote had 11 newer commits): merge commit `6310292`, pushed to `origin/main`.
+- Merged conflicts in `main.py` (36 hunks), `signalwire_security.py`, `test_public_booking.py`, `SESSIONS.md`; both sides' features preserved (dispatch fields, analysis tokens, outbound SWML tokens, `owner_alerts`, proxy-aware `_client_ip`, brand routing).
+- Verified before deploy: `py_compile` clean; 418 passed, 25 skipped (the playwright-dependent `tests/test_e2e_buttons.py` cannot collect without playwright).
+- Deployed to the droplet (`159.203.175.39`) by extracting a `git archive` tar into the rsync-target deploy dir `/opt/bizstack/hosts` and running `docker compose up -d --build hosts`; container `bizstack-hosts-1` rebuilt and restarted.
+- Post-deploy live checks: `https://bizstackperks.com/` 200, `/robots.txt` 301, `/dashboard` 303 to `/login`.
