@@ -204,7 +204,7 @@ def _build_decor(mood):
 
 def _db():
     url = os.getenv(
-        "DATABASE_URL", "postgresql://shaun:secret@localhost:5432/bizstack"
+        "DATABASE_URL", "postgresql://localhost:5432/bizstack"
     )
     conn = psycopg.connect(url, row_factory=dict_row)
     conn.autocommit = True

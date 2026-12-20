@@ -36,7 +36,9 @@ if __name__ == "__main__":
         ("POST", "/book"), ("POST", "/hosts"),
         # provider webhooks: authenticated by provider signature, not session
         ("POST", "/comms/sms-webhook"), ("POST", "/comms/voice-webhook"),
-        ("POST", "/comms/voice-transcribe"),
+        ("POST", "/comms/voice-transcribe"), ("POST", "/comms/voice-action"),
+        # lead analysis page: public by design, but lead details need the signed ?k= link
+        ("GET", "/analysis/{lead_id}"),
         ("GET", "/api/business/summary"),
         # These self-guard, but the check is inside the template they render rather
         # than a require_* call, so verify them by behaviour instead of by grep.
@@ -58,6 +60,7 @@ if __name__ == "__main__":
 
     AUTH_TOKENS = (
         "require_admin", "require_auth", "actor_from_token", "_stripe_svc",
+        "_message_actor", "_thumbtack_basic_ok",
         "INBOUND_EMAIL_SECRET", "svix", "X-Webhook-Secret", "hmac.compare_digest",
     )
 

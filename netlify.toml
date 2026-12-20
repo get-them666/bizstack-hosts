@@ -8,6 +8,12 @@
 [functions]
   directory = "netlify/functions"
 
+# "Book a Clean" links on the landing page point at /book, which only exists on the app.
+[[redirects]]
+  from = "/book"
+  to = "https://bizstackperks.com/book"
+  status = 302
+
 # Buildstack Construction is not ported yet; send visitors to the live site.
 [[redirects]]
   from = "/construction"

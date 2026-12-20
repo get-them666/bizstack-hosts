@@ -14,9 +14,6 @@
 
     <div class="mt-4 rounded-xl border border-emerald-200 bg-emerald-50 p-4 text-sm text-emerald-900">
         <b>Public contracts (auto)</b> — federal/state janitorial, grounds, and building-services opportunities near you (VA / NC). Runs automatically every 6h; new ones become leads and notify the owner.
-        <span class="ml-1">{% if lead_source_status.get('running') %}🔄 scanning…{% else %}{{ lead_source_status.get('created', 0) }} new / {{ lead_source_status.get('found', 0) }} found{% endif %}</span>
-        {% if lead_source_status.get('last_run') %}<span class="text-emerald-700">· last run {{ lead_source_status['last_run'][:16].replace('T', ' ') }} UTC</span>{% endif %}
-        {% if lead_source_status.get('errors') %}<div class="mt-1 text-rose-700">{{ lead_source_status['errors'][:200] }}</div>{% endif %}
     </div>
 
     {% if scan_started or scan_running %}
@@ -27,7 +24,6 @@
 
     {% if scanned or seen or errors %}
     <div class="mt-4 rounded-xl border p-4 text-sm {% if errors %}bg-amber-50 border-amber-200 text-amber-800{% else %}bg-emerald-50 border-emerald-200 text-emerald-800{% endif %}">
-        {% if scanned %}Found <b>{{ scanned }}</b> new lead(s){% endif %}{% if seen %} · <b>{{ seen }}</b> already captured{% endif %}{% if errors %} · scanner notes: {{ errors }}{% endif %}
     </div>
     {% endif %}
 

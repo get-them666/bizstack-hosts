@@ -2,6 +2,7 @@ import json
 import os
 from datetime import datetime
 from typing import Optional
+from zoneinfo import ZoneInfo
 
 from openai import OpenAI
 
@@ -49,7 +50,7 @@ class BusinessAIAgent:
         return self._client
 
     def _build_system_prompt(self) -> str:
-        now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        now = datetime.now(ZoneInfo(os.getenv("APP_TIMEZONE", "America/New_York"))).strftime("%Y-%m-%d %H:%M:%S %Z")
         knowledge = self._knowledge or (
             "You are the automated representative for Broom Service, a short-term "
             "rental turnover cleaning and co-hosting company. Be concise and professional."
@@ -467,6 +468,9 @@ TOOL USAGE RULES:
 
     # --- Tool exec --------------------------------------------------------
     def _execute_tool(self, name: str, arguments: str) -> str:
+        offered = {t["function"]["name"] for t in self._tools()}
+        if name not in offered:
+            return json.dumps({"ok": False, "error": f"Tool not available here: {name}"})
         handler = self._tool_handlers.get(name)
         if handler is None:
             return json.dumps({"ok": False, "error": f"No handler for tool: {name}"})

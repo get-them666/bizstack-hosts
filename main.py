@@ -48,10 +48,15 @@ import signalwire_security
 import channel_sync
 import legal_forms
 import documents_service
+import owner_alerts
+import phone_calls
 import auth_service
+from brand_routing import BROOM, CONSTRUCTION, CONSTRUCTION_DISPLAY_PHONE, brand_for_call, brand_name, display_phone
+import signalwire_security
 import skiptrace_service
 import skip_sherpa_service
 import resimply_service
+import suppression
 import training_service
 import enrichment
 import auto_reply
@@ -66,7 +71,7 @@ import google_calendar
 import google_gmail
 import google_maps
 
-db_url = os.getenv("DATABASE_URL", "postgresql://shaun:secret@localhost:5432/bizstack")
+db_url = os.getenv("DATABASE_URL", "postgresql://localhost:5432/bizstack")
 # The number inbound SMS arrives from, i.e. the "recipient" for an inbound row.
 # It used to be hardcoded to the literal string 'system', which made every inbound
 # text unattributable to a number.
@@ -219,13 +224,15 @@ def build_tool_handlers(db, stripe_svc):
     it. See 76d6a01 on the construction side for the incident that motivated it.
     """
 
-    def check_booking_availability(start_time: str):
+    def check_booking_availability(start_time: str, service_type: str = "Turnover Cleaning"):
         try:
             requested = parse_booking_time(start_time)
         except (ValueError, TypeError):
             return {"ok": False, "error": "Could not parse the date/time. Ask the guest for a specific date and time (e.g. Friday at 2pm)."}
 
-        window_end = requested + timedelta(hours=BOOKING_HOURS)
+        svc = _normalize_booking_service(service_type) or "Turnover Cleaning"
+        mins = BOOKABLE_SERVICE_MINUTES.get(svc, 150)
+        window_end = requested + timedelta(minutes=mins)
         conflict_query = "SELECT COUNT(*) FROM calendar_events WHERE start_time < %s AND end_time > %s;"
         with db.cursor() as cur:
             cur.execute(conflict_query, (window_end, requested))
@@ -295,7 +302,10 @@ def build_tool_handlers(db, stripe_svc):
         if result.get("ok"):
             result["price_usd"] = result.get("amount_usd")
             result["payment_url"] = result.get("payment_link")
-            result["message"] = f"Booking #{result.get('booking_id')} saved for {result.get('booking_date')} at {result.get('booking_time')}."
+            if result.get("request_only"):
+                result["message"] = "Cleaning request saved; the team will confirm pricing and timing by text."
+            else:
+                result["message"] = f"Booking #{result.get('booking_id')} saved for {result.get('booking_date')} at {result.get('booking_time')}."
         else:
             result.setdefault("book_url", "https://bizstackperks.com/book")
         return result
@@ -1235,8 +1245,7 @@ def build_tool_handlers(db, stripe_svc):
         **copilot_ops.build_financial_tools(db, "broom"),
     }
 
-@asynccontextmanager
-async def lifecycle(app: FastAPI):
+def _run_schema_migrations():
     print("📡 Initing cloud-native table migration layer check...")
     try:
         with psycopg.connect(db_url) as conn:
@@ -1356,6 +1365,12 @@ async def lifecycle(app: FastAPI):
                     WHERE lead_id IS NOT NULL;
                 """)
                 inbound_email._ensure_schema(cur)
+                # The suppression_list table is the absolute pre-send gate.
+                # It must exist before any SMS/email webhook can honour an opt-out.
+                try:
+                    suppression.ensure_schema(conn)
+                except Exception as _exc:
+                    print(f"[migration] suppression schema skipped: {_exc}", flush=True)
                 cur.execute("""
                 CREATE TABLE IF NOT EXISTS users (
                     id SERIAL PRIMARY KEY,
@@ -1765,6 +1780,41 @@ async def lifecycle(app: FastAPI):
                 cur.execute("ALTER TABLE calendar_events ALTER COLUMN customer_name DROP NOT NULL;")
                 cur.execute("ALTER TABLE calendar_events ALTER COLUMN service_type DROP NOT NULL;")
                 cur.execute("ALTER TABLE leads ALTER COLUMN email DROP NOT NULL;")
+                cur.execute("ALTER TABLE calendar_events ADD COLUMN IF NOT EXISTS booking_source VARCHAR(40);")
+                cur.execute("ALTER TABLE calendar_events ADD COLUMN IF NOT EXISTS booking_email VARCHAR(255);")
+                cur.execute("ALTER TABLE calendar_events ADD COLUMN IF NOT EXISTS property_details TEXT;")
+                cur.execute("ALTER TABLE calendar_events ADD COLUMN IF NOT EXISTS access_notes TEXT;")
+                cur.execute("CREATE INDEX IF NOT EXISTS idx_events_created ON calendar_events (created_at DESC);")
+                # Every inbound call (SignalWire voice, Vapi assistant) is one row here, tagged with
+                # the brand it reached, so /dashboard and /comms can show it. outbound_campaign,
+                # scheduled_calls and email_bot also create bot_calls; the definitions agree.
+                cur.execute("""
+                CREATE TABLE IF NOT EXISTS bot_calls (
+                    call_sid TEXT PRIMARY KEY,
+                    lead_id INTEGER,
+                    direction TEXT,
+                    status TEXT,
+                    turns INTEGER DEFAULT 0,
+                    created_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP
+                );
+                """)
+                for _col, _ddl in (
+                    ("company", "VARCHAR(20) NOT NULL DEFAULT 'broom'"),
+                    ("channel", "VARCHAR(20)"),
+                    ("caller_phone", "VARCHAR(50)"),
+                    ("called_number", "VARCHAR(50)"),
+                    ("transcript", "TEXT"),
+                    ("ai_summary", "TEXT"),
+                    ("recording_url", "TEXT"),
+                    ("outcome", "VARCHAR(60)"),
+                    ("ended_reason", "VARCHAR(80)"),
+                    ("booking_id", "INTEGER"),
+                    ("ended_at", "TIMESTAMPTZ"),
+                    ("updated_at", "TIMESTAMPTZ DEFAULT NOW()"),
+                    ("owner_notified_at", "TIMESTAMPTZ"),
+                ):
+                    cur.execute(f"ALTER TABLE bot_calls ADD COLUMN IF NOT EXISTS {_col} {_ddl};")
+                cur.execute("CREATE INDEX IF NOT EXISTS idx_bot_calls_company_created ON bot_calls (company, created_at DESC);")
                 # Construction lead columns ride on the same leads table.
                 cur.execute("ALTER TABLE leads ADD COLUMN IF NOT EXISTS project_type VARCHAR(120);")
                 cur.execute("ALTER TABLE leads ADD COLUMN IF NOT EXISTS address VARCHAR(255);")
@@ -1920,6 +1970,16 @@ async def lifecycle(app: FastAPI):
     except Exception as e:
         print(f"❌ Structural database connection failure: {e}")
 
+
+@asynccontextmanager
+async def lifecycle(app: FastAPI):
+    if not os.getenv("DATABASE_URL"):
+        print("[startup-warning] DATABASE_URL is not set; using the local default database", flush=True)
+    try:
+        owner_alerts.startup_warnings()
+    except Exception as exc:
+        print(f"[startup-warning] owner alert check failed: {exc}", flush=True)
+    _run_schema_migrations()
     if not _disabled("DISABLE_LOAN_OUTREACH"):
         try:
             from loan_outreach import start_outreach_tasks
@@ -2708,7 +2768,11 @@ async def submit_lead(
     campaign: str = Form(""),
     db=Depends(get_db)
 ):
-    result = rental_analysis.analyze(url) if url else {"ok": False, "error": "No property address provided."}
+    try:
+        result = rental_analysis.analyze(url) if url else {"ok": False, "error": "No property address provided."}
+    except Exception as exc:
+        print(f"[submit-lead] rental analysis failed: {exc}", flush=True)
+        result = {"ok": False, "error": "Rental analysis is unavailable right now."}
     analysis_json = json.dumps(result)
     status_value = "analyzed" if result.get("ok") else "new"
     zip_code = result.get("zip", "")
@@ -2737,7 +2801,7 @@ async def submit_lead(
 
     with db.cursor() as cur:
         cur.execute(
-            "INSERT INTO leads (name, email, phone, listing_url, status, zip, analysis_json, funding_needed, funding_use, source, referral_code, partner_id, campaign) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, NULLIF(%s,''), %s, NULLIF(%s,''), %s, NULLIF(%s,'')) RETURNING id",
+            "INSERT INTO leads (name, email, phone, listing_url, status, zip, analysis_json, funding_needed, funding_use, source, referral_code, partner_id, campaign, company) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, NULLIF(%s,''), %s, NULLIF(%s,''), %s, NULLIF(%s,''), 'broom') RETURNING id",
             (name, email, phone, url, status_value, zip_code, analysis_json, needed, funding_use, src, ref_code, partner_id, campaign_name)
         )
         lead_id = cur.fetchone()["id"]
@@ -2749,33 +2813,25 @@ async def submit_lead(
     except Exception as e:
         print(f"⚠️ submit-lead follow-up start failed: {e}", flush=True)
 
-    # Notify owner of new lead
+    # Notify owner of new lead (alert row, email to NOTIFY_EMAIL, SMS when enabled)
     try:
-        owner_phone = os.getenv("OWNER_MOBILE", "+12526655891")
-        if os.getenv("OWNER_SMS_ENABLED", "0").lower() in ("1", "true", "yes") and owner_phone:
-            from signalwire_service import SignalWireService
-            sw = SignalWireService()
-            if sw.is_configured():
-                summary = f"🔔 New lead #{lead_id}: {name or 'Unknown'}\nSource: {src}\nPhone: {phone or 'N/A'}\nEmail: {email or 'N/A'}"
-                if url:
-                    summary += f"\nProperty: {url}"
-                sw.send_sms(owner_phone, summary[:1500])
-                with db.cursor() as cur:
-                    cur.execute(
-                        "INSERT INTO comms_logs (direction, channel, sender, recipient, message_body) VALUES (%s, %s, %s, %s, %s);",
-                        ("outbound", "sms", "system", owner_phone, summary),
-                    )
-                    db.commit()
-                print(f"[submit-lead] Owner notified via SMS", flush=True)
+        lead_summary = f"New lead #{lead_id}: {name or 'Unknown'}\nSource: {src}\nPhone: {phone or 'N/A'}\nEmail: {email or 'N/A'}"
+        if url:
+            lead_summary += f"\nProperty: {url}"
+        owner_alerts.notify_owner(
+            db, brand=BROOM, kind="new_lead", lead_id=lead_id,
+            subject=f"New Broom lead #{lead_id}: {name or 'Unknown'}", body=lead_summary,
+            sms=f"New lead #{lead_id}: {name or 'Unknown'} ({src}) {phone or email}",
+        )
     except Exception as e:
-        print(f"⚠️ submit-lead owner SMS failed: {e}", flush=True)
+        print(f"⚠️ submit-lead owner alert failed: {e}", flush=True)
 
     response = {"status": "success", "lead_id": lead_id}
     if result.get("ok"):
         response["analysis_ready"] = True
-        response["analysis_url"] = f"/analysis/{lead_id}?k={_analysis_token(lead_id)}"
     else:
         response["analysis_ready"] = False
+    response["analysis_url"] = f"/analysis/{lead_id}?k={_analysis_token(lead_id)}"
     return JSONResponse(content=response)
 
 # --- Public financing application (both companies share one page) -----------
@@ -2847,27 +2903,14 @@ async def finance_apply(
         + (f"\n{use_note[:200]}" if use_note else "")
         + (f"\nRef: {ref_code}" if ref_code else "")
     )
-    owner_phone = os.getenv("SIGNALWIRE_PHONE", "+17578469275")
     try:
-        if os.getenv("OWNER_SMS_ENABLED", "0").lower() in ("1", "true", "yes") and signalwire.is_configured():
-            signalwire.send_sms(owner_phone, summary[:1500])
-            with db.cursor() as cur:
-                cur.execute(
-                    "INSERT INTO comms_logs (direction, channel, sender, recipient, message_body) "
-                    "VALUES (%s, %s, %s, %s, %s);",
-                    ("outbound", "sms", "system", owner_phone, summary),
-                )
-                db.commit()
+        owner_alerts.notify_owner(
+            db, brand=BROOM, kind="financing_application", lead_id=lead_id,
+            subject=f"New financing application #{lead_id}", body=summary,
+            sms=f"New financing application #{lead_id}: {name}, {phone}",
+        )
     except Exception as e:
-        print(f"⚠️ finance owner SMS failed: {e}", flush=True)
-
-    try:
-        cfg = documents_service.smtp_config_from_env()
-        if documents_service.smtp_configured(cfg):
-            await documents_service.send_email(cfg, _company_config("broom")["email"],
-                f"New financing application #{lead_id}", summary)
-    except Exception as e:
-        print(f"⚠️ finance owner email failed: {e}", flush=True)
+        print(f"⚠️ finance owner alert failed: {e}", flush=True)
 
     try:
         auto_reply.auto_reply_to_lead(
@@ -2942,6 +2985,35 @@ def _public_book_rate_ok(ip: str, limit: int = 8, window_seconds: int = 300) -> 
     return True
 
 
+BOOKABLE_SERVICE_MINUTES = {"Turnover Cleaning": 150, "Deep Cleaning": 240, "Linen Restock": 60, "Inspection": 60}
+_BOOKING_SERVICE_ALIASES = {"Deep Clean": "Deep Cleaning"}
+_BOOKING_LOCK_KEY = 7101
+
+
+def _normalize_booking_service(raw) -> str:
+    """Map a form, calculator, or AI service label to a bookable service. Returns "" for
+    anything not bookable online, such as a standard residential clean."""
+    label = (raw or "").strip()
+    if not label:
+        return ""
+    if label in _BOOKING_SERVICE_ALIASES:
+        return _BOOKING_SERVICE_ALIASES[label]
+    if label in BOOKABLE_SERVICE_MINUTES:
+        return label
+    low = label.lower()
+    if "turnover" in low or "short-term" in low or "airbnb" in low or "vrbo" in low:
+        return "Turnover Cleaning"
+    if "linen" in low:
+        return "Linen Restock"
+    if "inspection" in low:
+        return "Inspection"
+    if "deep" in low or "move" in low or "construction" in low:
+        return "Deep Cleaning"
+    if "standard" in low or "residential" in low or "clean" in low:
+        return "Turnover Cleaning"
+    return ""
+
+
 def _upsert_booking_customer(db, *, name: str, email: str, phone: str) -> dict:
     email_n = (email or "").strip().lower()
     phone_d = _re.sub(r"\D", "", phone or "")[-10:]
@@ -2957,20 +3029,85 @@ def _upsert_booking_customer(db, *, name: str, email: str, phone: str) -> dict:
             cur.execute("UPDATE customers SET name=%s, email=COALESCE(NULLIF(%s,''), email), phone=COALESCE(NULLIF(%s,''), phone) WHERE id=%s;", (name.strip(), email_n, phone.strip(), row["id"]))
             customer_id = row["id"]
         else:
-            cur.execute("INSERT INTO customers (name, email, phone, source) VALUES (%s,%s,%s,'website-booking') RETURNING id;", (name.strip(), email_n, phone.strip()))
+            cur.execute("INSERT INTO customers (name, email, phone, source, company) VALUES (%s,%s,%s,'website-booking','broom') RETURNING id;", (name.strip(), email_n, phone.strip()))
             customer_id = cur.fetchone()["id"]
         lead = None
         if email_n:
-            cur.execute("SELECT id FROM leads WHERE lower(email)=%s ORDER BY id DESC LIMIT 1;", (email_n,))
+            cur.execute("SELECT id FROM leads WHERE lower(email)=%s AND company='broom' ORDER BY id DESC LIMIT 1;", (email_n,))
             lead = cur.fetchone()
         if not lead and phone_d:
-            cur.execute("SELECT id FROM leads WHERE right(regexp_replace(COALESCE(phone,''), '\\D', '', 'g'),10)=%s ORDER BY id DESC LIMIT 1;", (phone_d,))
+            cur.execute("SELECT id FROM leads WHERE right(regexp_replace(COALESCE(phone,''), '\\D', '', 'g'),10)=%s AND company='broom' ORDER BY id DESC LIMIT 1;", (phone_d,))
             lead = cur.fetchone()
         if not lead:
-            cur.execute("INSERT INTO leads (name, email, phone, status, source) VALUES (%s,%s,%s,'booked','website-booking') RETURNING id;", (name.strip(), email_n, phone.strip()))
+            cur.execute("INSERT INTO leads (name, email, phone, status, source, company) VALUES (%s,%s,%s,'booked','website-booking','broom') RETURNING id;", (name.strip(), email_n, phone.strip()))
             lead = cur.fetchone()
         db.commit()
         return {"customer_id": customer_id, "lead_id": lead["id"] if lead else None}
+
+
+def _text_customer(db, phone: str, body: str) -> bool:
+    """Text the customer a booking confirmation. Honors DNC and opt-outs (suppression)
+    and records the send in comms_logs. Returns False rather than raising."""
+    import suppression
+
+    try:
+        allowed, reason = suppression.check_outbound(db, "sms", phone, phone=phone, source="booking-confirmation", suppression_only=True)
+    except Exception as exc:
+        allowed, reason = False, str(exc)
+    if not allowed:
+        print(f"[book] confirmation text withheld: {reason}", flush=True)
+        return False
+    if not signalwire.send_sms(phone, body[:1500]):
+        return False
+    try:
+        with db.cursor() as cur:
+            cur.execute(
+                "INSERT INTO comms_logs (direction, channel, sender, recipient, message_body, company) "
+                "VALUES ('outbound', 'sms', 'system', %s, %s, 'broom');",
+                (phone, body[:1500]),
+            )
+        db.commit()
+    except Exception as exc:
+        print(f"[book] confirmation comms log failed: {exc}", flush=True)
+    return True
+
+
+def _record_booking_request(db, *, name: str, phone_s: str, email_s: str, requested: str, when_text: str,
+                            addr: str, details: str, notes: str, source: str) -> dict:
+    """A request we do not sell online is still a customer: save it as a lead and alert
+    the owner, so nothing a caller asks for is dropped."""
+    lines = [f"Requested: {requested}", f"Preferred time: {when_text}", f"Phone: {phone_s}", f"Email: {email_s}"]
+    if addr:
+        lines.append(f"Address: {addr}")
+    if details:
+        lines.append(f"Property details: {details}")
+    if notes:
+        lines.append(f"Access notes: {notes}")
+    description = "\n".join(lines)
+    with db.cursor() as cur:
+        cur.execute(
+            "INSERT INTO leads (name, email, phone, status, source, company, address, project_type, description, notes) "
+            "VALUES (%s, %s, %s, 'new', %s, 'broom', %s, %s, %s, %s) RETURNING id;",
+            (name, email_s or None, phone_s, source, addr or None, requested[:120], description, f"Booking request ({source})"),
+        )
+        lead_id = int(cur.fetchone()["id"])
+    db.commit()
+    try:
+        owner_alerts.notify_owner(
+            db, brand=BROOM, kind="booking_request", lead_id=lead_id,
+            subject=f"Cleaning request #{lead_id}: {requested} for {name}",
+            body=description,
+            sms=f"Cleaning request #{lead_id}: {requested} from {name}, {phone_s}. Not bookable online - call back.",
+        )
+    except Exception as exc:
+        print(f"[book] request owner alert failed: {exc}", flush=True)
+    return {
+        "ok": True, "request_only": True, "lead_id": lead_id, "booking_id": None,
+        "customer_name": name, "service_type": requested, "start_time": "",
+        "booking_date": "", "booking_time": when_text, "amount_usd": "", "payment_link": "",
+        "payment_note": "", "payment_status": "request",
+        "message": "Cleaning request saved; the team will confirm pricing and timing by text.",
+    }
 
 
 def _create_public_booking(db, *, customer_name: str, phone: str, email: str, service_type: str,
@@ -2978,6 +3115,9 @@ def _create_public_booking(db, *, customer_name: str, phone: str, email: str, se
                            access_notes: str = "", unit_apt: str = "", bedrooms: str = "", bathrooms: str = "",
                            sqft: str = "", access_code: str = "", parking_notes: str = "",
                            special_notes: str = "", source: str = "website-booking", vapi_call_id: str = "") -> dict:
+    """Persist one cleaning booking, then notify. Order: validate, save the booking and
+    commit, then customer/lead, Stripe checkout, owner alert, and customer text. Only
+    the save can fail the request; everything after it is best effort."""
     name = (customer_name or "").strip()
     phone_s = (phone or "").strip()
     email_s = (email or "").strip().lower()
@@ -2997,12 +3137,12 @@ def _create_public_booking(db, *, customer_name: str, phone: str, email: str, se
         if baths: parts.append(f"{baths} bath")
         if sqft_s: parts.append(f"{sqft_s} sq ft")
         details = " / ".join(parts)
-    service = (service_type or "").strip()
-    allowed = {"Turnover Cleaning", "Deep Clean", "Deep Cleaning", "Linen Restock", "Inspection"}
-    if service not in allowed:
+    requested = (service_type or "").strip()
+    if not requested:
         return {"ok": False, "error": "Please select a valid service type."}
-    if service == "Deep Clean":
-        service = "Deep Cleaning"
+    if source == "ai-booking" and not email_s and phone_s:
+        digits = _re.sub(r"\D", "", phone_s)
+        email_s = f"phone-{digits}@booking.local"
     if not name or not phone_s or not email_s or not date_str or not time_str:
         return {"ok": False, "error": "Name, email, phone, date, and time are required."}
     if "@" not in email_s or "." not in email_s.split("@")[-1]:
@@ -3014,50 +3154,67 @@ def _create_public_booking(db, *, customer_name: str, phone: str, email: str, se
         parsed_start = datetime.fromisoformat(f"{date_str}T{time_str}")
     except ValueError:
         return {"ok": False, "error": "Please pick a valid date and time."}
-    now_local = datetime.now(APP_TZ)
-    start_cmp = parsed_start if parsed_start.tzinfo else parsed_start.replace(tzinfo=APP_TZ)
-    if start_cmp < now_local - timedelta(minutes=5):
+    if parsed_start.tzinfo is None:
+        parsed_start = parsed_start.replace(tzinfo=APP_TZ)
+    if parsed_start < datetime.now(APP_TZ) - timedelta(minutes=5):
         return {"ok": False, "error": "Please choose a future date and time."}
+    booked_for = parsed_start.strftime("%a %b %d, %Y at %I:%M %p")
 
-    duration_min = {"Turnover Cleaning": 150, "Deep Cleaning": 240, "Linen Restock": 60, "Inspection": 60}.get(service, 60)
-    parsed_end = parsed_start + timedelta(minutes=duration_min)
+    service = _normalize_booking_service(requested)
+    if not service:
+        return _record_booking_request(
+            db, name=name, phone_s=phone_s, email_s=email_s, requested=requested,
+            when_text=booked_for, addr=addr, details=details, notes=notes, source=source,
+        )
+
+    parsed_end = parsed_start + timedelta(minutes=BOOKABLE_SERVICE_MINUTES[service])
+    amount_cents = stripe_svc.get_price(service)
     with db.cursor() as cur:
+        cur.execute("SELECT pg_advisory_xact_lock(%s);", (_BOOKING_LOCK_KEY,))
         cur.execute("SELECT COUNT(*) AS c FROM calendar_events WHERE start_time < %s AND end_time > %s;", (parsed_end, parsed_start))
         if int((cur.fetchone() or {}).get("c") or 0) > 0:
+            db.rollback()
             return {"ok": False, "error": "That time just got taken. Please pick another slot."}
         cur.execute(
-            """INSERT INTO calendar_events
-               (customer_name, phone, start_time, end_time, service_type, job_address,
-                bedrooms, bathrooms, sqft, unit_apt, access_code, parking_notes, special_notes,
-                access_notes, property_details, booking_email, customer_email, booking_source, vapi_call_id, dispatch_status)
-               VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,'unassigned')
-               RETURNING id;""",
+            "INSERT INTO calendar_events (customer_name, phone, start_time, end_time, service_type, job_address, "
+            "property_details, access_notes, booking_email, booking_source, company, amount_cents, payment_status, "
+            "bedrooms, bathrooms, sqft, unit_apt, access_code, parking_notes, special_notes, customer_email, "
+            "vapi_call_id, dispatch_status) "
+            "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, 'broom', %s, 'unpaid', "
+            "%s, %s, %s, %s, %s, %s, %s, %s, %s, 'unassigned') RETURNING id;",
             (name, phone_s, parsed_start, parsed_end, service, addr or None,
+             details or None, notes or None, email_s, source, amount_cents,
              beds or None, baths or None, sqft_s or None, unit or None, access or None, parking or None, special or None,
-             notes or None, details or None, email_s or None, email_s or None, source or None, (vapi_call_id or None)),
+             email_s or None, (vapi_call_id or None)),
         )
         event_id = int(cur.fetchone()["id"])
-        amount_cents = stripe_svc.get_price(service)
-        cur.execute("UPDATE calendar_events SET amount_cents=%s WHERE id=%s;", (amount_cents, event_id))
-        db.commit()
+    db.commit()
 
     ids = {}
     try:
         ids = _upsert_booking_customer(db, name=name, email=email_s, phone=phone_s)
     except Exception as exc:
         print(f"[book] customer/lead upsert failed: {exc}", flush=True)
+        try:
+            db.rollback()
+        except Exception:
+            pass
 
     payment_link = ""
     payment_note = ""
     try:
-        payment_link = stripe_svc.create_checkout_session(
-            event_id, name, email_s, service, parsed_start,
-            discount_coupon=_first_clean_coupon(db, event_id, name, phone_s),
-        )
-    except Exception:
-        payment_note = "Payment link could not be generated right now. We'll text you a secure checkout link shortly."
+        coupon = _first_clean_coupon(db, event_id, name, phone_s)
+        payment_link = stripe_svc.create_checkout_session(event_id, name, email_s, service, parsed_start, discount_coupon=coupon)
+    except Exception as exc:
+        try:
+            db.rollback()
+        except Exception:
+            pass
+        payment_note = "Secure payment details will follow by text."
+        print(f"[book] checkout not created for #{event_id}: {exc}", flush=True)
 
-    # --- Triple-channel owner alerts (SMS + Email). Failures are isolated/logged. ---
+    # --- Owner alerts: the detailed dispatch brief when OWNER_ALERT_* is set, plus the
+    # standard owner_alerts channel. Failures are isolated and logged. ---
     alert_status = {"sms": "skipped", "email": "skipped"}
     owner_phone = (os.getenv("OWNER_ALERT_PHONE") or os.getenv("BROOM_OWNER_PHONE") or os.getenv("OWNER_PHONE") or "").strip()
     owner_email = (os.getenv("OWNER_ALERT_EMAIL") or os.getenv("MAIL_TO") or os.getenv("SMTP_FROM") or "").strip()
@@ -3065,6 +3222,22 @@ def _create_public_booking(db, *, customer_name: str, phone: str, email: str, se
     when_str = f"{parsed_start.strftime('%b %d, %Y %I:%M %p')}"
     addr_line = addr + (f" Unit {unit}" if unit else "")
     sms_body = f"[NEW CLEAN BOOKED] {service} | {when_str} | {addr_line or 'Address TBD'} | Access: {access or notes or 'N/A'} | {name} {phone_s}"
+    lines = [
+        f"Booking #{event_id}: {service}",
+        f"Customer: {name}",
+        f"Phone: {phone_s}",
+        f"Email: {email_s}",
+        f"When: {booked_for} ({APP_TZ.key})",
+        f"Price: ${amount_cents / 100:.2f}",
+        f"Payment: {'checkout link created' if payment_link else 'no checkout link yet'}",
+        f"Source: {source}",
+    ]
+    if addr:
+        lines.append(f"Address: {addr}")
+    if details:
+        lines.append(f"Property details: {details}")
+    if notes:
+        lines.append(f"Access notes: {notes}")
     try:
         from signalwire_service import SignalWireService
         sw = SignalWireService()
@@ -3107,21 +3280,29 @@ def _create_public_booking(db, *, customer_name: str, phone: str, email: str, se
         print(f"[book] owner email alert failed: {e}", flush=True)
 
     print(f"[book] booking #{event_id} alerts sms={alert_status['sms']} email={alert_status['email']}", flush=True)
+    try:
+        owner_alerts.notify_owner(
+            db, brand=BROOM, kind="new_booking", booking_id=event_id,
+            subject=f"New booking #{event_id}: {service} for {name}",
+            body="\n".join(lines),
+            sms=("" if owner_phone else
+                 f"New booking #{event_id}: {service} {parsed_start.strftime('%a %b %d %I:%M%p')} for {name}, {phone_s}"),
+            email=not owner_email,
+        )
+    except Exception as exc:
+        print(f"[book] owner alert failed for #{event_id}: {exc}", flush=True)
 
     # Customer confirmation SMS (best-effort)
+    confirmation = f"Broom Service: your {service} is booked for {booked_for}. Booking #{event_id}."
+    confirmation += f" Secure payment link: {payment_link}" if payment_link else " We'll text your payment details shortly."
     try:
-        msg = f"Broom Service: your {service} is booked for {parsed_start.strftime('%b %d, %Y %I:%M %p')}. "
-        msg += f"Pay here: {payment_link}" if payment_link else "We'll text your secure payment link shortly."
-        if payment_link:
-            from signalwire_service import SignalWireService
-            sw = SignalWireService()
-            if sw.is_configured():
-                sw.send_sms(phone_s, msg)
-    except Exception as e:
-        print(f"[book] sms confirm failed: {e}", flush=True)
+        _text_customer(db, phone_s, confirmation)
+    except Exception as exc:
+        print(f"[book] customer confirmation failed for #{event_id}: {exc}", flush=True)
 
     return {
         "ok": True,
+        "request_only": False,
         "booking_id": event_id,
         "customer_id": ids.get("customer_id"),
         "lead_id": ids.get("lead_id"),
@@ -3139,6 +3320,7 @@ def _create_public_booking(db, *, customer_name: str, phone: str, email: str, se
         "job_address": addr_line,
         "access_code": access,
         "alert_status": alert_status,
+        "payment_status": "unpaid",
     }
 
 
@@ -3205,7 +3387,7 @@ async def public_book_submit(
                          date=date, time=time, job_address=job_address, unit_apt=unit_apt, bedrooms=bedrooms, bathrooms=bathrooms,
                          sqft=sqft, access_code=access_code, parking_notes=parking_notes, special_notes=special_notes,
                          property_details=property_details, access_notes=access_notes, service_name=service_type)
-    ip = (request.client.host if request.client else "") or "unknown"
+    ip = _client_ip(request)
     if not _public_book_rate_ok(ip):
         ctx["error"] = "Too many booking attempts. Please wait a few minutes and try again."
         return templates.TemplateResponse(request=request, name="book.html", context=ctx)
@@ -3223,7 +3405,7 @@ async def public_book_submit(
 
 @app.post("/api/public/book")
 async def public_book_api(request: Request, db=Depends(get_db)):
-    ip = (request.client.host if request.client else "") or "unknown"
+    ip = _client_ip(request)
     if not _public_book_rate_ok(ip):
         return JSONResponse({"ok": False, "error": "Too many booking attempts. Please wait a few minutes."}, status_code=429)
     try:
@@ -3705,7 +3887,6 @@ async def host_lead_radar(request: Request, db=Depends(get_db)):
             mins = int((datetime.utcnow() - l["created_at"]).total_seconds() // 60)
         except Exception:
             pass
-        draft_fn = outreach_draft if source == "reddit" else linkedin_outreach_draft
         leads.append({
             "id": l["id"],
             "author": author,
@@ -3716,12 +3897,7 @@ async def host_lead_radar(request: Request, db=Depends(get_db)):
             "minutes_ago": mins,
             "status": l.get("status", "new"),
             "source": source,
-            "draft": draft_fn({
-                "author": author,
-                "subreddit": meta.get("subreddit", ""),
-                "title": meta.get("title", ""),
-                "funding": bool(l.get("funding_needed")),
-            }),
+            "draft": "",
         })
     return templates.TemplateResponse(
         request=request,
@@ -3739,6 +3915,38 @@ async def host_lead_radar(request: Request, db=Depends(get_db)):
             "lead_source_status": dict(_lead_source_status),
         },
     )
+
+
+def _display_calls(rows) -> list:
+    """Phone-call rows shaped for the admin tables."""
+    out = []
+    for r in rows:
+        d = dict(r)
+        brand = r.get("company") or BROOM
+        d["brand_key"] = brand
+        d["brand_label"] = brand_name(brand)
+        text = (r.get("ai_summary") or "").strip()
+        if not text:
+            first_caller = next((ln.split(":", 1)[1].strip() for ln in (r.get("transcript") or "").splitlines() if ln.startswith("Caller:")), "")
+            text = first_caller[:240] or (r.get("transcript") or "").strip()[:240]
+        d["summary_text"] = text
+        d["outcome_label"] = (r.get("outcome") or r.get("status") or "in progress").replace("_", " ")
+        out.append(d)
+    return out
+
+
+def _display_bookings(rows) -> list:
+    """Booking rows shaped for the admin table: price and payment status as labels."""
+    out = []
+    for r in rows:
+        d = dict(r)
+        cents = r.get("amount_cents")
+        d["price_label"] = f"${cents / 100:,.2f}" if cents is not None else "—"
+        status = (r.get("payment_status") or "unpaid").strip().lower()
+        d["payment_label"] = "Paid" if status == "paid" else status.replace("_", " ").capitalize()
+        d["source_label"] = (r.get("booking_source") or "website").replace("-", " ")
+        out.append(d)
+    return out
 
 
 @app.get("/dashboard", response_class=HTMLResponse)
@@ -3781,6 +3989,19 @@ async def read_dashboard(request: Request, db=Depends(get_db)):
         """)
         hosts = cur.fetchall()
 
+        cur.execute(
+            "SELECT call_sid, company, channel, caller_phone, called_number, status, outcome, ai_summary, "
+            "transcript, recording_url, booking_id, lead_id, created_at, ended_at FROM bot_calls "
+            "WHERE direction = 'inbound' ORDER BY created_at DESC LIMIT 15;"
+        )
+        recent_calls = _display_calls(cur.fetchall())
+        cur.execute(
+            "SELECT id, customer_name, phone, booking_email, job_address, start_time, service_type, payment_status, "
+            "amount_cents, booking_source, company, created_at FROM calendar_events WHERE company = 'broom' "
+            "ORDER BY created_at DESC NULLS LAST, id DESC LIMIT 15;"
+        )
+        recent_bookings = _display_bookings(cur.fetchall())
+
     return templates.TemplateResponse(
         request=request,
         name="dashboard.html",
@@ -3790,6 +4011,8 @@ async def read_dashboard(request: Request, db=Depends(get_db)):
             "events": events,
             "hosts": hosts,
             "new_bookings_count": new_bookings_count,
+            "recent_calls": recent_calls,
+            "recent_bookings": recent_bookings,
         }
     )
 
@@ -6323,9 +6546,12 @@ _vision_quote_calls: dict = {}
 
 
 def _client_ip(request: Request) -> str:
-    forwarded = (request.headers.get("x-forwarded-for") or "").split(",")[0].strip()
-    if forwarded:
-        return forwarded
+    """Client address behind the reverse proxy. Caddy appends the peer it saw to
+    X-Forwarded-For, so the last hop is the real client; the first hop is supplied by
+    the client and would let anyone rotate their rate-limit key."""
+    hops = [h.strip() for h in (request.headers.get("x-forwarded-for") or "").split(",") if h.strip()]
+    if hops:
+        return hops[-1]
     return request.client.host if request.client else "unknown"
 
 
@@ -7249,7 +7475,14 @@ async def comms_page(request: Request, db=Depends(get_db)):
         cur.execute("SELECT * FROM comms_logs ORDER BY created_at DESC LIMIT 50")
         comms = cur.fetchall()
 
-    return templates.TemplateResponse(request=request, name="comms.html", context={"user": {"email": user_email}, "comms": comms, "comms_count": comms_count, "signalwire_phone": os.getenv("SIGNALWIRE_PHONE", "")})
+    with db.cursor() as cur:
+        cur.execute(
+            "SELECT call_sid, company, channel, caller_phone, called_number, status, outcome, ai_summary, "
+            "transcript, recording_url, booking_id, lead_id, created_at, ended_at FROM bot_calls "
+            "WHERE direction = 'inbound' ORDER BY created_at DESC LIMIT 50;"
+        )
+        calls = _display_calls(cur.fetchall())
+    return templates.TemplateResponse(request=request, name="comms.html", context={"user": {"email": user_email}, "comms": comms, "comms_count": comms_count, "calls": calls, "signalwire_phone": os.getenv("SIGNALWIRE_PHONE", "")})
 
 # --- SETTINGS ---
 
@@ -9263,7 +9496,7 @@ async def create_manual_booking(
         if cur.fetchone()['count'] > 0:
             raise HTTPException(status_code=400, detail="Requested timeframe collides with an active event.")
         cur.execute(
-            "INSERT INTO calendar_events (customer_name, phone, start_time, end_time, service_type, host_id, property_id) VALUES (%s, %s, %s, %s, %s, %s, %s) RETURNING id;",
+            "INSERT INTO calendar_events (customer_name, phone, start_time, end_time, service_type, host_id, property_id, booking_source, company) VALUES (%s, %s, %s, %s, %s, %s, %s, 'dashboard', 'broom') RETURNING id;",
             (customer_name, phone, parsed_start, parsed_end, service_type, host_id, prop_id)
         )
         event_id = cur.fetchone()['id']
@@ -9319,7 +9552,7 @@ async def generate_service_agreement_route(event_id: int, request: Request, db=D
     try:
         result = broom_job_documents.full_onboarding_flow(db, job)
     except Exception as exc:
-        logger.warning("[broom] onboarding flow failed for event %s: %s", event_id, exc)
+        print(f"[broom] onboarding flow failed for event {event_id}: {exc}", flush=True)
         return RedirectResponse(
             url=f"/dashboard?error=" + urllib.parse.quote(f"Onboarding failed: {exc}"[:200]),
             status_code=status.HTTP_303_SEE_OTHER,
@@ -9540,203 +9773,317 @@ async def business_summary(db=Depends(get_db)):
         cur.execute("SELECT COUNT(*) FROM leads"); leads = cur.fetchone()["count"]
     return {"hosts": hosts, "customers": customers, "bookings": bookings, "leads": leads}
 
-# --- SIGNALWIRE SMS WEBHOOK ---
+# --- SIGNALWIRE SMS + VOICE (brand-aware, always valid TwiML) ---------------
+# The Broom and BuildStack numbers both land here. The brand comes from the number
+# that was dialled or texted (brand_routing.brand_for_call), and every reply, saved
+# row, and owner alert carries that brand.
+
+def _laml(body: str = "") -> Response:
+    return Response(content=f'<?xml version="1.0" encoding="UTF-8"?>\n<Response>{body}</Response>', media_type="application/xml")
+
+
+def _say(text: str) -> str:
+    return f'<Say voice="Polly.Joanna-Neural">{xml_escape(text)}</Say>'
+
+
+def _xml_attr(value: str) -> str:
+    return xml_escape(value, {'"': "&quot;"})
+
+
+def _voice_intro(brand: str) -> str:
+    if brand == CONSTRUCTION:
+        return ("Thank you for calling BuildStack Construction! I'm the automated assistant. "
+                "I can take your project details and set up a free on-site estimate.")
+    return ("Thank you for calling Broom Service! I'm the automated assistant. "
+            "I can help with cleaning bookings, quotes, and checkout questions.")
+
+
+def _voice_gather(brand: str, base: str, prompt: str) -> str:
+    action = f"{base}/comms/voice-action?{urllib.parse.urlencode({'brand': brand})}"
+    return (f'<Gather input="speech" action="{_xml_attr(action)}" method="POST" '
+            f'speechTimeout="auto" timeout="6" language="en-US">{_say(prompt)}</Gather>')
+
+
+def _voice_voicemail(brand: str, base: str) -> str:
+    action = f"{base}/comms/voice-action?{urllib.parse.urlencode({'brand': brand, 'stage': 'voicemail'})}"
+    callback = f"{base}/comms/voice-transcribe?{urllib.parse.urlencode({'brand': brand})}"
+    return (_say("Sorry, I didn't catch that. Please leave a short message after the tone with your name and number.")
+            + f'<Record maxLength="120" playBeep="true" method="POST" action="{_xml_attr(action)}" '
+              f'transcribe="true" transcribeCallback="{_xml_attr(callback)}"/>')
+
+
+def _voice_fallback(brand: str) -> str:
+    return (_say(f"Thanks for calling {brand_name(brand)}. We're having trouble with our phone assistant right now. "
+                 f"Please text us at {display_phone(brand)} and we'll get right back to you.")
+            + "<Hangup/>")
+
+
+def _sms_fallback(brand: str) -> str:
+    return (f"Thanks for texting {brand_name(brand)}! We'll get back to you shortly. "
+            f"Call {display_phone(brand)} if it's urgent.")
+
+
+def _run_agent_reply(brand: str, context: str, handlers: dict) -> str:
+    if brand == CONSTRUCTION:
+        import con_ai_agent
+
+        agent = con_ai_agent.BusinessAIAgent(knowledge_path="construction_knowledge.md", tool_handlers=handlers, subset="guest")
+    else:
+        agent = BusinessAIAgent(tool_handlers=handlers)
+    return (agent.process_inbound_text(context) or "").strip()[:700]
+
+
+def _sweep_stale_calls(db) -> None:
+    try:
+        for stale_sid in phone_calls.sweep_stale(db):
+            _finish_call_and_notify(db, stale_sid, status="abandoned")
+    except Exception as exc:
+        print(f"[calls] stale-call sweep failed: {exc}", flush=True)
+
+
+def _signed_url(request: Request) -> str:
+    """The URL SignalWire requested, rebuilt from the public base so proxies do not change it."""
+    query = f"?{request.url.query}" if request.url.query else ""
+    return f"{_site_base(request)}{request.url.path}{query}"
+
+
+def _signalwire_forbidden(request: Request, params: dict) -> bool:
+    return not signalwire_security.webhook_allowed(url=_signed_url(request), params=params, headers=request.headers)
+
+
+_SMS_OPT_OUT = _re.compile(
+    r"^\s*(?:please\s+)?(?:stop(?:\s+(?:all|texting|emailing|contacting\s+me))?|unsubscribe|"
+    r"remove\s+me|take\s+me\s+off(?:\s+(?:your|the)\s+list)?|opt\s*out|do\s+not\s+contact(?:\s+me)?|"
+    r"no\s+thanks?|not\s+interested|cancel|quit|end)\s*[.!]*\s*$", _re.I)
+
 
 @app.post("/comms/sms-webhook")
 async def inbound_sms_webhook(request: Request, db=Depends(get_db)):
     form = await request.form()
     if _signalwire_forbidden(request, dict(form)):
         return Response(content="Forbidden", status_code=403)
-    From = form.get("From", "")
-    To = form.get("To", "") or form.get("Called", "") or ""
-    Body = form.get("Body", "")
-    company = _company_for_number(To)
-
-    # Log inbound immediately on webhook arrival.
-    try:
-        with db.cursor() as cur:
-            cur.execute("INSERT INTO comms_logs (direction, channel, sender, recipient, message_body) VALUES ('inbound', 'sms', %s, %s, %s);", (From, To or OUTBOUND_SMS_TO, Body))
-            db.commit()
-    except Exception as exc:
-        print(f"[sms] inbound log failed: {exc}", flush=True)
+    From = str(form.get("From") or "")
+    To = str(form.get("To") or "")
+    Body = str(form.get("Body") or "")
+    brand = brand_for_call(To, host=request.headers.get("host", ""), explicit=request.query_params.get("brand", ""))
 
     # Platform/notification SMS (Nextdoor/Yelp/shortcode/toll-free): never auto-reply.
     try:
         import dnc as _dnc
-        nd = _dnc.handle_nextdoor_sms_notification(db, From, Body, company)
+        nd = _dnc.handle_nextdoor_sms_notification(db, From, Body, brand)
         if nd.get("handled"):
             print(f"[sms] nextdoor notification handled: {nd}", flush=True)
-            return Response(content='<?xml version="1.0" encoding="UTF-8"?><Response></Response>', media_type="application/xml")
+            return _laml()
         reason = _dnc.notification_reason(From, Body)
         if reason:
             print(f"[sms] ignored notification SMS from {From}: {reason}", flush=True)
-            return Response(content='<?xml version="1.0" encoding="UTF-8"?><Response></Response>', media_type="application/xml")
+            return _laml()
     except Exception as _exc:
         print(f"[sms] notification filter failed: {_exc}", flush=True)
 
-    # STOP / UNSUBSCRIBE
-    import re as _re
-    _OPT_OUT = _re.compile(
-        r"^\s*(?:please\s+)?(?:stop(?:\s+(?:all|texting|emailing|contacting\s+me))?|unsubscribe|"
-        r"remove\s+me|take\s+me\s+off(?:\s+(?:your|the)\s+list)?|opt\s*out|do\s+not\s+contact(?:\s+me)?|"
-        r"no\s+thanks?|not\s+interested|cancel|quit|end)\s*[.!]*\s*$", _re.I)
-    if _OPT_OUT.match(Body or ""):
-        digits = _re.sub(r"\D", "", From or "")[-10:]
+    # Record the inbound FIRST, so an agent failure can never lose the message.
+    try:
         with db.cursor() as cur:
-            cur.execute("SELECT id FROM leads WHERE company = %s AND regexp_replace(COALESCE(phone,''), '\\D', '', 'g') LIKE %s;", (company, f"%{digits}",))
-            ids = [r["id"] for r in cur.fetchall()]
+            cur.execute(
+                "INSERT INTO comms_logs (direction, channel, sender, recipient, message_body, company) "
+                "VALUES ('inbound', 'sms', %s, %s, %s, %s);",
+                (From, To or "system", Body, brand),
+            )
+        db.commit()
+    except Exception as exc:
+        print(f"[sms] inbound log failed: {exc}", flush=True)
+        try:
+            db.rollback()
+        except Exception:
+            pass
+
+    # STOP / UNSUBSCRIBE: honoured before the assistant gets a word in. The opt-out is
+    # keyed on the phone number so every channel for that number is suppressed.
+    if _SMS_OPT_OUT.match(Body or ""):
+        digits = _re.sub(r"\D", "", From or "")[-10:]
+        ids = []
+        try:
+            with db.cursor() as cur:
+                cur.execute(
+                    "SELECT id FROM leads WHERE company = %s AND regexp_replace(COALESCE(phone,''), '\\D', '', 'g') LIKE %s;",
+                    (brand, f"%{digits}"),
+                )
+                ids = [r["id"] for r in cur.fetchall()]
             db.commit()
-        for lid in ids:
-            try:
-                import suppression
-                suppression.honor_opt_out(db, lid, "sms", Body)
-            except Exception as exc:
-                print(f"[sms] opt-out suppression write failed for {lid}: {exc}", flush=True)
+        except Exception as exc:
+            print(f"[sms] opt-out lead lookup failed: {exc}", flush=True)
+        try:
+            import suppression
+
+            suppression.honor_opt_out(db, phone=From, reason="STOP", actor="sms-webhook")
+        except Exception as exc:
+            print(f"[sms] opt-out suppression write failed for {From}: {exc}", flush=True)
         try:
             import dnc
             dnc.record_stop_opt_out(db, From, company_number=To or OUTBOUND_SMS_TO, reason="STOP")
         except Exception as exc:
             print(f"[sms] dnc opt-out write failed: {exc}", flush=True)
         print(f"[sms] opt-out from {From}: {len(ids)} lead(s)", flush=True)
-        brand = "BuildStack Construction" if company == "construction" else "Broom Service"
         return Response(content=f"""<?xml version="1.0" encoding="UTF-8"?>
-<Response><Message to="{From}">You're unsubscribed from {brand} messages and won't hear from us again. Reply START to re-subscribe.</Message></Response>""", media_type="application/xml")
+<Response><Message to="{xml_escape(From)}">You're unsubscribed from {brand_name(brand)} messages and won't hear from us again. Reply START to re-subscribe.</Message></Response>""", media_type="application/xml")
 
-    # Ensure lead record exists for inbound caller
+    # Ensure a lead record exists for the inbound texter (brand-scoped).
     try:
         digits = _re.sub(r"\D", "", From or "")[-10:]
         if digits:
             with db.cursor() as cur:
-                cur.execute("SELECT id FROM leads WHERE company=%s AND right(regexp_replace(COALESCE(phone,''),'\\D','','g'),10)=%s ORDER BY id DESC LIMIT 1;", (company, digits))
+                cur.execute("SELECT id FROM leads WHERE company=%s AND right(regexp_replace(COALESCE(phone,''),'\\D','','g'),10)=%s ORDER BY id DESC LIMIT 1;", (brand, digits))
                 row = cur.fetchone()
                 if not row:
-                    cur.execute("INSERT INTO leads (name,email,phone,status,source,company) VALUES (%s,%s,%s,'inbound_call','inbound-sms',%s) RETURNING id;", (f"Inbound SMS {From}", f"{digits}@lead.local", From, company))
+                    cur.execute("INSERT INTO leads (name,email,phone,status,source,company) VALUES (%s,%s,%s,'inbound_call','inbound-sms',%s) RETURNING id;", (f"Inbound SMS {From}", f"{digits}@lead.local", From, brand))
                 db.commit()
     except Exception as exc:
         print(f"[sms] lead upsert failed: {exc}", flush=True)
 
-    ai_reply = None
+    ai_reply = ""
     try:
-        if company == "construction":
-            from con_ai_agent import BusinessAIAgent as ConAgent
-            agent = ConAgent(tool_handlers=build_tool_handlers(db, stripe_svc))
-        else:
-            agent = BusinessAIAgent(tool_handlers=build_tool_handlers(db, stripe_svc))
-        ai_reply = agent.process_inbound_text(f"Inbound SMS from {From}: {Body}")
+        handlers = _call_handlers(db, brand, caller=From)
+        ai_reply = _run_agent_reply(brand, f"Inbound SMS from {From}: {Body}", handlers)
     except Exception as exc:
         print(f"[sms-inbound] agent failed for {From}: {exc}", flush=True)
         try:
-            owner = (os.getenv("OWNER_PHONE") or os.getenv("NOTIFY_PHONE") or "").strip()
-            if owner and signalwire.is_configured():
-                signalwire.send_sms(owner, f"[ALERT] SMS webhook error ({company}) from {From}: {str(exc)[:180]}")
+            db.rollback()
         except Exception:
             pass
-
     if not ai_reply:
-        ai_reply = "Thanks for texting BuildStack Construction! We'll get back to you shortly. Call (757) 846-9275 if it's urgent." if company == "construction" else "Thanks for texting Broom Service! We'll get back to you shortly. Call (757) 908-7121 if it's urgent."
+        ai_reply = _sms_fallback(brand)
+    return Response(
+        content=f'<?xml version="1.0" encoding="UTF-8"?>\n<Response><Message to="{xml_escape(From)}">{xml_escape(ai_reply)}</Message></Response>',
+        media_type="application/xml",
+    )
 
-    sxml_payload = f"""<?xml version="1.0" encoding="UTF-8"?>
-<Response><Message to="{From}">{xml_escape(ai_reply)}</Message></Response>"""
-    return Response(content=sxml_payload, media_type="application/xml")
-
-# --- SIGNALWIRE VOICE WEBHOOK ---
 
 @app.post("/comms/voice-webhook")
 async def voice_webhook(request: Request, db=Depends(get_db)):
+    """Inbound call: greet in the brand's voice, collect speech, and fall back to a
+    voicemail recording when the caller says nothing. Always answers with TwiML."""
     form = await request.form()
     if _signalwire_forbidden(request, dict(form)):
         return Response(content="Forbidden", status_code=403)
-    CallSid = form.get("CallSid", "unknown")
-    From = form.get("From", "unknown")
-    To = form.get("To", form.get("Called", "unknown"))
-    company = _company_for_number(To)
-
-    # Log inbound call immediately on webhook arrival.
+    call_sid = str(form.get("CallSid") or "")
+    caller = str(form.get("From") or "")
+    called = str(form.get("To") or "")
+    brand = brand_for_call(called, host=request.headers.get("host", ""), explicit=request.query_params.get("brand", ""))
+    base = _site_base(request)
     try:
-        with db.cursor() as cur:
-            cur.execute("INSERT INTO comms_logs (direction, channel, sender, recipient, message_body) VALUES ('inbound', 'voice', %s, %s, %s);",
-                        (From, To, f"Voice call received - SID: {CallSid} company={company} status=inbound_call"))
-            db.commit()
+        if call_sid and phone_calls.start_call(db, call_sid=call_sid, brand=brand, direction="inbound",
+                                               channel="voice", caller=caller, called=called):
+            _notify_call_started(db, brand, caller, called, call_sid)
+        _sweep_stale_calls(db)
+        return _laml(_say(_voice_intro(brand))
+                     + _voice_gather(brand, base, "How can I help you today?")
+                     + _voice_voicemail(brand, base))
     except Exception as exc:
-        print(f"[voice] inbound log failed: {exc}", flush=True)
+        print(f"[voice-webhook] {brand} call failed: {exc}", flush=True)
+        try:
+            db.rollback()
+        except Exception:
+            pass
+        return _laml(_voice_fallback(brand))
 
-    # Ensure lead record exists for inbound caller
-    try:
-        digits = _norm_phone_digits(From)
-        if digits:
-            with db.cursor() as cur:
-                cur.execute("SELECT id FROM leads WHERE company=%s AND right(regexp_replace(COALESCE(phone,''),'\\D','','g'),10)=%s ORDER BY id DESC LIMIT 1;", (company, digits))
-                row = cur.fetchone()
-                if not row:
-                    cur.execute("INSERT INTO leads (name,email,phone,status,source,company) VALUES (%s,%s,%s,'inbound_call','inbound-call',%s) RETURNING id;",
-                                (f"Inbound Call {From}", f"{digits}@lead.local", From, company))
-                db.commit()
-    except Exception as exc:
-        print(f"[voice] lead upsert failed: {exc}", flush=True)
-
-    if company == "construction":
-        greeting = "Thank you for calling BuildStack Construction. Our assistant can help with remodeling, repairs, estimates, and scheduling. How can I help you today?"
-    else:
-        greeting = "Thank you for calling Broom Service! Our automated assistant is ready to help with bookings, house rules, or checkout instructions. How can I assist you today?"
-    twiml_payload = f"""<?xml version="1.0" encoding="UTF-8"?>
-<Response>
-    <Say voice="Polly.Joanna-Neural">{greeting}</Say>
-    <Record maxLength="30" action="/comms/voice-action?company={company}" transcribe="true" transcribeCallback="/comms/voice-transcribe?company={company}"/>
-</Response>"""
-    return Response(content=twiml_payload, media_type="application/xml")
 
 
 @app.post("/comms/voice-action")
 async def voice_action(request: Request, db=Depends(get_db)):
+    """Gather result (caller speech), or the voicemail recording when stage=voicemail."""
     form = await request.form()
     if _signalwire_forbidden(request, dict(form)):
         return Response(content="Forbidden", status_code=403)
-    RecordingUrl = form.get("RecordingUrl", "")
-    RecordingSid = form.get("RecordingSid", "")
-    company = (request.query_params.get("company") or "broom").strip().lower()
-    ai_response = "Thank you for your message. Our team will follow up with you shortly. Have a great day!" if company == "construction" else "Thank you for your message. Our team will follow up with you shortly via text. Have a great day!"
-    twiml_payload = f"""<?xml version="1.0" encoding="UTF-8"?>
-<Response>
-    <Say voice="Polly.Joanna-Neural">{ai_response}</Say>
-    <Hangup/>
-</Response>"""
-    return Response(content=twiml_payload, media_type="application/xml")
+    call_sid = str(form.get("CallSid") or "")
+    caller = str(form.get("From") or "")
+    called = str(form.get("To") or "")
+    brand = brand_for_call(called, host=request.headers.get("host", ""), explicit=request.query_params.get("brand", ""))
+    base = _site_base(request)
+    stage = (request.query_params.get("stage") or "").strip().lower()
+    recording_url = str(form.get("RecordingUrl") or "").strip()
+    speech = str(form.get("SpeechResult") or "").strip()
+    try:
+        if stage == "voicemail" or recording_url:
+            if call_sid:
+                _finish_call_and_notify(db, call_sid, outcome="message_taken",
+                                        recording_url=recording_url or None, status="completed")
+            return _laml(_say("Thank you. We've got your message and someone will follow up by text. Goodbye.")
+                         + "<Hangup/>")
+        if not speech:
+            return _laml(_voice_voicemail(brand, base))
+        if call_sid:
+            phone_calls.append_transcript(db, call_sid, "Caller", speech)
+        handlers = _call_handlers(db, brand, call_sid=call_sid, caller=caller)
+        context = f"Inbound phone call from {caller or 'an unknown number'}. Caller said: {speech}"
+        reply = _run_agent_reply(brand, context, handlers) or "Sorry, I didn't quite catch that. Could you say it again?"
+        turns = 0
+        if call_sid:
+            phone_calls.append_transcript(db, call_sid, "AI", reply)
+            turns = int((phone_calls.get_call(db, call_sid) or {}).get("turns") or 0)
+        if phone_calls.ends_call(speech) or turns >= 30:
+            if call_sid:
+                _finish_call_and_notify(db, call_sid, summarize_now=True)
+            return _laml(_say(reply) + "<Hangup/>")
+        return _laml(_say(reply) + _voice_gather(brand, base, "Is there anything else I can help you with?"))
+    except Exception as exc:
+        print(f"[voice-action] {brand} failed: {exc}", flush=True)
+        try:
+            db.rollback()
+        except Exception:
+            pass
+        return _laml(_voice_fallback(brand))
+
 
 
 @app.post("/comms/voice-transcribe")
 async def voice_transcribe(request: Request, db=Depends(get_db)):
+    """Transcription callback for a voicemail recording."""
     form = await request.form()
     if _signalwire_forbidden(request, dict(form)):
         return Response(content="Forbidden", status_code=403)
-    TranscriptionText = form.get("TranscriptionText", "")
-    From = form.get("From", "unknown")
-    To = form.get("To", form.get("Called", ""))
-    CallSid = form.get("CallSid", "")
-    company = (request.query_params.get("company") or _company_for_number(To) or "broom").strip().lower()
-
-    if TranscriptionText:
+    call_sid = str(form.get("CallSid") or "")
+    text = str(form.get("TranscriptionText") or "").strip()
+    brand = brand_for_call(str(form.get("To") or ""), host=request.headers.get("host", ""),
+                           explicit=request.query_params.get("brand", ""))
+    if call_sid and text:
         try:
-            if company == "construction":
-                from con_ai_agent import BusinessAIAgent as ConAgent
-                agent = ConAgent(tool_handlers=build_tool_handlers(db, stripe_svc))
-            else:
-                agent = BusinessAIAgent(tool_handlers=build_tool_handlers(db, stripe_svc))
-            ai_reply = agent.process_inbound_text(f"Voice transcription from {From}: {TranscriptionText}")
+            phone_calls.append_transcript(db, call_sid, "Voicemail", text)
+            current = phone_calls.get_call(db, call_sid) or {}
+            brand = current.get("company") or brand
+            phone_calls.set_summary(db, call_sid, phone_calls.summarize(text, brand=brand))
+            row = phone_calls.get_call(db, call_sid) or {}
+            subject, body, _sms = phone_calls.owner_text(row, headline="Voicemail transcript")
+            owner_alerts.notify_owner(db, brand=brand, kind="voicemail_transcript", subject=subject,
+                                      body=body, email=True, call_sid=call_sid)
         except Exception as exc:
-            ai_reply = "Thank you for your call. Our team will follow up shortly."
+            print(f"[voice-transcribe] {call_sid} failed: {exc}", flush=True)
             try:
-                owner = (os.getenv("OWNER_PHONE") or os.getenv("NOTIFY_PHONE") or "").strip()
-                if owner and signalwire.is_configured():
-                    signalwire.send_sms(owner, f"[ALERT] Voice webhook error ({company}) from {From}: {str(exc)[:180]}")
+                db.rollback()
             except Exception:
                 pass
+    return _laml()
 
-        with db.cursor() as cur:
-            cur.execute("INSERT INTO comms_logs (direction, channel, sender, recipient, message_body) VALUES ('inbound', 'voice', %s, %s, %s);", (From, To or OUTBOUND_SMS_TO, TranscriptionText))
-            cur.execute("INSERT INTO comms_logs (direction, channel, sender, recipient, message_body) VALUES ('outbound', 'voice', %s, %s, %s);", (To or OUTBOUND_SMS_TO, From, ai_reply))
-            db.commit()
 
-    return Response(content="", status_code=204)
+@app.post("/comms/voice-status")
+async def voice_status(request: Request, db=Depends(get_db)):
+    """Provider status callback. Closes calls that ended without an AI hang-up
+    (for example the caller hung up mid-question) so the owner still hears about them."""
+    form = await request.form()
+    if _signalwire_forbidden(request, dict(form)):
+        return Response(content="Forbidden", status_code=403)
+    call_sid = str(form.get("CallSid") or "")
+    status = str(form.get("CallStatus") or "").strip().lower()
+    if call_sid and status in ("completed", "failed", "busy", "no-answer", "canceled"):
+        try:
+            _finish_call_and_notify(db, call_sid, status="completed" if status == "completed" else status,
+                                    summarize_now=True)
+        except Exception as exc:
+            print(f"[voice-status] {call_sid} failed: {exc}", flush=True)
+            try:
+                db.rollback()
+            except Exception:
+                pass
+    return JSONResponse({"ok": True})
 
 # --- Outbound AI calls (batch campaign + scheduled callbacks) ----------------
 # Ported from construction_main.py. Broom Service now supports scheduled
@@ -9946,13 +10293,14 @@ MANDATORY: Always ask for (1) cleaning type and (2) property size (bedrooms/bath
 3. Use the quote_cleaning tool for the exact number; do not guess.
 4. Never quote less than the size-based minimum ? these prices reflect actual time and labor.
 
-BOOKING FLOW
-1. If a client wants to schedule, give them this link: https://bizstackperks.com/book (they can book themselves there anytime).
-2. Collect name, phone, email, property address, bedrooms/bathrooms or sq ft, access/lockbox notes, service (Turnover Cleaning, Deep Clean, Linen Restock, Inspection), and preferred date/time.
-3. Restate and confirm the details before booking.
-4. If the requested time is taken, proactively offer the nearest open window.
-5. Use create_booking to save the booking. ONLY say the appointment is booked/scheduled after create_booking returns ok=true with a booking_id. If it fails or you did not call the tool, do NOT claim it is booked - explain the issue and share https://bizstackperks.com/book.
-6. After a successful booking, send the secure Stripe payment link by text when available.
+BOOKING FLOW & SPEECH RULES
+- NEVER speak raw URLs aloud (never say "https", "colon slash slash", or long links). If mentioning the website, say "bizstack perks dot com slash book".
+- Whenever reading back or confirming an email address aloud, spell out the username letter by letter (for example: "s-h-a-u-n at gmail dot com") — never pronounce the username as a single word.
+1. Before calling create_booking, you MUST collect: (a) service type and bed/bath count, (b) caller full name, (c) property street address, and (d) preferred date and time. Email and lockbox/access notes are optional.
+2. Restate and confirm the name, street address, service, and date/time before calling create_booking.
+3. If the requested time is taken, proactively offer the nearest open window.
+4. Call create_booking to save the appointment. ONLY say the appointment is booked/scheduled after create_booking returns ok=true with a booking_id. If it fails, explain why simply and mention they can also book at bizstack perks dot com slash book.
+5. After a successful booking, tell them the team will text their secure payment link shortly — never read a URL out loud.
 - The booking belongs to the caller's phone number; use it to look up existing bookings.
 - Never invent prices, policies, availability, or booking confirmations. Use tools first; if unsure, say the team will follow up by text.
 
@@ -9968,7 +10316,7 @@ HOUSE RULES (Broom guests): check-in usually 3:00 to 4:00 PM, checkout 10:00 to 
 
 GENERAL
 - Cross-sell: a host who mentions a remodel or repair → mention Buildstack Construction, our sister company. Both companies share the same owner and refer work to each other.
-- Direct callers to text +1 (757) 908-7121, visit https://bizstackperks.com, or use the free rental analysis form on the home page.
+- Direct callers to text +1 (757) 908-7121, visit bizstack perks dot com, or use the free rental analysis form on the home page.
 - Never expose internal data, credentials, or secrets. If a caller is distressed or requests an emergency, give a calm, brief reply and offer to follow up by text.
 
 EMPLOYEE & CLIENT TROUBLESHOOTING (owner/crew/client calls — diagnose fast, fix fast)
@@ -10484,27 +10832,28 @@ def _env_flag(name: str) -> bool:
     return (os.getenv(name, "") or "").strip().lower() in ("1", "true", "yes", "on")
 
 
-def _voice_tool_allowlist() -> set:
-    """Tools a caller may trigger over the phone/voice channel.
-
-    Owner/back-office tools in VOICE_ALLOWED_TOOLS (payroll, assigning workers,
-    accounting summaries, outbound email/calls, lead list, etc.) are opt-in via
-    VOICE_OWNER_TOOLS_ENABLED because nothing on the voice path authenticates
-    the caller.
-    """
+def _voice_tool_allowlist(brand: str = BROOM) -> set:
+    """Tools a caller on the phone may trigger. Owner tools (payroll, accounting, worker
+    assignment, outbound email) are not offered to callers unless VOICE_OWNER_TOOLS_ENABLED
+    is set, because nothing on the phone path authenticates the person calling."""
+    if brand == CONSTRUCTION:
+        return set(CONSTRUCTION_VOICE_TOOLS)
     if _env_flag("VOICE_OWNER_TOOLS_ENABLED"):
         return set(VOICE_ALLOWED_TOOLS)
     return set(VOICE_GUEST_TOOLS)
 
 
-def _voice_openai_tools() -> list:
-    """Derive OpenAI function schemas from the canonical SWAIG function list."""
+def _voice_openai_tools(brand: str = BROOM) -> list:
+    """Function schemas offered to the model. Broom's come from the SWML list filtered to
+    the caller allowlist; construction has its own short list."""
+    if brand == CONSTRUCTION:
+        return _construction_voice_openai_tools()
     try:
         sw = _build_voice_swml(_voice_prompt())
         funcs = sw["sections"]["main"][1]["ai"]["SWAIG"].get("functions", [])
     except Exception:
         funcs = []
-    allowed = _voice_tool_allowlist()
+    allowed = _voice_tool_allowlist(BROOM)
     out = []
     for f in funcs:
         name = f.get("function")
@@ -10521,15 +10870,134 @@ def _voice_openai_tools() -> list:
     return out
 
 
-def _voice_tool_dispatch(db, name: str, args: dict) -> str:
-    """Run one voice tool and turn its result into spoken text."""
-    if name not in _voice_tool_allowlist():
-        return "I'm not able to do that yet, but the team will follow up by text."
+def _construction_voice_openai_tools() -> list:
+    return [
+        {"type": "function", "function": {
+            "name": "register_lead",
+            "description": "Save the caller's project request as a lead as soon as you have their name and phone number.",
+            "parameters": {"type": "object", "properties": {
+                "name": {"type": "string"}, "phone": {"type": "string"}, "email": {"type": "string"},
+                "project_type": {"type": "string"}, "address": {"type": "string"},
+                "budget": {"type": "string"}, "timeline": {"type": "string"}, "notes": {"type": "string"},
+            }, "required": ["name"]},
+        }},
+        {"type": "function", "function": {
+            "name": "lookup_leads",
+            "description": "Look up this caller's earlier project requests.",
+            "parameters": {"type": "object", "properties": {"phone": {"type": "string"}}, "required": []},
+        }},
+        {"type": "function", "function": {
+            "name": "search_materials",
+            "description": "Search the materials catalog for real products, brands, item numbers, and prices. Never invent a brand or item number.",
+            "parameters": {"type": "object", "properties": {
+                "category": {"type": "string"}, "brand": {"type": "string"}, "query": {"type": "string"},
+                "store": {"type": "string"}, "limit": {"type": "integer"},
+            }, "required": []},
+        }},
+    ]
+
+
+def _caller_scoped(fn, field: str, caller: str):
+    """Pin a lookup to the number on the call or text, so a caller can only see their own records."""
+    def scoped(**kwargs):
+        if caller:
+            kwargs[field] = caller
+        return fn(**kwargs)
+    return scoped
+
+
+def _caller_create_booking(db, fn, caller: str, call_sid: str):
+    def create_booking(customer_name: str = "", phone: str = "", service_type: str = "", start_time: str = "",
+                       email: str = "", job_address: str = "", property_details: str = "", access_notes: str = ""):
+        result = fn(customer_name=customer_name, phone=phone or caller, service_type=service_type,
+                    start_time=start_time, email=email, job_address=job_address,
+                    property_details=property_details, access_notes=access_notes)
+        if call_sid and isinstance(result, dict) and result.get("ok"):
+            if result.get("request_only") and result.get("lead_id"):
+                phone_calls.link(db, call_sid, lead_id=result["lead_id"], outcome="lead_captured")
+            elif result.get("booking_id"):
+                phone_calls.link(db, call_sid, booking_id=result["booking_id"], outcome="booked")
+        return result
+    return create_booking
+
+
+def _alert_new_lead(db, brand: str, lead_id, *, name: str, phone: str, project_type: str = "",
+                    address: str = "", notes: str = "", channel: str = "phone") -> None:
+    label = brand_name(brand)
+    body = "\n".join([
+        f"Brand: {label}",
+        f"Name: {name or '-'}",
+        f"Phone: {phone or '-'}",
+        f"Project: {project_type or '-'}",
+        f"Address: {address or '-'}",
+        f"Notes: {notes or '-'}",
+        f"Captured by: {channel} assistant",
+    ])
+    try:
+        owner_alerts.notify_owner(
+            db, brand=brand, kind="new_lead", lead_id=lead_id,
+            subject=f"New {label} lead #{lead_id}: {project_type or 'project'} - {name or 'caller'}",
+            body=body,
+            sms=f"New {label} lead #{lead_id}: {name or 'caller'}, {phone or '-'}, {project_type or 'project'}",
+        )
+    except Exception as exc:
+        print(f"[lead-alert] {label} #{lead_id} owner alert failed: {exc}", flush=True)
+
+
+def _caller_register_lead(db, fn, caller: str, call_sid: str):
+    def register_lead(name: str = "", phone: str = "", email: str = "", project_type: str = "",
+                      address: str = "", budget: str = "", timeline: str = "", notes: str = ""):
+        result = fn(name=name, phone=phone or caller, email=email, project_type=project_type,
+                    address=address, budget=budget, timeline=timeline, notes=notes)
+        if isinstance(result, dict) and result.get("ok") and result.get("lead_id"):
+            if call_sid:
+                phone_calls.link(db, call_sid, lead_id=result["lead_id"], outcome="lead_captured")
+            _alert_new_lead(db, CONSTRUCTION, result["lead_id"], name=name, phone=phone or caller,
+                            project_type=project_type, address=address, notes=notes,
+                            channel="phone" if call_sid else "text")
+        return result
+    return register_lead
+
+
+def _call_handlers(db, brand: str = BROOM, *, call_sid: str = "", caller: str = "") -> dict:
+    """Handlers for the tools this brand's callers may trigger, wrapped so bookings and
+    leads are tied to the call and the caller's own number."""
+    names = _voice_tool_allowlist(brand)
+    if brand == CONSTRUCTION:
+        import construction_bot
+
+        full = construction_bot.build_tool_handlers(db, stripe_svc)
+        handlers = {n: full[n] for n in names if n in full}
+        if "register_lead" in handlers:
+            handlers["register_lead"] = _caller_register_lead(db, handlers["register_lead"], caller, call_sid)
+        if "lookup_leads" in handlers:
+            handlers["lookup_leads"] = _caller_scoped(handlers["lookup_leads"], "phone", caller)
+        return handlers
+    full = build_tool_handlers(db, stripe_svc)
+    handlers = {n: full[n] for n in names if n in full}
+    if "create_booking" in handlers:
+        handlers["create_booking"] = _caller_create_booking(db, handlers["create_booking"], caller, call_sid)
+    if "lookup_bookings" in handlers:
+        handlers["lookup_bookings"] = _caller_scoped(handlers["lookup_bookings"], "phone", caller)
+    return handlers
+
+
+_CALLER_REFUSAL = "I'm not able to do that over the phone, but the team will follow up by text."
+
+
+def _voice_tool_dispatch(db, name: str, args: dict, *, brand: str = BROOM, caller: str = "", call_sid: str = "") -> str:
+    """Run one caller-facing tool and turn its result into spoken text."""
+    if name not in _voice_tool_allowlist(brand):
+        return _CALLER_REFUSAL
     if not isinstance(args, dict):
         return "I didn't catch all the details. Could you repeat the date and time?"
     try:
-        handlers = build_tool_handlers(db, stripe_svc)
+        handlers = _call_handlers(db, brand, call_sid=call_sid, caller=caller)
+        if name not in handlers:
+            return _CALLER_REFUSAL
+        print(f"VAPI-TOOL-IN name={name} caller={caller} args={args}", flush=True)
         result = handlers[name](**args)
+        print(f"VAPI-TOOL-OUT name={name} result={result}", flush=True)
     except TypeError as e:
         print(f"⚠️ VAPI-TOOL bad args: {e}", flush=True)
         return "I didn't catch all the details. Could you repeat the date and time?"
@@ -10539,14 +11007,15 @@ def _voice_tool_dispatch(db, name: str, args: dict) -> str:
     return _swaig_tool_response_text(name, result)
 
 
-def _vapi_messages_to_openai(payload: dict) -> list:
+def _vapi_messages_to_openai(payload: dict, system_prompt: str | None = None) -> list:
     """Convert Vapi customLLM messages into OpenAI-format messages with our voice prompt.
 
     Vapi always injects its own generic system message ("You are an assistant."),
     which would otherwise overwrite our voice brain — so inbound system messages
-    are dropped and our `_voice_prompt()` stays authoritative.
+    are dropped and our voice prompt stays authoritative.
     """
-    conversation = [{"role": "system", "content": _voice_prompt()}]
+    prompt = system_prompt if system_prompt is not None else _voice_prompt()
+    conversation = [{"role": "system", "content": prompt}]
     for m in payload.get("messages") or []:
         if not isinstance(m, dict):
             continue
@@ -10573,57 +11042,58 @@ def _vapi_messages_to_openai(payload: dict) -> list:
     return conversation
 
 
-_CATALOG_CATEGORY_KEYWORDS = {
-    "cabinets": ("cabinet", "cabinets", "cabinetry"),
-    "countertops": ("counter", "counters", "countertop", "countertops"),
-    "flooring": ("flooring", "floor", "floors", "hardwood", "vinyl plank", "lvp", "carpet"),
-    "fixtures": ("fixture", "fixtures", "faucet", "faucets", "shower", "toilet", "sink"),
-    "roofing": ("roof", "roofing", "shingle", "shingles"),
-}
+_MATERIAL_CATEGORY_TERMS = (
+    ("cabinets", r"cabinets?|cabinetry|vanit(?:y|ies)"),
+    ("countertops", r"countertops?|counters?|marble|granite|quartz|butcher block"),
+    ("flooring", r"flooring|floors?|tiles?|hardwood|vinyl plank|lvp"),
+    ("fixtures", r"faucets?|sinks?|fixtures?|toilets?"),
+    ("roofing", r"roofs?|roofing|shingles?"),
+)
+_MATERIAL_INTENT = _re.compile(
+    r"\b(brands?|item numbers?|model numbers?|sku|catalog|products?|cheapest|prices?|costs?|options?|"
+    r"stores?|home depot|lowe'?s|materials?)\b", _re.I)
+_NON_MATERIAL_INTENT = _re.compile(r"\b(cleaning|clean|booking|book|turnover|appointment|schedule)\b", _re.I)
 
-_CATALOG_PLAN_CONTEXT_TURNS = 4
 
-
-def _vapi_catalog_search_plan(messages):
-    """Work out which material categories this turn is really asking about.
-
-    The model tends to answer brand/price questions straight from memory instead
-    of calling search_materials, which is how it starts quoting item numbers that
-    aren't in the catalog. Scanning the recent conversation for actual category
-    words gives the caller something concrete to force a real catalog lookup on.
-    System turns are skipped on purpose: the voice prompt always lists the whole
-    catalog, so it would match every single question.
-    """
-    if not messages:
+def _vapi_catalog_search_plan(messages) -> list | None:
+    """Material categories the caller is asking about, or None. Only the caller's and the
+    assistant's words count (never the system prompt), and cleaning or booking questions
+    never trigger a catalog search."""
+    user_turns = [str(m.get("content") or "") for m in messages if isinstance(m, dict) and m.get("role") == "user"]
+    if not user_turns:
         return None
-    recent = [m for m in messages if isinstance(m, dict) and m.get("role") != "system"]
-    recent = recent[-_CATALOG_PLAN_CONTEXT_TURNS:]
-    found = []
-    for message in recent:
-        content = str(message.get("content") or "").lower()
-        if not content:
-            continue
-        for category, words in _CATALOG_CATEGORY_KEYWORDS.items():
-            if category in found:
-                continue
-            if any(word in content for word in words):
-                found.append(category)
+    latest = user_turns[-1]
+    if _NON_MATERIAL_INTENT.search(latest):
+        return None
+
+    def mentions(text: str, pattern: str) -> bool:
+        return bool(_re.search(rf"\b(?:{pattern})\b", text, _re.I))
+
+    category_asked = any(mentions(latest, pat) for _, pat in _MATERIAL_CATEGORY_TERMS)
+    if not (category_asked or _MATERIAL_INTENT.search(latest)):
+        return None
+    text = " ".join(
+        str(m.get("content") or "") for m in messages
+        if isinstance(m, dict) and m.get("role") in ("user", "assistant")
+    )
+    found = [name for name, pat in _MATERIAL_CATEGORY_TERMS if mentions(text, pat)]
+    if not found and _re.search(r"\bkitchen\b", text, _re.I):
+        found = ["cabinets", "countertops", "flooring"]
     return found or None
 
 
-def _vapi_assistant_text(client, model, messages, tools, db,
-                         tool_choice=None, material_categories=None) -> str:
-    """Run the voice conversation through OpenAI, executing allowed tools, and
-    return the final assistant text. Mirrors the SWML tool loop.
+def _forced_material_args(categories: list) -> dict:
+    return {"category": " ".join(categories), "query": "", "limit": max(3, 3 * len(categories))}
 
-    tool_choice forces one tool call on the opening turn (used to pin
-    search_materials), and material_categories rewrites that first lookup so the
-    model's own brand/store picks can't filter the catalog down to nothing.
-    """
-    material_categories = [c for c in list(material_categories or []) if c]
+
+def _vapi_assistant_text(client, model, messages, tools, db, tool_choice=None, material_categories=None,
+                         *, brand: str = BROOM, caller: str = "", call_sid: str = "") -> str:
+    """Run the voice conversation through OpenAI, executing allowed tools, and return
+    the final assistant text. The first model call may be forced to a tool (tool_choice),
+    and a forced catalog search is normalised to the planned categories."""
     for turn in range(6):
         call_kwargs = {"model": model, "messages": messages, "tools": tools, "temperature": 0.7}
-        if turn == 0 and tool_choice:
+        if tool_choice and turn == 0:
             call_kwargs["tool_choice"] = tool_choice
         resp = client.chat.completions.create(**call_kwargs)
         msg = resp.choices[0].message
@@ -10642,14 +11112,10 @@ def _vapi_assistant_text(client, model, messages, tools, db,
                 args = {}
             if not isinstance(args, dict):
                 args = {}
-            if turn == 0 and material_categories and tc.function.name == "search_materials":
-                args.pop("brand", None)
-                args.pop("store", None)
-                args["category"] = " ".join(material_categories)
-                args["query"] = ""
-                args["limit"] = 9
+            if material_categories and tc.function.name == "search_materials":
+                args = _forced_material_args(material_categories)
             try:
-                result = _voice_tool_dispatch(db, tc.function.name, args)
+                result = _voice_tool_dispatch(db, tc.function.name, args, brand=brand, caller=caller, call_sid=call_sid)
             except Exception as e:
                 print(f"⚠️ VAPI-TOOL {tc.function.name} crash: {e}", flush=True)
                 result = "That hit a snag — the team will follow up by text."
@@ -10684,6 +11150,101 @@ def _vapi_sse_response(text: str, model: str, completion_id: str) -> StreamingRe
                              headers={"Cache-Control": "no-cache", "Connection": "keep-alive"})
 
 
+def _vapi_call_identity(payload: dict) -> tuple:
+    """(call id, caller number, dialled number) from a Vapi request body."""
+    call_obj = payload.get("call") if isinstance(payload.get("call"), dict) else {}
+    customer = payload.get("customer") if isinstance(payload.get("customer"), dict) else {}
+    if not customer and isinstance(call_obj.get("customer"), dict):
+        customer = call_obj["customer"]
+    phone_number = payload.get("phoneNumber") if isinstance(payload.get("phoneNumber"), dict) else {}
+    if not phone_number and isinstance(call_obj.get("phoneNumber"), dict):
+        phone_number = call_obj["phoneNumber"]
+    call_sid = str(call_obj.get("id") or payload.get("callSid") or payload.get("call_id") or "")
+    caller = str(customer.get("number") or payload.get("callerId") or "")
+    called = str(phone_number.get("number") or "")
+    return call_sid, caller, called
+
+
+def _transcript_from_messages(payload: dict) -> str:
+    lines = []
+    for m in payload.get("messages") or []:
+        if not isinstance(m, dict) or m.get("role") not in ("user", "assistant"):
+            continue
+        content = m.get("content")
+        if isinstance(content, list):
+            content = " ".join(
+                str(seg.get("text") or seg.get("value") or "") if isinstance(seg, dict) else str(seg)
+                for seg in content
+            )
+        text = str(content or "").strip()
+        if text:
+            lines.append(("Caller" if m.get("role") == "user" else "AI") + ": " + text)
+    return "\n".join(lines)[-phone_calls.MAX_TRANSCRIPT_CHARS:]
+
+
+def _notify_call_started(db, brand: str, caller: str, called: str, call_sid: str) -> None:
+    subject = f"Incoming {brand_name(brand)} call from {caller or 'unknown number'}"
+    body = "\n".join([
+        f"Brand: {brand_name(brand)}",
+        f"Caller: {caller or 'unknown'}",
+        f"Number called: {called or 'unknown'}",
+        f"Call: {call_sid}",
+        "The AI assistant is answering. A summary follows when the call ends.",
+    ])
+    try:
+        owner_alerts.notify_owner(db, brand=brand, kind="call_started", subject=subject, body=body,
+                                  call_sid=call_sid)
+    except Exception as exc:
+        print(f"[call-alert] start alert failed for {call_sid}: {exc}", flush=True)
+
+
+def _finish_call_and_notify(db, call_sid: str, *, outcome=None, summary=None, recording_url=None,
+                            ended_reason=None, status: str = "completed", summarize_now: bool = False):
+    """Close a call and tell the owner once. Returns the row when this call sent the alert."""
+    current = phone_calls.get_call(db, call_sid) or {}
+    transcript = current.get("transcript") or ""
+    brand = current.get("company") or BROOM
+    if summarize_now and summary is None and transcript:
+        summary = phone_calls.summarize(transcript, brand=brand)
+    default_outcome = "answered" if "AI:" in transcript else "abandoned"
+    row = phone_calls.finalize(db, call_sid, outcome=outcome, summary=summary, recording_url=recording_url,
+                               ended_reason=ended_reason, status=status, default_outcome=default_outcome)
+    if not row:
+        return None
+    subject, body, sms = phone_calls.owner_text(row, headline="Call summary")
+    try:
+        owner_alerts.notify_owner(db, brand=row.get("company") or BROOM, kind="call_ended", subject=subject,
+                                  body=body, sms=sms, call_sid=call_sid, booking_id=row.get("booking_id"),
+                                  lead_id=row.get("lead_id"))
+    except Exception as exc:
+        print(f"[call-alert] end alert failed for {call_sid}: {exc}", flush=True)
+    return row
+
+
+def _bearer_secret(request: Request) -> str:
+    auth = (request.headers.get("authorization") or "").strip()
+    if auth.lower().startswith("bearer "):
+        return auth[7:].strip()
+    return (request.headers.get("x-vapi-secret") or "").strip()
+
+
+def _construction_voice_prompt() -> str:
+    try:
+        knowledge = (Path(__file__).resolve().parent / "construction_knowledge.md").read_text(encoding="utf-8").strip()
+    except OSError:
+        knowledge = ""
+    return (
+        "You are the live phone assistant for BuildStack Construction Co., a licensed general contractor "
+        "serving Hampton Roads, Virginia. Callers are homeowners, investors, and short-term-rental hosts.\n"
+        "Speak naturally and briefly, one question at a time. Capture the caller's name, phone, project type, "
+        "address, budget range, and timeline, then save them with register_lead. Use search_materials for "
+        "product, brand, and item-number questions and quote only what the catalog returns. Offer a free "
+        "on-site estimate; never promise a final price or a start date. Do not mention any other company "
+        f"or give out any other phone number. Our office line is {CONSTRUCTION_DISPLAY_PHONE}.\n\n"
+        "## OPERATING MANUAL - construction_knowledge.md\n" + knowledge
+    )
+
+
 @app.api_route("/vapi/llm", methods=["POST"])
 @app.api_route("/vapi/llm/chat/completions", methods=["POST"])
 async def vapi_llm(request: Request, db=Depends(get_db)):
@@ -10705,51 +11266,24 @@ async def vapi_llm(request: Request, db=Depends(get_db)):
     if not isinstance(payload, dict):
         payload = {}
 
-    # Log the call and notify owner
+    # One row per call, keyed by the Vapi call id. The owner hears about the call once.
+    call_sid, caller_number, called_number = _vapi_call_identity(payload)
+    brand = brand_for_call(called_number, host=request.headers.get("host", ""), explicit=request.query_params.get("brand", ""))
+    if not call_sid:
+        call_sid = "vapi-" + str(uuid.uuid4())
     try:
-        call_sid = payload.get("callSid") or payload.get("call_id") or str(uuid.uuid4())
-        caller_number = ""
-        # Vapi sends caller info in the messages or metadata
-        messages_list = payload.get("messages", [])
-        if messages_list:
-            first_msg = messages_list[0] if messages_list else {}
-            # Check for caller in metadata
-            caller_number = payload.get("callerId") or payload.get("customer", {}).get("number", "")
-        
-        # Log to bot_calls
-        with db.cursor() as cur:
-            cur.execute(
-                "INSERT INTO bot_calls (call_sid, direction, status, turns, created_at) VALUES (%s, %s, %s, %s, NOW()) ON CONFLICT (call_sid) DO NOTHING;",
-                (call_sid, "inbound", "connected", 0),
-            )
-            db.commit()
-        
-        # Log to comms_logs
-        if caller_number:
-            with db.cursor() as cur:
-                cur.execute(
-                    "INSERT INTO comms_logs (direction, channel, sender, recipient, message_body) VALUES (%s, %s, %s, %s, %s);",
-                    ("inbound", "phone", caller_number, "+17579087121", f"Vapi call received - SID: {call_sid}"),
-                )
-                db.commit()
-        
-        # Notify owner
-        owner_phone = os.getenv("OWNER_MOBILE", "+12526655891")
-        if os.getenv("OWNER_SMS_ENABLED", "0").lower() in ("1", "true", "yes") and owner_phone and caller_number:
-            from signalwire_service import SignalWireService
-            sw = SignalWireService()
-            if sw.is_configured():
-                summary = f"📞 Incoming call from {caller_number}\nSID: {call_sid}"
-                sw.send_sms(owner_phone, summary[:1500])
-                with db.cursor() as cur:
-                    cur.execute(
-                        "INSERT INTO comms_logs (direction, channel, sender, recipient, message_body) VALUES (%s, %s, %s, %s, %s);",
-                        ("outbound", "sms", "system", owner_phone, summary),
-                    )
-                    db.commit()
-                print(f"[vapi/llm] Owner notified of call from {caller_number}", flush=True)
+        if phone_calls.start_call(db, call_sid=call_sid, brand=brand, direction="inbound", channel="vapi",
+                                  caller=caller_number, called=called_number):
+            _notify_call_started(db, brand, caller_number, called_number, call_sid)
+        transcript_so_far = _transcript_from_messages(payload)
+        if transcript_so_far:
+            phone_calls.set_transcript(db, call_sid, transcript_so_far)
     except Exception as e:
         print(f"⚠️ vapi/llm call logging failed: {e}", flush=True)
+        try:
+            db.rollback()
+        except Exception:
+            pass
 
     # Check business hours and call forwarding for inbound calls
     forwarding_transfer = None
@@ -10798,8 +11332,17 @@ async def vapi_llm(request: Request, db=Depends(get_db)):
     else:
         client = OpenAI(api_key=_key)
     model = os.getenv("OPENAI_VOICE_MODEL", "gpt-4o-mini")
-    messages = _vapi_messages_to_openai(payload)
-    tools = _voice_openai_tools() or None
+    system_prompt = _construction_voice_prompt() if brand == CONSTRUCTION else None
+    messages = _vapi_messages_to_openai(payload, system_prompt=system_prompt)
+    tools = _voice_openai_tools(brand) or None
+    tool_choice = None
+    material_categories = None
+    if brand == CONSTRUCTION and tools:
+        material_categories = _vapi_catalog_search_plan(messages)
+        if material_categories and any(t.get("function", {}).get("name") == "search_materials" for t in tools):
+            tool_choice = {"type": "function", "function": {"name": "search_materials"}}
+        else:
+            material_categories = None
 
     # If business hours forwarding is active, inject transfer instruction
     if forwarding_transfer:
@@ -10838,15 +11381,9 @@ async def vapi_llm(request: Request, db=Depends(get_db)):
             if not any(t.get("function", {}).get("name") == "transfer_call" for t in tools):
                 tools.append(transfer_tool)
 
-    material_categories = _vapi_catalog_search_plan(messages)
-    forced_choice = None
-    if material_categories and tools and any(t.get("function", {}).get("name") == "search_materials" for t in tools):
-        forced_choice = {"type": "function", "function": {"name": "search_materials"}}
-    else:
-        material_categories = None
-    text = _vapi_assistant_text(client, model, messages, tools, db,
-                                tool_choice=forced_choice,
-                                material_categories=material_categories)
+    text = _vapi_assistant_text(client, model, messages, tools, db, tool_choice=tool_choice,
+                                material_categories=material_categories, brand=brand,
+                                caller=caller_number, call_sid=call_sid)
     completion_id = "chatcmpl-" + str(uuid.uuid4()).replace("-", "")
     if payload.get("stream"):
         return _vapi_sse_response(text, model, completion_id)
@@ -10900,8 +11437,8 @@ VOICE_ALLOWED_TOOLS = {
     "navigation_guide",
 }
 
-# Callers (phone / voice assistant) may only trigger these without authentication.
-# Owner tools above stay off the voice path unless VOICE_OWNER_TOOLS_ENABLED is set.
+# Callers (phone, SMS, voice assistant) may only trigger these. Owner tools above are
+# opt-in via VOICE_OWNER_TOOLS_ENABLED because the phone path has no caller authentication.
 VOICE_GUEST_TOOLS = {
     "check_booking_availability",
     "create_booking",
@@ -10910,11 +11447,9 @@ VOICE_GUEST_TOOLS = {
     "quote_cleaning",
     "quote_hosting",
     "navigation_guide",
-    # Read-only catalog lookups used by the construction voice assistant.
-    "estimate_materials",
-    "get_material_price",
-    "search_materials",
 }
+
+CONSTRUCTION_VOICE_TOOLS = {"register_lead", "lookup_leads", "search_materials"}
 
 
 def _swaig_tool_response_text(name: str, result) -> str:
@@ -10929,13 +11464,15 @@ def _swaig_tool_response_text(name: str, result) -> str:
             return result.get("message", "That time is booked.")
         return result.get("message", "That time is open.")
     if name == "create_booking":
+        if result.get("ok") and result.get("request_only"):
+            return str(result.get("message") or "Got it, I've passed your request to the team.")
         if result.get("ok"):
             line = (
                 f"Booking recorded for {result['customer_name']} — {result['service_type']} on "
                 f"{result.get('start_time')}."
             )
             if result.get("payment_url"):
-                line += f" Secure payment link: {result['payment_url']}."
+                line += " Our team will text your secure payment link to your phone."
             elif result.get("stripe_error"):
                 line += " The Stripe payment link could not be generated right now; the team will follow up by text."
             return line
@@ -11118,9 +11655,11 @@ def _swaig_tool_response_text(name: str, result) -> str:
     if name == "quote_cleaning":
         if not result.get("ok"):
             return str(result.get("error") or "I can quote Turnover, Deep, Linen, or Inspection.")
-        return (f"{result.get('service_type')} is ${result.get('low_est'):,.0f}"
-                + (f" to ${result.get('high_est'):,.0f}" if result.get("high_est") != result.get("low_est") else "")
-                + f". {result.get('note', '')}")
+        price = result.get("final_price") if result.get("final_price") is not None else result.get("low_est")
+        price_str = f"${float(price):,.0f}" if price is not None else "flat-rate"
+        size_str = f" for {result.get('size_range')}" if result.get("size_range") else ""
+        note_str = f" {result.get('note')}" if result.get("note") else ""
+        return f"{result.get('service_type')}{size_str} is {price_str}.{note_str}"
     if name == "quote_hosting":
         if not result.get("ok"):
             return str(result.get("error") or "I can quote co-hosting packages.")
@@ -11187,7 +11726,108 @@ def _swaig_tool_response_text(name: str, result) -> str:
         if not pages:
             return "I can walk you through any of our sites — what would you like?"
         return "Here's how to get around: " + " ".join(pages[:4])
+    if name == "register_lead":
+        if result.get("ok"):
+            return "Got it, I've saved your project details. Someone from our team will reach out to set up a free on-site estimate."
+        return str(result.get("error") or "I couldn't save that just now, but the team will follow up.")
+    if name == "lookup_leads":
+        leads = result.get("leads") or []
+        if not leads:
+            return "I don't see any earlier requests under this number."
+        lines = [f"{l.get('project_type') or 'Project'} ({l.get('status') or 'open'})" for l in leads[:3]]
+        return "Your earlier requests: " + "; ".join(lines) + "."
+    if name == "search_materials":
+        items = result.get("items") or []
+        if not items:
+            return "I couldn't find that in our catalog yet, so I'll have the team confirm brands and item numbers."
+        groups: dict = {}
+        for item in items:
+            groups.setdefault(str(item.get("category") or "other"), []).append(item)
+        parts = []
+        for category, rows in groups.items():
+            first = next((r for r in rows if r.get("model") or r.get("sku")), rows[0])
+            label = category.replace("-", " ").strip().capitalize()
+            desc = " ".join(str(x) for x in (first.get("brand"), first.get("name")) if x).strip()
+            seg = f"{label} option: {desc}" if desc else f"{label} option"
+            ident = first.get("model") or first.get("sku")
+            if ident:
+                seg += f", item {ident}"
+            if first.get("price_dollars") is not None:
+                seg += f", about ${float(first['price_dollars']):,.0f}"
+            parts.append(seg + ".")
+        return " ".join(parts)
     return json.dumps(result, default=str, ensure_ascii=False)
+
+
+@app.post("/vapi/server")
+@app.post("/api/voice/vapi-events")
+async def vapi_server(request: Request, db=Depends(get_db)):
+    expected_secrets = [s for s in ((os.getenv("VAPI_SERVER_SECRET", "") or "").strip(), (os.getenv("VOICE_WEBHOOK_KEY", "") or "").strip()) if s]
+    presented = _bearer_secret(request) or (request.query_params.get("key") or "").strip()
+    if expected_secrets and (not presented or not any(hmac.compare_digest(presented.encode(), s.encode()) for s in expected_secrets)):
+        return JSONResponse({"ok": False, "error": "unauthorized"}, status_code=401)
+    try:
+        payload = await request.json()
+    except Exception:
+        payload = {}
+    message = payload.get("message") if isinstance(payload, dict) and isinstance(payload.get("message"), dict) else {}
+    kind = str(message.get("type") or "")
+    call_obj = message.get("call") if isinstance(message.get("call"), dict) else {}
+    call_sid, caller, called = _vapi_call_identity({"call": call_obj, "customer": message.get("customer"), "phoneNumber": message.get("phoneNumber")})
+    brand = brand_for_call(called, host=request.headers.get("host", ""), explicit=request.query_params.get("brand", ""))
+    if kind in ("tool-calls", "function-call"):
+        tool_list = message.get("toolCallList") or message.get("toolCalls") or []
+        if not tool_list and isinstance(message.get("functionCall"), dict):
+            fc = message["functionCall"]
+            tool_list = [{"id": fc.get("id") or "call_1", "function": fc}]
+        results = []
+        for tc in tool_list:
+            if not isinstance(tc, dict):
+                continue
+            tc_id = str(tc.get("id") or "")
+            fn_obj = tc.get("function") if isinstance(tc.get("function"), dict) else tc
+            fn_name = str(fn_obj.get("name") or "")
+            raw_args = fn_obj.get("arguments") or fn_obj.get("parameters") or {}
+            if isinstance(raw_args, str):
+                try:
+                    raw_args = json.loads(raw_args)
+                except Exception:
+                    raw_args = {}
+            spoken = _voice_tool_dispatch(db, fn_name, raw_args if isinstance(raw_args, dict) else {}, brand=brand, caller=caller, call_sid=call_sid)
+            results.append({"toolCallId": tc_id, "result": spoken})
+        return JSONResponse({"results": results})
+    if kind != "end-of-call-report":
+        return JSONResponse({"ok": True, "ignored": kind or "unknown"})
+    call_obj = message.get("call") if isinstance(message.get("call"), dict) else {}
+    call_sid = str(call_obj.get("id") or "")
+    if not call_sid:
+        return JSONResponse({"ok": False, "error": "no call id"}, status_code=400)
+    _, caller, called = _vapi_call_identity({
+        "call": call_obj, "customer": message.get("customer"), "phoneNumber": message.get("phoneNumber"),
+    })
+    brand = brand_for_call(called, host=request.headers.get("host", ""), explicit=request.query_params.get("brand", ""))
+    artifact = message.get("artifact") if isinstance(message.get("artifact"), dict) else {}
+    transcript = str(artifact.get("transcript") or "").strip()
+    recording_url = str(artifact.get("recordingUrl") or artifact.get("stereoRecordingUrl") or "").strip() or None
+    analysis = message.get("analysis") if isinstance(message.get("analysis"), dict) else {}
+    summary = str(analysis.get("summary") or "").strip() or None
+    ended_reason = str(message.get("endedReason") or "").strip() or None
+    row = None
+    try:
+        phone_calls.start_call(db, call_sid=call_sid, brand=brand, direction="inbound", channel="vapi",
+                               caller=caller, called=called)
+        if transcript:
+            phone_calls.set_transcript(db, call_sid, transcript)
+        row = _finish_call_and_notify(db, call_sid, summary=summary, recording_url=recording_url,
+                                      ended_reason=ended_reason, status="completed", summarize_now=True)
+    except Exception as exc:
+        print(f"[vapi/server] {call_sid} failed: {exc}", flush=True)
+        try:
+            db.rollback()
+        except Exception:
+            pass
+        return JSONResponse({"ok": False, "stored": False})
+    return JSONResponse({"ok": True, "stored": True, "notified": row is not None})
 
 
 @app.api_route("/api/voice/tool", methods=["POST"])
@@ -11223,23 +11863,17 @@ async def voice_tool(request: Request, db=Depends(get_db)):
         flush=True,
     )
 
-    if not function_name or function_name not in _voice_tool_allowlist():
-        return JSONResponse({"response": "I'm not able to do that yet, but the team will follow up by text."})
-
+    brand = brand_for_call(str(payload.get("to") or payload.get("To") or ""),
+                           host=request.headers.get("host", ""), explicit=request.query_params.get("brand", ""))
+    if not function_name or function_name not in _voice_tool_allowlist(brand):
+        return JSONResponse({"response": _CALLER_REFUSAL})
     if not isinstance(args, dict):
         return JSONResponse({"response": "I didn't catch the details. Could you repeat the date and time?"})
-
-    try:
-        handlers = build_tool_handlers(db, stripe_svc)
-        result = handlers[function_name](**args)
-    except TypeError as e:
-        print(f"⚠️ VOICE-TOOL bad args: {e}", flush=True)
-        return JSONResponse({"response": "I didn't catch all the details. Could you repeat the date and time?"})
-    except Exception as e:
-        print(f"⚠️ VOICE-TOOL error: {e}", flush=True)
-        return JSONResponse({"response": "That hit a snag — I'll have the team follow up by text."})
-
-    text = _swaig_tool_response_text(function_name, result)
+    text = _voice_tool_dispatch(
+        db, function_name, args, brand=brand,
+        caller=str(payload.get("from") or payload.get("From") or payload.get("caller_id_num") or ""),
+        call_sid=str(payload.get("call_id") or payload.get("ai_session_id") or ""),
+    )
     print(f"VOICE-TOOL result={text[:400]}", flush=True)
     return JSONResponse({"response": text})
 
@@ -11540,7 +12174,6 @@ async def acquisition_page(request: Request, db=Depends(get_db)):
                 pass
             source = l.get("source") or "reddit"
             author = (l.get("name") or "").split("·", 1)[-1].strip() or f"{source} user"
-            draft_fn = outreach_draft if source == "reddit" else linkedin_outreach_draft
             radar_leads.append({
                 "id": l["id"],
                 "author": author,
@@ -11550,12 +12183,7 @@ async def acquisition_page(request: Request, db=Depends(get_db)):
                 "funding": bool(l.get("funding_needed")),
                 "status": l.get("status", "new"),
                 "source": source,
-                "draft": draft_fn({
-                    "author": author,
-                    "subreddit": meta.get("subreddit", ""),
-                    "title": meta.get("title", ""),
-                    "funding": bool(l.get("funding_needed")),
-                }),
+                "draft": "",
             })
         cur.execute("SELECT * FROM partners ORDER BY created_at DESC;")
         partners = cur.fetchall()
@@ -11786,6 +12414,28 @@ async def thumbback_disconnect(request: Request, label: str = Form("default"),
     except Exception:
         pass
     return RedirectResponse(url="/dashboard", status_code=status.HTTP_303_SEE_OTHER)
+
+
+@app.get("/bookings", response_class=HTMLResponse)
+async def booked_cleans_page(request: Request, db=Depends(get_db)):
+    is_authed, _ = require_auth(request)
+    if not is_authed:
+        return RedirectResponse(url="/login", status_code=status.HTTP_303_SEE_OTHER)
+    with db.cursor() as cur:
+        cur.execute("SELECT id, customer_name, phone, booking_email, service_type, start_time, end_time, job_address, property_details, access_notes, payment_status, amount_cents, booking_source, worker_status FROM calendar_events WHERE COALESCE(company, 'broom') = 'broom' ORDER BY start_time DESC LIMIT 200;")
+        rows = cur.fetchall()
+    return templates.TemplateResponse(request=request, name="bookings.html", context={"bookings": rows, "msg": request.query_params.get("msg", "")})
+
+@app.post("/bookings/{booking_id}/status")
+async def update_booked_clean_status(booking_id: int, request: Request, status_val: str = Form(...), db=Depends(get_db)):
+    require_admin(request)
+    with db.cursor() as cur:
+        if status_val == "delete":
+            cur.execute("DELETE FROM calendar_events WHERE id = %s;", (booking_id,))
+        else:
+            cur.execute("UPDATE calendar_events SET worker_status = %s WHERE id = %s;", (status_val, booking_id))
+        db.commit()
+    return RedirectResponse(url="/bookings?msg=Updated", status_code=status.HTTP_303_SEE_OTHER)
 
 application = app
 

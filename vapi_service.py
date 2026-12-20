@@ -38,6 +38,7 @@ class VapiService:
             "stability": 0.45,
             "similarityBoost": 0.8,
             "useSpeakerBoost": True,
+            "language": "en",
         }
 
     def _sync_voice(self, assistant_id: str) -> None:
@@ -48,6 +49,7 @@ class VapiService:
             self._request("PATCH", f"/assistant/{assistant_id}", {
                 "voice": self._voice(),
                 "firstMessage": FIRST_MESSAGE,
+                "transcriber": {"provider": "deepgram", "model": "nova-2", "language": "en"},
             })
             self._voice_synced = True
         except Exception as exc:

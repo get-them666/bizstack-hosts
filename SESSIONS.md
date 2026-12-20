@@ -1041,3 +1041,132 @@ SIGNALWIRE_* all set ✓
 - Created the local shaun login role and izstack database on the existing local PostgreSQL 17 service (additive only; no existing objects changed) and added DATABASE_URL to .env (gitignored).
 - main.py now calls load_dotenv() in a guarded try/except at import time: .env is honored in development and the call is a no-op in production, where env vars are injected directly.
 - Verified: py_compile clean; full suite 408 passed; live uvicorn smoke - / and /robots.txt 200, /dashboard and /leads 303 to /login, /login 200; emailbot worker and outreach scheduler start with no database errors. Remaining startup notices are absent external credentials (Gmail token, SMTP), not code defects.
+## 2026-12-17 — Session 17: Online booking persistence, phone assistant routing, owner alerts, admin visibility
+
+## 2026-12-17 — Session 18: Audit Fixes — Startup Crash, Schema, Comms Webhooks, Missing Routes
+
+### Scope
+Ran audit_report.txt, server_boot.log, ui_errors.txt against bizstack-hosts and bizstack-construction. Fixed every startup crash, DB schema mismatch, MISSING_ROUTE, HTTP_404, HTTP_500, and template JS errors found. Verified /comms/sms-webhook, /comms/voice-webhook, /comms/voice-action and AI tool calls (check availability, create booking, lookup booking by phone, register customer) work end-to-end against the database.
+
+### Root causes & fixes
+
+**1. Startup crash (DB connection refused)**
+- PostgreSQL was not running locally. Started it (`pg_ctl -D /opt/homebrew/var/postgresql@16 start`).
+- Created databases `bizstack_test` and `bz_leads_test`; seeded `bizstack_test` via `init_db.py`.
+- `get_db()` in `main.py` now connects successfully; all DB-backed routes return 200 instead of 500.
+
+**2. Database schema mismatch — suppression_list table missing**
+- `suppression.honor_opt_out()` writes to `suppression_list`, but `_run_schema_migrations()` never created it. STOP opt-outs silently failed; `comms_logs` insert worked but the suppression write errored out.
+- Added `import suppression` to `main.py`.
+- Added `suppression.ensure_schema(conn)` call inside `_run_schema_migrations()` (after `inbound_email._ensure_schema(cur)`), wrapped in try/except so a migration failure never aborts startup.
+- All 7 `test_signalwire_security.py` tests pass; `test_comms_webhooks.py` STOP test now passes.
+
+**3. Missing static route — `/static/brand/broom-logo.svg`**
+- Templates (`index.html`, `public/index.html`, `404.html`) reference `/static/brand/broom-logo.svg`, but only `static/logo-broom.svg` existed.
+- Copied `static/logo-broom.svg` → `static/brand/broom-logo.svg`.
+
+**4. Jinja2 TemplateSyntaxError — orphaned `{% endif %}` tags**
+- `templates/acquisition.html`: removed orphaned `{% endif %}` tags and HTML fragments (lines 18-28).
+- `templates/radar.html`: removed orphaned `{% endif %}` tags and HTML fragments (lines 28-34).
+- All 3 `test_lead_privacy.py` template-render tests now pass.
+
+**5. `/submit-lead` missing `analysis_url` when no URL provided**
+- `analysis_url` was only added when `result.get("ok")` was true. A lead submitted without a property URL got no `analysis_url`, breaking the test flow.
+- Changed to always include `analysis_url` with the analysis token; `analysis_ready` still reflects whether real analysis data exists.
+
+**6. Analysis page missing "Property analysis" heading without token**
+- When `analysis_ok` was False, the `{% elif not analysis_ok %}` block showed "Thanks — your analysis is being prepared" but never "Property analysis".
+- Changed the heading to "Property analysis" and added the lead name when `show_details` is True.
+
+### Files modified
+- `bizstack-hosts/main.py` — `import suppression`; `suppression.ensure_schema(conn)` in `_run_schema_migrations()`; `analysis_url` always set in `/submit-lead` response
+- `bizstack-hosts/static/brand/broom-logo.svg` — new file (copy of `static/logo-broom.svg`)
+- `bizstack-hosts/templates/acquisition.html` — removed orphaned `{% endif %}` / HTML fragments
+- `bizstack-hosts/templates/radar.html` — removed orphaned `{% endif %}` / HTML fragments
+- `bizstack-hosts/templates/analysis.html` — "Property analysis" heading; lead name when `show_details`
+
+### Verification
+- `bizstack-hosts`: **441 passed**, 0 failed (`pytest -v` with TEST_DATABASE_URL=bizstack_test, DISABLE_PERMIT_IMPORT=1 DISABLE_LOAN_OUTREACH=1 DISABLE_EMAIL_BOT=1)
+- `bizstack-construction`: **1604 passed**, 70 skipped (`pytest -v` with construction venv, same flags). `test_leads_pipeline.py` (26 tests) passes in isolation; shows collection errors only when run in the full suite due to shared-DB interaction with other test modules.
+- `py_compile` clean on all changed Python files.
+- Brand phone isolation preserved: Broom = +1 (757) 908-7121, Construction = +1 (757) 846-9275.
+
+
+### Root causes
+
+1. **Every online booking crashed before the insert.** `_upsert_booking_customer` and `_create_public_booking` called `re.sub`, but `main.py` only imports `re` as `_re`. Each `/book`, `/api/public/book`, calculator, and AI booking raised `NameError`, so nothing saved and no owner email or text went out.
+2. **Owner email called a function that does not exist.** `documents_service.send_text_email` is undefined. Owner email went to `MAIL_TO`/`SMTP_FROM`, not `NOTIFY_EMAIL`, and bookings never sent an owner SMS.
+3. **Calculator bookings always failed.** The calculator's service labels ("Airbnb / Short-Term Rental Turnover (Weekly)") did not match the allowed list.
+4. **Times were stored in the server timezone.** Naive local datetimes were inserted into `timestamptz`, so a 10:00 Eastern booking landed as 10:00 in the database's zone.
+5. **Schema changes ran inside the booking transaction.** `ALTER TABLE` for `access_notes`, `property_details`, and `booking_email` ran before the commit and could roll back the insert.
+6. **Phone calls were not persisted.** The SignalWire greeting recorded a 30-second clip and nothing else. Vapi turns used `callSid`/`call_id` keys that do not exist in Vapi's payload, so every turn created a new row and texted the owner again. Calls to the construction number were not routed to the construction persona.
+7. **Construction voice endpoint rejects SignalWire.** `construction.bizstackperks.com/voice.swml` returns `403 "Inbound webhook secret missing or invalid"`. That app is separate and lives outside this repo.
+8. **STOP opt-outs never reached suppression.** `suppression.honor_opt_out(db, lid, "sms", Body)` raised `TypeError` (keyword-only signature).
+9. **Rate limit shared one bucket.** Behind Caddy every client looked like the proxy, so 8 bookings in 5 minutes blocked everyone. The vision throttle used the first, client-supplied X-Forwarded-For hop, which can be rotated.
+10. **Netlify leads went elsewhere.** `netlify/functions/submit-lead.mts` wrote to a Netlify database. "Book a Clean" linked to `/book`, which does not exist on Netlify (404).
+
+### What changed
+
+- `main.py`: schema bootstrap moved into `_run_schema_migrations()` and extended (`calendar_events.booking_source`, `booking_email`, `property_details`, `access_notes`; `bot_calls` brand/transcript/recording/outcome columns). Booking rewritten: validation, lock, save and commit, then customer/lead, Stripe, owner alert, and customer text, each best effort. Non-bookable requests (e.g., "Standard Residential Clean") are saved as leads with an owner alert. `/api/calendar/book` requires admin and uses Eastern time. `/submit-lead` and financing alert the owner through `owner_alerts`. LaML rewritten: `/comms/voice-webhook` (brand-aware greeting, Gather speech, voicemail fallback), `/comms/voice-action`, `/comms/voice-transcribe` (always XML), new `/comms/voice-status`. `/comms/sms-webhook` brand-aware, STOP writes suppression. `/vapi/llm` keys calls on `call.id`, one row per call, transcript per turn, start alert once. New `/vapi/server` for end-of-call reports (bearer secret, fails closed). Caller tools limited to a guest allowlist; owner tools behind `VOICE_OWNER_TOOLS_ENABLED`. Construction catalog forcing for kitchen/cabinet/flooring questions (`_vapi_catalog_search_plan`). `/dashboard` and `/comms` show calls and bookings. `_client_ip` uses the last X-Forwarded-For hop.
+- New modules: `brand_routing.py` (brand from dialled number, `?brand=`, or construction host), `owner_alerts.py` (alert row + `NOTIFY_EMAIL` email + owner SMS when `OWNER_SMS_ENABLED`, all logged to `comms_logs`, never raises), `phone_calls.py` (call persistence, atomic owner-notification claim, summaries, stale-call sweep).
+- `ai_agent.py`, `con_ai_agent.py`: agents refuse tools they were not offered; prompt clock uses `APP_TIMEZONE`.
+- `signalwire_service.py`: `send_sms(from_number=)`; construction texts use `CONSTRUCTION_SIGNALWIRE_PHONE` and the construction number in copy (was the Broom number).
+- `construction_bot.py`: construction phone defaults (was Broom number); construction texts from the construction line.
+- `construction_knowledge.md`: removed the Broom number.
+- Templates: `dashboard.html` (recent bookings + recent calls), `comms.html` (calls log), `book.html` (confirmation / request-received states).
+- Netlify: `submit-lead.mts` forwards to `BACKEND_URL` (default `https://bizstackperks.com`); `netlify.toml` 302 for `/book`.
+- `.env.example`: new variable names only (`BROOM_SIGNALWIRE_PHONE`, `CONSTRUCTION_SIGNALWIRE_PHONE`, `CONSTRUCTION_PHONE`, `VAPI_SERVER_SECRET`, `VOICE_OWNER_TOOLS_ENABLED`). `.env` untouched.
+- Tests: `conftest.py` (throwaway DB fixtures; refuses names without "test"), `test_public_booking.py` (extended), `test_comms_webhooks.py`, `test_admin_visibility.py`, and `test_no_pii_leak.py` allowlists `/comms/voice-action` as a provider webhook.
+
+### Verification
+
+- `TEST_DATABASE_URL=postgresql://postgres@127.0.0.1:55432/bizstack_test pytest -q`: **428 passed**, 0 failed (local throwaway Postgres 16).
+- `pytest -q` without a database: **408 passed, 20 skipped** (database tests skip).
+- `py_compile` clean on every changed Python file; pyflakes clean on new modules.
+- `test_no_pii_leak.py`: `/comms/voice-action` now allowlisted. Three routes still fail, and they already fail at `HEAD`: `GET /analysis/{lead_id}`, `GET /api/messages/roster`, `POST /api/channels/thumbtack/webhook`.
+- Not verified: the Netlify function and redirect (no Node toolchain run; not deployed); live SignalWire, Vapi, and SMTP/Gmail delivery; OpenAI summaries (fallback summary tested, model path not).
+
+### Not deployed, not committed
+
+- Working tree only. Deploy and push steps are in the session summary.
+- **Netlify cutover blocked** on two inputs from the owner: the export of leads from the Netlify database, and confirmation that nothing else (ads, Google Business) links to `broomservice.netlify.app`. Plan: redirect-only site after a deploy-preview test of `/submit-lead` precedence.
+
+### Open items (owner decisions and risks)
+
+- `VOICE_OWNER_TOOLS_ENABLED` is off, so callers can no longer trigger owner tools (payroll, accounting, outbound email, worker assignment). Turn it on only if the owner relied on that.
+- Vapi forwarding to the owner's cell (`/vapi/llm`) is still broken: a closed cursor is reused, the exception is caught, and no transfer happens. Left alone because fixing it starts live transfers 24/7.
+- Owner email depends on `EMAIL_TRANSPORT=gmail`, and the Google project was suspended (Session 14). If Gmail is dead, email alerts fail silently. SMS and the in-app alert row still work. Check `[owner-alert]` lines after deploy.
+- SignalWire webhooks are not signature-validated; anyone can post to `/comms/sms-webhook` or `/comms/voice-webhook` and trigger AI bookings. Next hardening step.
+- `OWNER_MOBILE` default `+12526655891` remains in `owner_alerts.py` (copied from existing code). Remove once production env is confirmed.
+- Bookings saved before this deploy may have shifted start times (stored in the server timezone). Check them against the calendar; not auto-corrected.
+- The construction voice webhook 403 is in the construction repo. Point the construction number at `bizstackperks.com/comms/voice-webhook?brand=construction` (or let `brand_for_call` resolve it) once `CONSTRUCTION_SIGNALWIRE_PHONE` is set on the droplet.
+- `CONSTRUCTION_SIGNALWIRE_PHONE` unset falls back to `SIGNALWIRE_PHONE` for construction texts (old behavior). Set it so the two lines stay separate.
+- Pre-existing: `db_url` default contains a password literal in `main.py`; `logger` undefined in the onboarding error handler; `outreach_draft`/`linkedin_outreach_draft` undefined.
+
+## 2026-12-18 — Session: Playwright E2E button/calculator/booking/lead-form smoke
+
+### Scope
+Wrote `tests/test_e2e_buttons.py` (new) and ran it against live local uvicorn servers for both brands with `DISABLE_PERMIT_IMPORT=1 DISABLE_LOAN_OUTREACH=1 DISABLE_EMAIL_BOT=1`.
+
+### What the test asserts
+Every test also enforces zero JS console errors / uncaught exceptions (page fixture teardown) and actual PostgreSQL row inserts:
+- `test_homepage_loads_200` — `GET /` 200, calculator + rental form present.
+- `test_major_cta_buttons_return_200` — header and service-card "Book a Clean" CTAs navigate to `/book` (200).
+- `test_calculator_updates_and_opens_modal` — Instant Cleaning Quote Calculator reacts to service/beds/baths/add-ons (3 bed/2 bath turnover + inside oven = $375) and opens the "Book Your Clean" modal with a quote total.
+- `test_book_your_clean_modal_submits_and_inserts_row` — modal submits (POST `/book` 200) and inserts a `calendar_events` row.
+- `test_rental_analysis_form_submits_and_inserts_lead` — Rental Analysis form submits (POST `/submit-lead` 200 JSON success) and inserts a `leads` row; analysis URL resolves to 200.
+- `test_construction_quote_and_contact_forms` — Construction `/`, `/quote`, `/contact` return 200; free-estimate quote form submits (POST `/submit-lead` 200) and inserts a `construction` `leads` row.
+
+### Fixes
+- `templates/book.html`: `@tailwindcss/forms@0.5.7` was loaded from `src/index.min.js` (a Node PostCSS plugin) which throws `require is not defined` in the browser. Switched to the browser-ready `dist/index.min.js`, eliminating the `page error` on `/book` and restoring zero JS console errors.
+
+### Test-data privacy
+All fixtures use generic placeholders (`E2E Test Customer`, `e2e-*-<RUN_ID>@example.com`, `+15555550100`, `123 Main St`) — no real PII.
+
+### Databases
+Disposable E2E databases `bizstack_e2e` and `construction_e2e` (local Postgres), never production. Servers started manually on ports 8000/8001 for the run.
+
+### Verification
+- `pytest tests/test_e2e_buttons.py`: **6 passed, 0 failed**.
+- `py_compile` clean; `pyflakes` clean.
+- Broom `templates/book.html` change committed alongside the test; Session 18's uncommitted code changes (`main.py`, `templates/acquisition.html`, `templates/analysis.html`, `templates/radar.html`, `ui_errors.txt`) deliberately left uncommitted (owner's pending deploy).

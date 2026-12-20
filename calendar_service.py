@@ -5,7 +5,7 @@ import os
 
 class CalendarService:
     def __init__(self):
-        self.db_url = os.getenv("DATABASE_URL", "postgresql://shaun:secret@localhost:5432/bizstack")
+        self.db_url = os.getenv("DATABASE_URL", "postgresql://localhost:5432/bizstack")
 
     def _get_connection(self):
         return psycopg.connect(self.db_url, row_factory=dict_row)
