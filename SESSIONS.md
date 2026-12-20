@@ -1178,3 +1178,9 @@ Disposable E2E databases `bizstack_e2e` and `construction_e2e` (local Postgres),
 - Verified before deploy: `py_compile` clean; 418 passed, 25 skipped (the playwright-dependent `tests/test_e2e_buttons.py` cannot collect without playwright).
 - Deployed to the droplet (`159.203.175.39`) by extracting a `git archive` tar into the rsync-target deploy dir `/opt/bizstack/hosts` and running `docker compose up -d --build hosts`; container `bizstack-hosts-1` rebuilt and restarted.
 - Post-deploy live checks: `https://bizstackperks.com/` 200, `/robots.txt` 301, `/dashboard` 303 to `/login`.
+
+## 2026-12-20 - Stripe payments attributed to the right brand's books
+
+- Broom booking payments were inserted into `payments` without a company, so they defaulted to 'construction'. Checkout metadata now carries the brand (`broom` for cleaning bookings, `construction` for project deposits), and `/api/payments/webhook` resolves it with `_payment_company` (metadata first, then the lead row, then a caller default).
+- Added `test_payment_company.py`. Full suite: 421 passed, 25 skipped (playwright e2e module excluded).
+- Committed `a95aa9b`, deployed to the droplet, live check: `/` 200, `/dashboard` 303 to `/login`.
