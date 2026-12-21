@@ -39,6 +39,36 @@ SUBJECT_RE = re.compile(
     re.I,
 )
 
+# Words that say which site owns a Thumbtack request. Read the service phrase
+# from the subject first ("Customer X needs House Cleaning in ..."); the body is
+# only a tie-breaker. Anything ambiguous is never auto-quoted.
+CLEANING_HINTS = (
+    "clean", "turnover", "housekeep", "maid", "laundry", "move out", "move-out",
+    "move in", "move-in", "oven", "baseboard", "cabinet", "window",
+)
+CONSTRUCTION_HINTS = (
+    "roof", "remodel", "renovat", "drywall", "deck", "fence", "plumb", "electric",
+    "hvac", "floor", "paint", "framing", "siding", "concrete", "tile", "permit",
+    "contractor", "addition", "kitchen", "bathroom", "install", "repair", "handyman",
+)
+
+
+def classify_opportunity(subject: str, body: str = "") -> str:
+    """Return 'broom', 'construction' or '' for a Thumbtack opportunity.
+
+    '' means the request is ambiguous or unrecognised and must go to the owner
+    for a decision instead of being auto-quoted.
+    """
+    service = (parse_subject(subject).get("service") or "").lower()
+    text = service or f"{subject} {body}".lower()
+    cleaning = any(hint in text for hint in CLEANING_HINTS)
+    construction = any(hint in text for hint in CONSTRUCTION_HINTS)
+    if cleaning and not construction:
+        return "broom"
+    if construction and not cleaning:
+        return "construction"
+    return ""
+
 
 def _flag_on(name: str, default: str = "0") -> bool:
     return (os.getenv(name, default) or "").strip().lower() in ("1", "true", "yes", "on")
@@ -146,6 +176,14 @@ def queue_from_raw(db, raw: bytes) -> bool:
     sender = (msg.get("From") or "").lower()
     subject = str(email.header.make_header(decode_header(msg.get("Subject") or "")))
     if "thumbtack" not in sender and "thumbtack" not in subject.lower():
+        return False
+
+    # Only cleaning requests are Broom's. A construction opportunity must never
+    # be answered with a cleaning price, and an ambiguous one waits for the owner.
+    brand = classify_opportunity(subject)
+    if brand != "broom":
+        reason = "construction" if brand == "construction" else "ambiguous"
+        print(f"[thumbtack] not queued ({reason}): {subject[:100]}", flush=True)
         return False
 
     html = ""
