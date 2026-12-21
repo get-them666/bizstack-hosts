@@ -3114,7 +3114,8 @@ def _create_public_booking(db, *, customer_name: str, phone: str, email: str, se
                            date_str: str, time_str: str, job_address: str = "", property_details: str = "",
                            access_notes: str = "", unit_apt: str = "", bedrooms: str = "", bathrooms: str = "",
                            sqft: str = "", access_code: str = "", parking_notes: str = "",
-                           special_notes: str = "", source: str = "website-booking", vapi_call_id: str = "") -> dict:
+                           special_notes: str = "", source: str = "website-booking", vapi_call_id: str = "",
+                           quote_details: str = "") -> dict:
     """Persist one cleaning booking, then notify. Order: validate, save the booking and
     commit, then customer/lead, Stripe checkout, owner alert, and customer text. Only
     the save can fail the request; everything after it is best effort."""
@@ -3169,6 +3170,18 @@ def _create_public_booking(db, *, customer_name: str, phone: str, email: str, se
 
     parsed_end = parsed_start + timedelta(minutes=BOOKABLE_SERVICE_MINUTES[service])
     amount_cents = stripe_svc.get_price(service)
+    # The calculator's shown total wins when it can be recomputed here from the
+    # raw selections; the browser's number itself is never trusted. Without
+    # this a $667 quote was saved and charged as a flat $160 Turnover Cleaning.
+    quote = {}
+    if quote_details:
+        try:
+            import broom_pricing
+            quote = broom_pricing.quote_from_details(quote_details)
+        except Exception as exc:
+            print(f"[book] calculator details ignored: {exc}", flush=True)
+    if quote.get("total_cents"):
+        amount_cents = int(quote["total_cents"])
     with db.cursor() as cur:
         cur.execute("SELECT pg_advisory_xact_lock(%s);", (_BOOKING_LOCK_KEY,))
         cur.execute("SELECT COUNT(*) AS c FROM calendar_events WHERE start_time < %s AND end_time > %s;", (parsed_end, parsed_start))
@@ -3204,7 +3217,7 @@ def _create_public_booking(db, *, customer_name: str, phone: str, email: str, se
     payment_note = ""
     try:
         coupon = _first_clean_coupon(db, event_id, name, phone_s)
-        payment_link = stripe_svc.create_checkout_session(event_id, name, email_s, service, parsed_start, discount_coupon=coupon)
+        payment_link = stripe_svc.create_checkout_session(event_id, name, email_s, service, parsed_start, discount_coupon=coupon, amount_cents=amount_cents)
     except Exception as exc:
         try:
             db.rollback()
@@ -3381,6 +3394,7 @@ async def public_book_submit(
     special_notes: str = Form(""),
     property_details: str = Form(""),
     access_notes: str = Form(""),
+    calc_details: str = Form(""),
     db=Depends(get_db),
 ):
     ctx = _book_page_ctx(request, customer_name=customer_name, phone=phone, email=email, service_type=service_type,
@@ -3395,7 +3409,7 @@ async def public_book_submit(
                                     date_str=date, time_str=time, job_address=job_address, unit_apt=unit_apt, bedrooms=bedrooms,
                                     bathrooms=bathrooms, sqft=sqft, access_code=access_code, parking_notes=parking_notes,
                                     special_notes=special_notes, property_details=property_details, access_notes=access_notes,
-                                    source="website-booking")
+                                    source="website-booking", quote_details=calc_details)
     if not result.get("ok"):
         ctx["error"] = result.get("error") or "Could not create booking."
         return templates.TemplateResponse(request=request, name="book.html", context=ctx)

@@ -1138,6 +1138,11 @@
                         bedrooms: bedLabel(String(b)),
                         bathrooms: bathLabel(String(ba)),
                         sqft: sqft.value || null,
+                        // Raw selections: the server recomputes the total from
+                        // these and never trusts the number below.
+                        addons: Array.from(calc.querySelectorAll('.calc-addon-check:checked')).map(function(cb) { return cb.dataset.addon; }).filter(Boolean),
+                        laundryLoads: loads,
+                        pctModifiers: Array.from(calc.querySelectorAll('.calc-pct-check:checked')).map(function(cb) { return cb.dataset.modifier; }).filter(Boolean),
                         base: base,
                         discountRate: discountRate,
                         discountAmount: discountAmount,

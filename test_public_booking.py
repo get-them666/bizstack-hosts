@@ -137,6 +137,85 @@ def test_dashboard_and_calendar_api_include_dispatch_fields():
     assert "/api/calendar-events/{event_id}/dispatch" in main
     assert "Mark Dispatched" in Path('templates/dashboard.html').read_text(encoding='utf-8')
 
+
+def test_calculator_quote_is_saved_and_charged_not_the_catalogue_price(monkeypatch):
+    """Live bug: the calculator showed $667 but the booking saved and charged $160.
+
+    The catalogue price (Turnover Cleaning) must not override the calculator's
+    server-recomputed quote.
+    """
+    import json
+
+    import main
+
+    class FakeCursor:
+        def __init__(self):
+            self.sql = []
+            self._fetchone = None
+
+        def execute(self, sql, params=None):
+            self.sql.append((sql, params))
+            s = ' '.join(sql.split()).lower()
+            if 'select count(*) as c from calendar_events' in s:
+                self._fetchone = {'c': 0}
+            elif 'returning id' in s:
+                self._fetchone = {'id': 42}
+            else:
+                self._fetchone = {'id': 1}
+
+        def fetchone(self):
+            return self._fetchone
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+    class FakeDB:
+        def __init__(self):
+            self.cur = FakeCursor()
+
+        def cursor(self):
+            return self.cur
+
+        def commit(self):
+            pass
+
+        def rollback(self):
+            pass
+
+    charged = {}
+
+    def fake_checkout(*args, **kwargs):
+        charged.update(kwargs)
+        return 'https://pay.test/ok'
+
+    monkeypatch.setattr(main.stripe_svc, 'get_price', lambda service_type: 16000)
+    monkeypatch.setattr(main.stripe_svc, 'create_checkout_session', fake_checkout)
+    monkeypatch.setattr(main.documents_service, 'smtp_config_from_env', lambda: {})
+    main._PUBLIC_BOOK_BUCKET.clear()
+
+    details = json.dumps({
+        "serviceType": "standard", "bedrooms": "4", "bathrooms": "3",
+        "frequency": "one-time", "addons": ["oven"], "laundryLoads": 0,
+        "pctModifiers": ["deep", "moveout"],
+    })
+    db = FakeDB()
+    res = main._create_public_booking(
+        db, customer_name='Test Customer', phone='+15555550100',
+        email='customer@example.com', service_type='Standard Residential Clean',
+        date_str='2099-01-01', time_str='10:00', source='website-booking',
+        quote_details=details)
+
+    assert res['ok'] is True
+    assert res['amount_usd'] == '667.00'
+    assert charged.get('amount_cents') == 66700, "Stripe must charge the shown quote"
+    insert_params = [p for s, p in db.cur.sql
+                     if 'insert into calendar_events' in ' '.join(s.split()).lower()][0]
+    assert 66700 in insert_params, "the saved booking must carry the shown quote"
+
+
 def test_client_ip_is_the_proxy_appended_hop():
     from starlette.requests import Request
 

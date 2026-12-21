@@ -59,12 +59,17 @@ class StripeService:
         service_type: str,
         start_time: datetime,
         discount_coupon: str = None,
+        amount_cents: int = 0,
     ) -> str:
-        """Create a Stripe Checkout Session for a single booking. Returns the checkout URL."""
+        """Create a Stripe Checkout Session for a single booking. Returns the checkout URL.
+
+        ``amount_cents`` is the server-recomputed quote for this booking; when
+        it is absent the flat catalogue price is used.
+        """
         if not self.is_configured():
             raise RuntimeError("STRIPE_SECRET_KEY is not configured.")
 
-        amount_cents = self.get_price(service_type)
+        amount_cents = int(amount_cents or 0) or self.get_price(service_type)
         if amount_cents <= 0:
             raise ValueError(f"No price configured for service type: {service_type}")
 
