@@ -4,6 +4,32 @@
 
 ---
 
+## 2026-12-21 — Session 20: Test Bookings Removed, Reusable Purge Script
+
+Owner identified bookings #12 and #13 as tests and asked for a repeatable way
+to remove such rows.
+
+**Removed:** #12 ($160 turnover) and #13 ($275 deep), both unpaid, no payments
+records and no Stripe checkout session. Only `calendar_events` rows were
+deleted; the customer/lead rows they matched were created on 2026-12-18,
+before the bookings, so they are real records and were left alone. Rows were
+backed up first to
+`/opt/bizstack/backups/purged-bookings-20261221-194742.json`.
+
+**New `scripts/purge_test_bookings.py`** (in the image, dry run by default):
+- `--ids 12,13` lists what would go; `--commit` deletes.
+- Writes a JSON backup of every row before deleting.
+- Refuses a booking that is paid or has a `payments` record unless `--force`.
+- Expires the booking's Stripe checkout session on commit so an old link
+  cannot still be paid.
+- Never touches customers or leads.
+- `test_purge_test_bookings.py` (5 tests) pins id parsing and the money guards.
+
+**Deploy:** script copied into the image and `docker compose up -d --build
+hosts`; `/health` 200 and the script reports #12/#13 as already gone.
+
+---
+
 ## 2026-12-21 — Session 19: The Booking Form's Size Fields Now Set The Price
 
 Owner: "the quote I am giving someone should stay that quote" -- the public
