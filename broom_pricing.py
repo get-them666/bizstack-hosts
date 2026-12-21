@@ -56,6 +56,55 @@ def _as_int(value: Any) -> int:
         return 0
 
 
+def _as_num(value: Any) -> float:
+    """Bathrooms can be half (3.5), so parse a decimal, never truncate to an int."""
+    try:
+        return float(str(value).strip())
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def service_key(label: Any) -> str:
+    """Map a booking service label to the calculator's base: 'turnover' or 'standard'."""
+    low = str(label or "").lower()
+    if any(word in low for word in ("turnover", "rental", "airbnb", "vrbo", "short-term")):
+        return "turnover"
+    return "standard"
+
+
+def modifiers_for(label: Any) -> List[str]:
+    """Percentage modifiers implied by a booking service label."""
+    low = str(label or "").lower()
+    out = []
+    if "deep" in low:
+        out.append("deep")
+    if "move" in low:
+        out.append("moveout")
+    if "post" in low and "construction" in low:
+        out.append("deep")  # the post-construction rate is the deep rate plus add-ons
+    return out
+
+
+def quote_for_booking(service_label: Any, bedrooms: Any, bathrooms: Any) -> Dict[str, Any]:
+    """Quote for a booking form that sends a service label plus bed/bath counts.
+
+    Returns ``{}`` for flat-fee services (linen restock, inspection) and when no
+    size is known, so the caller keeps the catalogue price instead of guessing.
+    """
+    low = str(service_label or "").lower()
+    if any(word in low for word in ("linen", "inspection")):
+        return {}
+    if not str(bedrooms or "").strip() and not str(bathrooms or "").strip():
+        return {}
+    return quote(
+        service=service_key(service_label),
+        bedrooms=bedrooms,
+        bathrooms=bathrooms,
+        modifiers=modifiers_for(service_label),
+    )
+
+
+
 def quote(*, service: str = "standard", bedrooms: Any = 2, bathrooms: Any = 1,
           frequency: str = "one-time", addons: Iterable[str] = (),
           laundry_loads: Any = 0, modifiers: Iterable[str] = ()) -> Dict[str, Any]:
@@ -66,7 +115,7 @@ def quote(*, service: str = "standard", bedrooms: Any = 2, bathrooms: Any = 1,
     """
     svc = "turnover" if str(service).strip().lower() == "turnover" else "standard"
     b = _clamp(_as_int(bedrooms), 0, 7)
-    ba = _clamp(_as_int(bathrooms) or 1, 1, 5)
+    ba = _clamp(_as_num(bathrooms) or 1.0, 1.0, 5.0)
     freq = frequency if frequency in FREQ_DISCOUNT else "one-time"
 
     base_map = TURNOVER_BASE if svc == "turnover" else STANDARD_BASE
@@ -113,16 +162,16 @@ def quote(*, service: str = "standard", bedrooms: Any = 2, bathrooms: Any = 1,
         "bathrooms": ba,
         "frequency": freq,
         "frequency_label": FREQ_LABEL[freq],
-        "base_cents": base * 100,
-        "discount_cents": discount * 100,
-        "discounted_base_cents": discounted_base * 100,
+        "base_cents": _round(base * 100),
+        "discount_cents": _round(discount * 100),
+        "discounted_base_cents": _round(discounted_base * 100),
         "addon_lines": addon_lines,
-        "flat_cents": flat * 100,
-        "subtotal_cents": subtotal * 100,
+        "flat_cents": _round(flat * 100),
+        "subtotal_cents": _round(subtotal * 100),
         "pct_rate": pct_rate,
         "pct_parts": pct_parts,
-        "condition_cents": condition * 100,
-        "total_cents": total * 100,
+        "condition_cents": _round(condition * 100),
+        "total_cents": _round(total * 100),
     }
 
 

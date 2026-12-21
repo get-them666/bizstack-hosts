@@ -3170,8 +3170,9 @@ def _create_public_booking(db, *, customer_name: str, phone: str, email: str, se
 
     parsed_end = parsed_start + timedelta(minutes=BOOKABLE_SERVICE_MINUTES[service])
     amount_cents = stripe_svc.get_price(service)
-    # The calculator's shown total wins when it can be recomputed here from the
-    # raw selections; the browser's number itself is never trusted. Without
+    # The customer's quote wins when the server can reproduce it: the
+    # calculator's raw selections first, then the booking form's service +
+    # bed/bath counts. The browser's number itself is never trusted. Without
     # this a $667 quote was saved and charged as a flat $160 Turnover Cleaning.
     quote = {}
     if quote_details:
@@ -3180,6 +3181,12 @@ def _create_public_booking(db, *, customer_name: str, phone: str, email: str, se
             quote = broom_pricing.quote_from_details(quote_details)
         except Exception as exc:
             print(f"[book] calculator details ignored: {exc}", flush=True)
+    if not quote.get("total_cents"):
+        try:
+            import broom_pricing
+            quote = broom_pricing.quote_for_booking(requested, beds, baths)
+        except Exception as exc:
+            print(f"[book] size-based quote skipped: {exc}", flush=True)
     if quote.get("total_cents"):
         amount_cents = int(quote["total_cents"])
     with db.cursor() as cur:
@@ -3373,6 +3380,21 @@ async def bookings_redirect():
 @app.get("/book", response_class=HTMLResponse)
 async def public_book_page(request: Request):
     return templates.TemplateResponse(request=request, name="book.html", context=_book_page_ctx(request))
+
+
+@app.get("/api/public/quote")
+async def public_quote(service_type: str = "", bedrooms: str = "", bathrooms: str = ""):
+    """The price the booking page shows -- computed by the same code that books it.
+
+    One source of truth: the page never adds up a price in JavaScript, so what
+    the customer sees cannot drift from what is saved and charged.
+    """
+    import broom_pricing
+    q = broom_pricing.quote_for_booking(service_type, bedrooms, bathrooms)
+    total = int(q.get("total_cents") or 0)
+    return JSONResponse({"ok": bool(total), "total_cents": total,
+                         "total_usd": f"{total / 100:.2f}",
+                         "service_type": service_type})
 
 
 @app.post("/book", response_class=HTMLResponse)

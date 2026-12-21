@@ -216,6 +216,71 @@ def test_calculator_quote_is_saved_and_charged_not_the_catalogue_price(monkeypat
     assert 66700 in insert_params, "the saved booking must carry the shown quote"
 
 
+def test_book_form_size_fields_price_the_job(monkeypatch):
+    """4 bed / 3.5 bath Deep Clean is $536.50, not the flat $275 catalogue price.
+
+    The /book form collects the size fields; they used to be ignored.
+    """
+    import main
+
+    class Cur:
+        def __init__(self):
+            self.sql = []
+            self._one = None
+
+        def execute(self, sql, params=None):
+            self.sql.append((sql, params))
+            s = ' '.join(sql.split()).lower()
+            if 'select count(*) as c from calendar_events' in s:
+                self._one = {'c': 0}
+            elif 'returning id' in s:
+                self._one = {'id': 77}
+            else:
+                self._one = {'id': 1}
+
+        def fetchone(self):
+            return self._one
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+    class DB:
+        def __init__(self):
+            self.cur = Cur()
+
+        def cursor(self):
+            return self.cur
+
+        def commit(self):
+            pass
+
+        def rollback(self):
+            pass
+
+    charged = {}
+
+    def fake_checkout(*args, **kwargs):
+        charged.update(kwargs)
+        return 'https://pay.test/x'
+
+    monkeypatch.setattr(main.stripe_svc, 'get_price', lambda service_type: 27500)
+    monkeypatch.setattr(main.stripe_svc, 'create_checkout_session', fake_checkout)
+    monkeypatch.setattr(main.documents_service, 'smtp_config_from_env', lambda: {})
+    main._PUBLIC_BOOK_BUCKET.clear()
+
+    res = main._create_public_booking(
+        DB(), customer_name='Test Customer', phone='+15555550100',
+        email='customer@example.com', service_type='Deep Clean',
+        date_str='2099-01-01', time_str='10:00', bedrooms='4', bathrooms='3.5')
+    assert res['ok'] is True
+    assert res['amount_usd'] == '536.50'
+    assert charged.get('amount_cents') == 53650
+
+
+
 def test_client_ip_is_the_proxy_appended_hop():
     from starlette.requests import Request
 

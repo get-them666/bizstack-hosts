@@ -120,6 +120,10 @@
                     <option value="Inspection" {% if service_type == 'Inspection' %}selected{% endif %}>Inspection</option>
                 </select>
             </div>
+            <div id="quote-estimate" class="hidden rounded-2xl border border-emerald-200 bg-emerald-50 px-4 py-3 text-sm text-emerald-800">
+                Estimated price: <span id="quote-total" class="font-bold">--</span>
+                <span class="text-emerald-700/70">&middot; this is what you will be charged when you book</span>
+            </div>
             <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
                 <div>
                     <label class="block text-xs font-semibold text-slate-700 uppercase tracking-wider mb-1">Preferred Date</label>
@@ -259,6 +263,45 @@
 })();
 </script>
 {{ site_theme_state().decor | safe }}
+<script>
+  // Live price for the booking form. The number is computed by the server
+  // (/api/public/quote) with the same code that books the job, so the price on
+  // screen cannot drift from the price saved and charged.
+  (function () {
+    var form = document.getElementById('book-form') || document.querySelector('form[action="/book"]');
+    if (!form) return;
+    var service = form.querySelector('[name="service_type"]');
+    var beds = form.querySelector('[name="bedrooms"]');
+    var baths = form.querySelector('[name="bathrooms"]');
+    var box = document.getElementById('quote-estimate');
+    var total = document.getElementById('quote-total');
+    if (!service || !beds || !baths || !box || !total) return;
+    var seq = 0;
+    function refresh() {
+      var mine = ++seq;
+      var q = 'service_type=' + encodeURIComponent(service.value) +
+              '&bedrooms=' + encodeURIComponent(beds.value) +
+              '&bathrooms=' + encodeURIComponent(baths.value);
+      fetch('/api/public/quote?' + q)
+        .then(function (r) { return r.json(); })
+        .then(function (d) {
+          if (mine !== seq) return;
+          if (d && d.ok) {
+            total.textContent = '$' + Number(d.total_usd).toLocaleString('en-US', { minimumFractionDigits: 2 });
+            box.classList.remove('hidden');
+          } else {
+            box.classList.add('hidden');
+          }
+        })
+        .catch(function () { box.classList.add('hidden'); });
+    }
+    [service, beds, baths].forEach(function (el) {
+      el.addEventListener('change', refresh);
+      el.addEventListener('input', refresh);
+    });
+    refresh();
+  })();
+</script>
 <div aria-hidden="true" style="position:fixed;right:18px;bottom:14px;font-size:2rem;opacity:.35;pointer-events:none;z-index:40;transform:rotate(-8deg);">{{ site_theme_state().emoji }}</div>
 </body>
 </html>

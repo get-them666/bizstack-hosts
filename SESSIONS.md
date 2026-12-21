@@ -4,6 +4,39 @@
 
 ---
 
+## 2026-12-21 — Session 19: The Booking Form's Size Fields Now Set The Price
+
+Owner: "the quote I am giving someone should stay that quote" -- the public
+`/book` form collected service, bedrooms, bathrooms and sqft, then priced the
+job from the flat catalogue ($160 turnover / $275 deep). The fields were
+decorative and the saved amount could not match what the customer was told.
+
+**Fix:**
+- `broom_pricing.quote_for_booking(label, bedrooms, bathrooms)` maps a booking
+  service label onto the calculator base (turnover vs standard) and modifiers
+  (deep +35%, move-out +30%), returning `{}` for flat services (linen,
+  inspection) so those keep their catalogue price.
+- `broom_pricing` now parses bathrooms as a decimal: `/book` allows 3.5 and
+  `int('3.5')` used to collapse it to 1 bathroom.
+- `_create_public_booking` prices the job from the calculator payload first,
+  then from the form's service + bed/bath, and falls back to the catalogue
+  price only when neither is available. Stripe checkout receives the same
+  amount.
+- New `GET /api/public/quote` and a live estimate line on `/book`: the page
+  displays the server's number (same function that books it), so the front end
+  cannot drift from the back end.
+- Tests: `test_broom_pricing.py` (fractional baths, flat services, label
+  mapping) and `test_public_booking.py::test_book_form_size_fields_price_the_job`
+  (4 bed / 3.5 bath Deep Clean saves and charges $536.50).
+
+**Deploy:** server copies matched HEAD (CRLF only), backed up to
+`/opt/bizstack/backups/hosts-pre-booking-price-20261221-191851`, files copied,
+`docker compose up -d --build hosts`. `/health` 200; live
+`/api/public/quote` returns 53650 for Deep Clean 4/3.5 and 27500 for Turnover
+2/2; `/book` serves the estimate line.
+
+---
+
 ## 2026-12-21 — Session 18: Thumbtack Opportunities Routed By Trade
 
 `THUMBTACK_AUTO_SEND=1` is live and 79 Thumbtack offers have already been sent,

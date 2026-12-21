@@ -67,3 +67,24 @@ def test_malformed_details_return_empty_instead_of_raising():
     assert bp.quote_from_details("not json") == {}
     assert bp.quote_from_details("") == {}
     assert bp.quote_from_details(None) == {}
+
+
+def test_fractional_bathrooms_are_not_truncated():
+    """/book lets the owner enter 3.5 baths; int('3.5') used to become 0 -> 1 bath."""
+    q = bp.quote_for_booking("Deep Clean", "4", "3.5")
+    assert q["bathrooms"] == 3.5
+    assert q["base_cents"] == 39750      # 310 + 35 * 2.5
+    assert q["total_cents"] == 53650     # + 35% deep, half-up
+
+
+def test_flat_fee_services_keep_the_catalogue_price():
+    assert bp.quote_for_booking("Linen Restock", "2", "1") == {}
+    assert bp.quote_for_booking("Inspection", "2", "1") == {}
+
+
+def test_booking_labels_map_to_the_right_base_and_modifier():
+    assert bp.service_key("Turnover Cleaning") == "turnover"
+    assert bp.service_key("Deep Clean") == "standard"
+    assert bp.modifiers_for("Deep Clean") == ["deep"]
+    assert bp.modifiers_for("Move-In / Move-Out") == ["moveout"]
+
