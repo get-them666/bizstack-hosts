@@ -4,6 +4,50 @@
 
 ---
 
+## 2026-12-21 — Session 17: Calculator Quote Was Saved And Charged As $160
+
+Owner reported booking #12: the turnover calculator showed **$667**, the
+confirmation and the booking card said **$160 Turnover Cleaning**.
+
+**Root cause:** `templates/index.html` posted the calculator total and its
+details to `/book`, but `public_book_submit` accepted neither, and
+`_create_public_booking` priced the job with `stripe_svc.get_price(service)`.
+`_normalize_booking_service` maps "Standard Residential Clean" to Turnover
+Cleaning, so the flat $160 catalogue price replaced the customer's quote. The
+Stripe checkout had the same defect (`create_checkout_session` re-read the
+catalogue price), so the payment link would also have charged $160.
+
+**Fix (`5a70bc7`):**
+- `broom_pricing.py` (new) mirrors the calculator's tables and order of
+  operations in Python (half-up rounding to match `Math.round`), recomputing
+  the total from raw selections. Nothing the browser sends is trusted as a
+  price, only as selections; unknown add-ons are ignored and inputs are clamped
+  like the page.
+- The calculator now includes `addons`, `laundryLoads` and `pctModifiers` in
+  `calc_details`.
+- `/book` forwards `calc_details`; `_create_public_booking` recomputes the
+  quote and uses it for `calendar_events.amount_cents`, falling back to the
+  catalogue price only when no details arrive.
+- `stripe_service.create_checkout_session(amount_cents=...)` charges the same
+  server-computed amount.
+- `test_broom_pricing.py` (9 tests, incl. the reported $667 case) and a
+  `/book` integration test asserting the saved row and the Stripe call both
+  carry 66700.
+
+**Deploy:** the deploy dir held CRLF copies of the last commit (blob hashes
+match after `tr -d '\r'`), so no owner hotfix was overwritten; backed up to
+`/opt/bizstack/backups/hosts-pre-pricing-fix-20261221-174814`, changed files
+copied, `docker compose up -d --build hosts`. `/health` 200; the container's
+`broom_pricing` returns 66700 for the page payload and the live page serves
+the new JS. No booking was created in production.
+
+**Found, not fixed:** `hosts.env` has a stale `IMAP_PASS` (invalid) next to the
+working `IMAP_PASSWORD`; Zoho IMAP access is disabled on hello@; the Google
+OAuth client is deleted (`deleted_client`). Inbound email needs the IMAP toggle
+or a new Google client.
+
+---
+
 ## 2026-12-03 — Session 16: Malcolm Britt booked into the Broom books
 
 - Job from Thumbtack messages: **Malcolm Britt**, House Cleaning, 3 bed,
