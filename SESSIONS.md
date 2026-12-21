@@ -4,6 +4,38 @@
 
 ---
 
+## 2026-12-21 — Session 18: Thumbtack Opportunities Routed By Trade
+
+`THUMBTACK_AUTO_SEND=1` is live and 79 Thumbtack offers have already been sent,
+but `thumbtack_autosend.queue_from_raw` queued **every** Thumbtack opportunity
+for Broom -- a roofing or remodel request would have been answered with a
+cleaning price. Inbound Thumbtack mail reaches this worker from the shared
+hello@ inbox, so the brand has to be decided per message.
+
+**Fix (`8f66c09`):**
+- `classify_opportunity(subject, body)` reads the service phrase from the
+  subject ("Customer X needs House Cleaning in ...") and returns `broom`,
+  `construction` or `""`. Cleaning hints (clean, turnover, move-out, oven,
+  baseboards, cabinets...) map to Broom; trade hints (roof, remodel, drywall,
+  deck, plumbing, permit...) map to BuildStack. Both or neither => `""`.
+- `queue_from_raw` refuses anything that is not `broom`, logging the reason, so
+  a construction request is never auto-quoted with cleaning prices and an
+  ambiguous one waits for the owner.
+- `test_thumbtack_routing.py` (4 tests): the owner's live House Cleaning
+  example routes to Broom, trade examples to BuildStack, Kitchen cleaning and
+  unrecognised requests are held, and a construction email never reaches the DB.
+
+**Deploy:** server copy matched HEAD (CRLF only); files copied and
+`docker compose up -d --build hosts`. `/health` 200; the container classifies
+the three examples as expected.
+
+**Not done:** construction opportunities are dropped here, not staged on
+BuildStack -- that half needs a construction-side intake. The
+`soleary0006@gmail.com` mailbox is still unreadable (its Google OAuth client
+was deleted). Inbound email is still waiting on the Zoho IMAP toggle.
+
+---
+
 ## 2026-12-21 — Session 17: Calculator Quote Was Saved And Charged As $160
 
 Owner reported booking #12: the turnover calculator showed **$667**, the
