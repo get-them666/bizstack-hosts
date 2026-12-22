@@ -1506,3 +1506,28 @@ Code only. No deploy, no production env change, no Meta account change. Nothing 
 ### Not done (needs the owner)
 - Real Meta credentials in `hosts.env` / the construction env, and the callback URL registered in Meta's app (`https://bizstackperks.com/comms/whatsapp-webhook`, `https://construction.bizstackperks.com/comms/whatsapp-webhook`).
 - Deploy, then one live test message per brand.
+
+## 2026-12-22 — Session: SMS lead owner alert (inbound text notifications)
+
+### Scope
+Fix a gap in the inbound SMS flow: `/comms/sms-webhook` created a lead record for every new texter but never alerted the owner. Voice calls already triggered `_notify_call_started`/`_finish_call_and_notify`; SMS leads were silent — visible only passively on `/dashboard`/`/comms`.
+
+### What changed
+- `main.py` (`/comms/sms-webhook`): after the brand-scoped lead upsert, when a **new** lead is inserted (not a re-texter with an existing lead), call `owner_alerts.notify_owner` with `kind="new_lead"`. The alert writes an `alerts` row, emails every `NOTIFY_EMAIL` target, and sends an SMS to `OWNER_MOBILE` when `OWNER_SMS_ENABLED=1`. All failures are logged, never raised, so a notification problem can never drop the inbound text or its TwiML reply. Brand isolation is preserved: the subject/body/SMS use `brand_name(brand)` resolved by `brand_for_call(To)`, never hardcoded phone numbers.
+- `test_comms_webhooks.py`: added `test_new_sms_lead_alerts_owner` (new SMS text → lead row + owner email + owner SMS) and `test_re_texter_does_not_get_duplicate_lead_alert` (same number texting twice → one alert only).
+
+### Verification
+- `py_compile` clean on `main.py` and `test_comms_webhooks.py`.
+- pyflakes: no new issues on changed lines.
+- Full suite with `TEST_DATABASE_URL=postgresql:///bizstack_hosts_test`: **507 passed**, 6 pre-existing e2E errors (require live uvicorn servers on ports 8000/8001). 0 failures.
+- Brand check clean: no hardcoded Broom/Construction numbers in changed code.
+
+### Deploy
+- Commit `bfc60db` pushed to `origin/main`.
+- rsynced to `/opt/bizstack/hosts` on `159.203.175.39` (excluding `.env`), rebuilt `bizstack-hosts-1` via `docker compose up -d --build hosts`.
+- Smoke check (external, against `https://bizstackperks.com`): `/health` 200, `/` 200, `/sitemap.xml` 200, `/robots.txt` 200, `POST /voice.swml` 200 (valid SWML), `POST /comms/voice-webhook` 200 (valid TwiML, Broom-branded), `POST /comms/sms-webhook` 200 (valid TwiML). `/dashboard` and `/comms` return 303 to login (expected for unauthenticated). Deploy container `bizstack-hosts-1` recreated and Started.
+
+### Not done (needs the owner)
+- `NOTIFY_EMAIL` and `OWNER_MOBILE`/`OWNER_SMS_ENABLED` must be set in production `hosts.env` for owner alerts to actually leave the system. Without them, the `alerts` row is still written (visible on `/dashboard`/`/comms`) but email/SMS delivery is skipped.
+- `OPENAI_API_KEY` must be set for the AI assistant to generate replies (without it, callers/texters get the fallback "Message received. Our team will follow up.").
+- `SIGNALWIRE_PHONE` / `CONSTRUCTION_SIGNALWIRE_PHONE` and SignalWire webhook URLs must point to `/comms/voice-webhook` and `/comms/sms-webhook` on the public domain.
