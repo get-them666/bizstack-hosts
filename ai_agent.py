@@ -170,7 +170,7 @@ TOOL USAGE RULES:
                         },
                         ["customer_name", "phone", "service_type", "start_time"],
                         "service_type: one of Turnover Cleaning, Deep Cleaning, "
-                        "Linen Restock, Inspection.",
+                        "Standard Cleaning, Linen Restock, Inspection.",
                     ),
                 },
             },

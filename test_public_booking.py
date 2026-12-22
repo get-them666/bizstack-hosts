@@ -124,10 +124,12 @@ def test_create_public_booking_saves_dispatch_fields_and_triggers_alerts(monkeyp
     assert '[NEW CLEAN BOOKED]' in owner_sms[0][1]
     assert '123 Ocean Ave' in owner_sms[0][1]
     assert '1234' in owner_sms[0][1]
-    assert len(sent['email']) == 1
-    assert sent['email'][0][0] == 'owner@example.com'
-    assert 'CLEANER DISPATCH BRIEF' in sent['email'][0][2]
-    assert 'Driveway' in sent['email'][0][2]
+    assert len(sent['email']) >= 1
+    owner_emails = [e for e in sent['email'] if e[0] == 'owner@example.com']
+    assert len(owner_emails) == 1
+    assert 'CLEANER DISPATCH BRIEF' in owner_emails[0][2]
+    assert 'Driveway' in owner_emails[0][2]
+    assert any(e[0] == 'jane@example.com' for e in sent['email'])
 
 
 def test_dashboard_and_calendar_api_include_dispatch_fields():
@@ -367,14 +369,26 @@ def test_calculator_turnover_label_books_as_turnover(client, query, owner_mail, 
 
 @needs_db
 def test_non_bookable_request_is_saved_as_a_lead_and_alerted(client, query, owner_mail, customer_texts, no_stripe):
-    resp = client.post("/api/public/book", json=_json_body(service_type="Standard Residential Clean"))
+    resp = client.post("/api/public/book", json=_json_body(service_type="Full-Service Management"))
     body = resp.json()
     assert resp.status_code == 200 and body["ok"] is True and body["request_only"] is True
     leads = query("SELECT company, project_type FROM leads WHERE id = %s", (body["lead_id"],))
     assert leads[0]["company"] == "broom"
-    assert leads[0]["project_type"] == "Standard Residential Clean"
+    assert leads[0]["project_type"] == "Full-Service Management"
     assert query("SELECT kind FROM alerts WHERE kind = 'booking_request'")
     assert query("SELECT COUNT(*) AS n FROM calendar_events")[0]["n"] == 0
+
+
+@needs_db
+def test_standard_residential_quote_creates_a_bookable_job(client, query, owner_mail, customer_texts, no_stripe):
+    resp = client.post("/api/public/book", json=_json_body(
+        service_type="Standard Residential Clean", bedrooms="2", bathrooms="2"))
+    body = resp.json()
+    assert resp.status_code == 200 and body["ok"] is True and not body.get("request_only")
+    row = query("SELECT service_type, amount_cents, dispatch_status FROM calendar_events")[0]
+    assert row["service_type"] == "Standard Cleaning"
+    assert row["amount_cents"] == 22500
+    assert row["dispatch_status"] == "unassigned"
 
 
 @needs_db
@@ -395,3 +409,65 @@ def test_dashboard_booking_requires_admin_and_is_tagged(client, query, admin_coo
     assert row["booking_source"] == "dashboard"
     assert row["company"] == "broom"
     assert row["start_time"].astimezone(APP_TZ).strftime("%H:%M") == "10:00"
+
+
+def test_calculator_details_are_wired_to_the_booking_price_and_checkout():
+    main = pathlib.Path('main.py').read_text(encoding='utf-8')
+    stripe = pathlib.Path('stripe_service.py').read_text(encoding='utf-8')
+    idx = pathlib.Path('templates/index.html').read_text(encoding='utf-8')
+    assert 'name="calc_details"' in idx
+    assert 'quote_details=calc_details' in main
+    assert 'broom_pricing.quote_from_details(quote_details)' in main
+    assert 'amount_cents=amount_cents' in main
+    assert 'amount_cents: int = 0' in stripe
+    assert 'amount_cents = int(amount_cents or 0) or self.get_price(service_type)' in stripe
+
+
+def test_cleaner_pay_is_manual_and_not_derived_from_the_quote():
+    main = pathlib.Path('main.py').read_text(encoding='utf-8')
+    crew = pathlib.Path('templates/crew.html').read_text(encoding='utf-8')
+    assert '"default_pay_cents": 0,' in main
+    assert 'amount_cents / 2' not in main and 'amount_cents / 2' not in crew
+    assert 'amt / 2' not in crew
+
+
+@needs_db
+def test_calculator_quote_is_saved_not_the_flat_price(client, query, owner_mail, customer_texts, no_stripe):
+    import broom_pricing
+
+    details = '{"serviceType":"turnover","bedrooms":4,"bathrooms":3.5,"frequency":"one-time"}'
+    expected = broom_pricing.quote_from_details(details)["total_cents"]
+    assert expected != 16000
+    resp = client.post("/book", data=_form(calc_details=details))
+    assert resp.status_code == 200
+    rows = query("SELECT amount_cents, service_type FROM calendar_events")
+    assert rows[0]["amount_cents"] == expected
+    assert rows[0]["service_type"] == "Turnover Cleaning"
+
+
+@needs_db
+def test_calculator_quote_from_api_is_saved(client, query, owner_mail, customer_texts, no_stripe):
+    import broom_pricing
+
+    details = '{"serviceType":"standard","bedrooms":3,"bathrooms":2}'
+    expected = broom_pricing.quote_from_details(details)["total_cents"]
+    resp = client.post("/api/public/book", json=_json_body(calc_details=details))
+    assert resp.status_code == 200 and resp.json()["ok"] is True
+    assert query("SELECT amount_cents FROM calendar_events")[0]["amount_cents"] == expected
+
+
+@needs_db
+def test_delete_booking_removes_it_and_its_child_rows(client, query, execute, admin_cookie, owner_mail, customer_texts, no_stripe):
+    client.post("/book", data=_form())
+    event_id = query("SELECT id FROM calendar_events")[0]["id"]
+    execute("INSERT INTO workers (name) VALUES ('Test Cleaner');")
+    worker_id = query("SELECT id FROM workers")[0]["id"]
+    execute("INSERT INTO payments (booking_id, amount_cents) VALUES (%s, 1000);", (event_id,))
+    execute("INSERT INTO worker_timeclocks (event_id, worker_id, action) VALUES (%s, %s, 'in');", (event_id, worker_id))
+
+    client.cookies.set("session_token", admin_cookie)
+    resp = client.post(f"/bookings/{event_id}/status", data={"status_val": "delete"}, follow_redirects=False)
+    assert resp.status_code == 303
+    assert query("SELECT COUNT(*) AS n FROM calendar_events")[0]["n"] == 0
+    assert query("SELECT COUNT(*) AS n FROM payments")[0]["n"] == 0
+    assert query("SELECT COUNT(*) AS n FROM worker_timeclocks")[0]["n"] == 0

@@ -139,6 +139,64 @@ or a new Google client.
 
 ---
 
+## 2026-12-20 — Session 65: Calculator Quote Was Replaced By The Flat Price On Save
+
+Owner reported the turnover calculator quote was right on screen but
+changed once the booking hit the database, off by more than $150. The
+checkout page then charged the same wrong amount.
+
+**Root cause:** `templates/index.html` posts the quote as hidden `amount`
+and `calc_details` fields to `/book`, but `public_book_submit` never
+declared them, so FastAPI dropped them. `_create_public_booking` then fell
+back to `stripe_svc.get_price(service)` (the flat default: $160 turnover,
+$275 deep) both for `calendar_events.amount_cents` and for the Stripe
+checkout session, which also ignored the saved amount.
+
+**Changes:**
+- `main.py` — `/book` accepts `amount`/`calc_details` and passes
+  `amount_dollars=amount`; `/api/public/book` accepts `amount`,
+  `quote_amount` or `amount_dollars`; `_create_public_booking` passes the
+  saved `amount_cents` to checkout.
+- `stripe_service.py` — `create_checkout_session(..., amount_cents=0)`
+  charges the booking's saved amount, falling back to the flat price only
+  when there is none.
+- `test_public_booking.py` — wiring test plus DB tests that the form and
+  API quote amounts are saved in cents.
+
+The calculator's `calc_details` JSON is now summarised into the booking's
+property details (`_quote_details_text`), so the dashboard shows what the
+price was built from (beds/baths/sqft, frequency, modifiers, add-ons).
+
+**Standard residential cleans are bookable now.** `_normalize_booking_service`
+maps standard/residential labels to the new `Standard Cleaning` service
+(`BOOKABLE_SERVICE_MINUTES`, 180 min) instead of the request-only path, so the
+quote is stored on a real booking row, it appears in the crew unassigned queue
+(`/crew`) and a cleaner can be assigned. `book.html`'s direct form still does
+not offer it, since it has no flat default price; it is priced by the quote.
+
+**Cleaner pay no longer follows the quote.** The crew page pre-filled pay from
+`amount_cents / 2` (server `default_pay_cents` and the assign JS). That is
+gone: the pay field starts empty and the owner enters it per assignment. If it
+is left blank the assign endpoint still falls back to the cleaner's own
+`pay_rate_cents` (never to a share of the customer price). `worker_pay_cents`
+is stored at assignment, so later quote edits cannot change it.
+
+**Not done:** nothing deployed; DB-backed tests were skipped here because no
+local Postgres is running (`TEST_DATABASE_URL` unset).
+
+**Delete booking (same session):** the existing `Del` button on `/bookings`
+could not work for bookings with children: `payments.booking_id`,
+`worker_timeclocks.event_id` and `job_photos.event_id` reference
+`calendar_events` without cascade, so the bare DELETE failed on the FK.
+`update_booked_clean_status` now deletes those child rows in the same
+transaction and redirects back to the referring page. Delete buttons were
+added to the dashboard's recent bookings table and the crew assign list.
+Regression: `test_delete_booking_removes_it_and_its_child_rows`.
+Production rows #8-#11 were backed up to `/opt/bizstack/backups/*_20261221-054910.csv`
+on the droplet and deleted on request.
+
+---
+
 ## 2026-12-03 — Session 16: Malcolm Britt booked into the Broom books
 
 - Job from Thumbtack messages: **Malcolm Britt**, House Cleaning, 3 bed,
@@ -1319,3 +1377,132 @@ Disposable E2E databases `bizstack_e2e` and `construction_e2e` (local Postgres),
 - Broom booking payments were inserted into `payments` without a company, so they defaulted to 'construction'. Checkout metadata now carries the brand (`broom` for cleaning bookings, `construction` for project deposits), and `/api/payments/webhook` resolves it with `_payment_company` (metadata first, then the lead row, then a caller default).
 - Added `test_payment_company.py`. Full suite: 421 passed, 25 skipped (playwright e2e module excluded).
 - Committed `a95aa9b`, deployed to the droplet, live check: `/` 200, `/dashboard` 303 to `/login`.
+
+---
+
+## 2026-12-18 — Session: Production log & health check triage (read-only)
+
+### Scope
+Read-only checks on the production droplet 159.203.175.39: `docker logs --tail 60 bizstack-hosts-1`, and a health probe from `bizstack-caddy-1` to `http://hosts:8000/health`. No container, file, env, database, or deploy change.
+
+### Findings
+- Startup completed: database validated, `materials_catalog` ready (17 rows), email worker started (120s poll), scheduled calls and outbound scheduler ready, uvicorn running on `0.0.0.0:8000`.
+- The container log is 20 lines and ends at `Uvicorn running`. Uvicorn access logging is on (no `--no-access-log` in the Dockerfile CMD; nothing in the repo touches `uvicorn.access`), so no request has completed since startup. The container was probably created recently.
+- Health probe: `hosts` resolved to 172.18.0.4, then `wget: download timed out` after 5 s. `/health` is a trivial handler with no DB call, so the app is not answering HTTP. Not yet known whether the process is stuck or the request never reaches it. The background loops (`_scheduled_loop`, `outbound_campaign.start_scheduler`, the email worker) all run in threads.
+- Startup error `[pdl] initial enrichment failure: ... got '%@'`: `enrichment.py:315-316` (in `enrich_pending_leads`, line 291) has unescaped `%` in `LIKE '%@lead.local'` and `'%"enriched"%'`, in a query run with parameters. Lines 240-241 have the same bug. Other modules escape as `%%`. Escaping only `%@` would surface the `%"` next.
+- No `[startup-warning]` lines. `email_bot.startup_warnings()` prints when `BOT_AUTO_SEND_EMAIL` or `LEAD_SOURCE_AUTO_EMAIL` is off, or `LEAD_AUTO_SEND` is not on. Session 13 recorded `LEAD_AUTO_SEND=0`. Either the running image predates `startup_warnings`, or `LEAD_AUTO_SEND` is now on (unattended sends). Unverified.
+- Six leads (#1465, #1469, #1470, #1471, #1479, #1488) logged `sent=False staged=False` with no reason. The `sam-gov` skips are the expected federal block.
+
+### Not done (next)
+- `docker ps` and `docker stats --no-stream bizstack-hosts-1`: restarting? CPU or memory pinned?
+- Probe `127.0.0.1:8000/health` from inside `bizstack-hosts-1`. A hang means the app is stuck; a response means the Caddy-to-hosts path is at fault.
+- `docker logs bizstack-caddy-1 --tail 30` for upstream errors.
+- Check the running image for `startup_warnings`, and the three flag values (names and values only).
+- Fix the `%` escaping in `enrichment.py` as its own change.
+
+## 2026-12-18 — Session: Broom site outage (database lock-queue freeze), recovered
+
+### Symptom
+bizstackperks.com would not load. Caddy's `/health` probe timed out. No request had completed since the container started at 07:34 UTC.
+
+### Root cause (verified)
+A lock chain inside the hosts app froze the single event loop:
+1. A dashboard request (`read_dashboard`, `main.py:3660`) ran its queries on one connection and left the transaction `idle in transaction` (PID 254025, about 55 minutes old). It held AccessShareLock on `leads` and other tables.
+2. The email worker's `auto_reply._ensure_draft_column` runs `ALTER TABLE leads ADD COLUMN IF NOT EXISTS draft_reply TEXT` for every lead, every email pass. The ALTER needs an exclusive lock, so it queued behind (1).
+3. The next dashboard request's `SELECT COUNT(*) FROM leads` queued behind the ALTER. `read_dashboard` is `async def` and calls psycopg synchronously, so the event loop blocked. The loop accepted TCP connections but answered nothing, with CPU near 0%. Connections piled up (about 40 idle sessions).
+Host memory, disk and load were fine. Postgres was healthy.
+
+### Actions taken (production)
+- `pg_terminate_backend` on dashboard sessions 254025, 259665, 259666, 259667 and 259670. Session 254025 was checked in `pg_locks` and held only AccessShareLock. The other four ran the same read-only dashboard queries.
+- `ALTER ROLE hosts SET lock_timeout = 5000;` (5 s). A blocked statement now fails after 5 s instead of freezing the site. Revert with `ALTER ROLE hosts RESET lock_timeout;`.
+- `docker restart bizstack-hosts-1` at 08:36:45 UTC. No rebuild, no env change, no code change, no deploy.
+- A throwaway `python:3.12-slim` container with `py-spy` took one stack dump (`--pid=container:bizstack-hosts-1`), then was removed.
+- Verified: in-container `/health` 200; `https://bizstackperks.com/health` returns `{"status":"ok"}`; the database shows no waits and no idle-in-transaction sessions.
+
+### Still open (owner decisions)
+- **Code fix not applied.** (a) Run `_ensure_draft_column` once per process, or move the ALTER to startup, so the email pass stops taking an exclusive lock on `leads` per lead. (b) Make DB-heavy routes such as `read_dashboard` plain `def` so DB waits run in the threadpool, not on the event loop. (c) Confirm `get_db` teardown runs when requests stall. Until (a) and (b) ship, the freeze can recur under load; the 5 s lock timeout only limits the stall.
+- **Deploy scope.** The working tree still holds Session 18's uncommitted changes. An rsync deploy would ship them too.
+- **Auto-send is on in production:** `LEAD_AUTO_SEND=1`, `BOT_AUTO_SEND_EMAIL=true`, `LEAD_SOURCE_AUTO_EMAIL=1` (read from `docker inspect`). Session 13 recorded `LEAD_AUTO_SEND=0`. Confirm this is intended.
+- **SMS is down.** SignalWire returns 422 `inactive_campaign` (10DLC) for every text. The text circuit breaker tripped as designed; 50 text drafts were skipped and none were delivered.
+- **Possible missed inbound traffic.** From about 07:35 to 08:36 UTC no request completed. SMS and voice webhooks, form submissions and the mailbox poll likely failed or stalled. Check SignalWire, Vapi and the `leads` and `calendar_events` tables.
+
+## 2026-12-18 — Session: Voice line audit from the dashboard call log (read-only)
+
+### Scope
+Read-only. Reviewed the latest 25 `bot_calls` rows, Vapi's call list and two call details, the Vapi phone-number and assistant config, production env names (values masked), and the voice code paths. No production change, no deploy, no Vapi change.
+
+### Corrections to earlier entries
+- The 08:36 entry says Session 18 changes are uncommitted. That is out of date. HEAD is `94576d5`, the working tree is clean apart from this file, and the running `main.py`, `phone_calls.py`, `auto_reply.py`, `brand_routing.py` and `owner_alerts.py` match the working tree (md5). The container was recreated at 07:33 UTC from this code.
+- Session 18 says `/vapi/server` "fails closed". It does not. See below.
+
+### Findings
+- Most calls on the dashboard came from the owner's cell, between 10:40 PM ET on Dec 17 and 2:25 AM ET today. All were before the 07:33 UTC recreate, so they ran on the previous build. No call has reached the current build; the newest `bot_calls` row is 07:25 UTC.
+- Bookings fail because the voice prompt has no date. `_voice_prompt()` (main.py:9677) adds only the agent prompt and knowledge files. On "tomorrow" the assistant said "October sixth". The booking tool then failed and the fallback promised a text. Vapi's call details contain no tool results, and tools run inside `/vapi/llm`, so nothing else records the error.
+- "In-Progress" rows never close. Vapi's phone number and assistant both have `server.url = null` and `serverMessages = null`, so no end-of-call reports are sent. `sweep_stale()` (phone_calls.py:188) runs only from the SignalWire voice webhook (main.py:9321), never from the Vapi path. Three owner-cell calls ended in Vapi (`silence-timed-out`, `customer-ended-call`) and remain `in-progress` in `bot_calls`.
+- "Connected" bursts (Dec 16–17, about 10 rows per call, random IDs, no caller) are the per-turn keying bug from Session 18 (root cause 6). The running `_vapi_call_identity()` (main.py:10453) keys on Vapi's `call.id`, so this should not recur. Not yet confirmed by a live call.
+- Promised texts: several fallbacks promise a follow-up text or a payment-link text (main.py:9645, 9647, 9353, 10285, 10306, 10421–10423, 10752, 10770–10772). SMS is down (`inactive_campaign`), so none of these can be delivered.
+- Security, from code (not tested on production): `/vapi/llm` (main.py:10548) has no auth. `/vapi/server` (main.py:10997, alias `/api/voice/vapi-events`) checks a secret only when `VAPI_SERVER_SECRET` or `VOICE_WEBHOOK_KEY` is set. Neither is set in production, so it accepts any request. The caller number comes from the request body (`_vapi_call_identity`, used at main.py:10568), so an unauthenticated request can run `lookup_bookings` or `create_booking` under any phone number.
+
+### Still open (owner decisions)
+1. Require a shared secret on `/vapi/llm` and `/vapi/server`, fail closed when it is missing, and set the same value in `hosts.env` and in Vapi's model and server headers.
+2. Add the current date and time (America/New_York) to the voice prompt on every request.
+3. Change the fallbacks so they don't promise a text while SMS is down. Offer email or a callback instead.
+4. Close Vapi calls: either set Vapi's server URL and `serverMessages` to `/vapi/server`, or run `sweep_stale` from the Vapi path.
+5. After deploying, place one test call and check for one row, a transcript, a summary and a booking.
+
+## 2026-12-18 — Session: Voice fixes staged locally (not deployed)
+
+### Scope
+Code changes from the voice audit above, reviewed as a diff. Nothing deployed, no Vapi change, no production data change. Uncommitted.
+
+### Changes
+- **Date for the voice assistant.** `_voice_clock_line()` puts today's and tomorrow's date (America/New_York) at the top of `_voice_prompt()`. Fixes "tomorrow" becoming a past date.
+- **`/vapi/server` fails closed.** Returns 401 when neither `VAPI_SERVER_SECRET` nor `VOICE_WEBHOOK_KEY` is set. This matches the existing test `test_server_refuses_requests_without_the_secret`, which was failing (400, not 401) and only runs with a test database.
+- **`/vapi/llm` secret gate.** When `VAPI_LLM_SECRET` is set, the request must carry `Authorization: Bearer <secret>`. Inert until the variable is set. Vapi sends a Custom LLM API key as the bearer token. Vapi refuses a Custom LLM URL with a query string, so a `?key=` check would not work.
+- **Startup warnings.** `[startup-warning]` when `VAPI_LLM_SECRET` is unset (endpoint open) or no server secret is set (`/vapi/server` rejects everything).
+- **Stale Vapi calls.** A daemon thread (`stale-calls`, every 60 s, own connection) runs `_sweep_stale_calls`. It closes in-progress calls with no end-of-call report after 20 minutes and notifies the owner once per call. The sweep previously ran only from the SignalWire voice webhook. `start_call` does not set `owner_notified_at`, so the sweep matches Vapi calls.
+- **No promised texts in voice paths.** Fallback strings in `_CALLER_REFUSAL`, `_vapi_assistant_text`, `_voice_tool_dispatch`, `_swaig_tool_response_text`, `voice_action`, and lines of `VOICE_AGENT_PROMPT` now say "follow up with you" or "send". Web booking copy (main.py around lines 276, 2929, 3012, 3042) is unchanged: it is outside the voice path.
+- `conftest.py` clears `VAPI_LLM_SECRET` and `VOICE_WEBHOOK_KEY` in the DB fixture.
+- New tests in `test_voice_security_and_clock.py`: 8 tests, one of which needs the test database.
+
+### Verification
+- `py_compile` clean on `main.py`, `conftest.py`, `test_voice_security_and_clock.py`.
+- Test database (`bizstack_test`, local Postgres 16) on the comms, public-booking and PII tests: 27 passed, 2 failed. Before: 18 passed, 3 failed. The fail-closed Vapi test now passes.
+- Full suite without a database: 422 passed, 1 failed, 26 skipped, 6 errors. Before: 415 passed, 1 failed, 25 skipped, 6 errors. The six errors are e2e tests that need local uvicorn servers.
+- Pre-existing failures, not caused by these changes: `test_public_booking.py::test_chatbot_prompt_requires_db_booking_and_book_link` (test expects "booked/scheduled", prompt says "booked") and `test_public_booking.py::test_non_bookable_request_is_saved_as_a_lead_and_alerted` (`request_only` is false; Stripe not configured in the test environment).
+
+### Rollout (not started; needs owner approval)
+1. Create a Vapi Custom LLM credential with the API key set to `VAPI_LLM_SECRET`, and attach it to `broom-service-voice`. Harmless until the gate is enabled.
+2. Deploy the code (rsync, then `docker compose up -d --build hosts`). Gates stay inert.
+3. Add `VAPI_LLM_SECRET` and `VAPI_SERVER_SECRET` to `/opt/bizstack/hosts.env` and recreate `hosts`.
+4. Point Vapi's server URL at `/vapi/server` with `end-of-call-report` and an `Authorization: Bearer <VAPI_SERVER_SECRET>` header.
+5. One test call. Check for one row, a transcript, a summary, the correct date, and no text promises.
+6. Commit and push, per the post-deployment rule.
+
+### Open
+- The first sweep after deploy closes the five in-progress rows (including the owner's test calls) and sends one notification each. Mark them manually first to avoid those alerts.
+- `_construction_voice_prompt()` also has no date. Not changed.
+- `/vapi/llm` still creates a `vapi-<uuid>` row per turn if a request has no `call.id`. Not changed.
+- Payment-link delivery still depends on SMS. The fix is SignalWire 10DLC, or an email fallback.
+
+## 2026-12-20 — Session: WhatsApp Business Cloud API wired into both apps (not deployed)
+
+### Scope
+Code only. No deploy, no production env change, no Meta account change. Nothing sent.
+
+### What was added
+- `whatsapp_service.py` in both repos: Meta Graph API text sender, `X-Hub-Signature-256` verification (fails closed without `WHATSAPP_APP_SECRET`), and a flattener for Meta's nested webhook payload (text, button, interactive, media caption, location). No credentials in code.
+- Broom (`bizstack-hosts/main.py`): `GET /comms/whatsapp-webhook` (Meta verify-token handshake) and `POST /comms/whatsapp-webhook`. Inbound messages are logged to `comms_logs` before anything else, attached to a lead by phone when found, STOP/UNSUBSCRIBE is honoured through `suppression.honor_opt_out` and `dnc.record_stop_opt_out`, outbound replies pass `suppression.check_outbound`, then the brand agent answers and the reply goes back through the Graph API (logged outbound). The brand is chosen by `phone_number_id` (Broom vs Construction), never by message text.
+- BuildStack (`bizstack-construction/construction_main.py`): the same two routes, using the construction agent, `followups.is_opt_out`, `followups.mark_opted_out`, Zoho opt-out sync and construction suppression.
+- `.env.example` in both repos documents `WHATSAPP_TOKEN`, the phone number id(s), `WHATSAPP_VERIFY_TOKEN`, `WHATSAPP_APP_SECRET` and optional `WHATSAPP_GRAPH_VERSION`.
+- Tests: `test_whatsapp_webhook.py` (hosts, 16 incl. DB-backed webhook/brand/opt-out) and `test_whatsapp_transport.py` (construction, 11 incl. signed-route and rejected-unsigned).
+
+### Verification
+- `py_compile` clean on every changed Python file.
+- Hosts suite: 434 passed, 37 skipped, 6 errors (the known e2e tests that need local uvicorn servers).
+- Hosts WhatsApp tests against a throwaway local Postgres: 16 passed.
+- Construction WhatsApp tests: 11 passed.
+
+### Not done (needs the owner)
+- Real Meta credentials in `hosts.env` / the construction env, and the callback URL registered in Meta's app (`https://bizstackperks.com/comms/whatsapp-webhook`, `https://construction.bizstackperks.com/comms/whatsapp-webhook`).
+- Deploy, then one live test message per brand.

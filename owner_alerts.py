@@ -43,7 +43,7 @@ def _owner_email_targets() -> list:
     return auto_reply._owner_targets()
 
 
-def _deliver_email(to: str, subject: str, body: str) -> bool:
+def deliver_email(to: str, subject: str, body: str) -> bool:
     import auto_reply
     import documents_service
 
@@ -111,7 +111,7 @@ def notify_owner(db, *, brand=BROOM, kind: str, subject: str, body: str, sms: st
             delay = 0.35
         for to in targets:
             try:
-                delivered = _deliver_email(to, subject, body)
+                delivered = deliver_email(to, subject, body)
             except Exception as exc:
                 delivered = False
                 result["errors"].append(f"email {to}: {exc}")

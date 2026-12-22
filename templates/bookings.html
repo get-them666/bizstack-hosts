@@ -52,7 +52,7 @@
           </div>
           <div class="text-base font-black text-slate-900">{{ b.service_type }}</div>
           <div class="text-sm font-bold text-indigo-700">
-            {{ b.start_time.strftime('%a, %b %d, %Y · %I:%M %p') if b.start_time else 'Date TBD' }}
+            {{ b.start_time|format_eastern('%a, %b %d, %Y · %-I:%M %p') if b.start_time else 'Date TBD' }}
           </div>
           <div class="pt-2 border-t border-slate-100 text-sm space-y-1">
             <div><span class="font-semibold text-slate-700">Client:</span> {{ b.customer_name or 'Guest' }}</div>
@@ -99,7 +99,7 @@
       <tbody class="divide-y divide-slate-100">
         {% for b in bookings %}
         <tr class="hover:bg-slate-50">
-          <td class="px-4 py-3 font-bold whitespace-nowrap">{{ b.start_time.strftime('%b %d, %Y %I:%M %p') if b.start_time else '-' }}</td>
+          <td class="px-4 py-3 font-bold whitespace-nowrap">{{ b.start_time|format_eastern('%b %d, %Y %-I:%M %p') if b.start_time else '-' }}</td>
           <td class="px-4 py-3 font-semibold text-indigo-700">{{ b.service_type }}</td>
           <td class="px-4 py-3">{{ b.customer_name }} · <span class="text-slate-500">{{ b.phone }}</span></td>
           <td class="px-4 py-3 text-slate-600">{{ b.job_address or '—' }}</td>

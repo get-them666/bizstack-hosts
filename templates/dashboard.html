@@ -80,6 +80,7 @@
                             <th class="px-6 py-3">Date &amp; time</th>
                             <th class="px-6 py-3">Price</th>
                             <th class="px-6 py-3">Payment</th>
+                            <th class="px-6 py-3"></th>
                         </tr>
                     </thead>
                     <tbody>
@@ -98,10 +99,16 @@
                             <td class="px-6 py-3">
                                 <span class="px-2 py-1 {% if b['payment_label'] == 'Paid' %}bg-emerald-50 text-emerald-700{% else %}bg-amber-50 text-amber-700{% endif %} text-[10px] font-semibold rounded-full">{{ b['payment_label'] }}</span>
                             </td>
+                            <td class="px-6 py-3">
+                                <form method="post" action="/bookings/{{ b['id'] }}/status" class="inline" onsubmit="return confirm('Delete booking #{{ b['id'] }} for {{ b['customer_name']|e }}? This cannot be undone.');">
+                                    <input type="hidden" name="status_val" value="delete">
+                                    <button class="px-2.5 py-1 text-xs font-bold rounded-lg bg-rose-50 text-rose-700 hover:bg-rose-100">Delete</button>
+                                </form>
+                            </td>
                         </tr>
                         {% else %}
                         <tr>
-                            <td colspan="8" class="px-6 py-10 text-center text-slate-400 text-sm">No bookings yet. Website, phone and text bookings appear here as soon as they are saved.</td>
+                            <td colspan="9" class="px-6 py-10 text-center text-slate-400 text-sm">No bookings yet. Website, phone and text bookings appear here as soon as they are saved.</td>
                         </tr>
                         {% endfor %}
                     </tbody>
@@ -278,6 +285,7 @@
                             <select name="service_type" class="w-full px-4 py-3 rounded-xl bg-slate-50 border border-slate-200 text-sm focus:outline-none focus:ring-2 focus:ring-indigo-500 focus:bg-white transition-all">
                                 <option value="Turnover Cleaning">Turnover Cleaning</option>
                                 <option value="Deep Cleaning">Deep Cleaning</option>
+                                <option value="Standard Cleaning">Standard Cleaning</option>
                                 <option value="Linen Restock">Linen Restock</option>
                                 <option value="Inspection">Inspection</option>
                             </select>

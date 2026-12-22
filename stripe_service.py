@@ -93,6 +93,7 @@ class StripeService:
                 }
             ],
             metadata={
+                "brand": "broom",
                 "event_id": str(event_id),
                 "service_type": service_type,
                 "customer_name": customer_name,

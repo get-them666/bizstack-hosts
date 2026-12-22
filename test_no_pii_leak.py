@@ -59,7 +59,7 @@ if __name__ == "__main__":
     )
 
     AUTH_TOKENS = (
-        "require_admin", "require_auth", "actor_from_token", "_stripe_svc",
+        "require_admin", "require_auth", "_require_worker", "actor_from_token", "_stripe_svc",
         "_message_actor", "_thumbtack_basic_ok",
         "INBOUND_EMAIL_SECRET", "svix", "X-Webhook-Secret", "hmac.compare_digest",
     )

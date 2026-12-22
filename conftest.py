@@ -34,7 +34,7 @@ def main_app():
 def db_clean(main_app, monkeypatch):
     import psycopg
 
-    for var in ("OPENAI_API_KEY", "VAPI_SERVER_SECRET", "VOICE_OWNER_TOOLS_ENABLED", "CONSTRUCTION_SIGNALWIRE_PHONE"):
+    for var in ("OPENAI_API_KEY", "VAPI_SERVER_SECRET", "VAPI_LLM_SECRET", "VOICE_WEBHOOK_KEY", "VOICE_OWNER_TOOLS_ENABLED", "CONSTRUCTION_SIGNALWIRE_PHONE"):
         monkeypatch.delenv(var, raising=False)
     with psycopg.connect(TEST_DB) as conn:
         names = [row[0] for row in conn.execute("SELECT tablename FROM pg_tables WHERE schemaname = 'public'").fetchall()]
@@ -88,7 +88,7 @@ def owner_mail(monkeypatch, db_clean):
 
     sent = {"email": [], "sms": []}
     monkeypatch.setattr(owner_alerts, "_owner_email_targets", lambda: ["owner@example.com"])
-    monkeypatch.setattr(owner_alerts, "_deliver_email", lambda to, subject, body: sent["email"].append((to, subject, body)) or True)
+    monkeypatch.setattr(owner_alerts, "deliver_email", lambda to, subject, body: sent["email"].append((to, subject, body)) or True)
     monkeypatch.setattr(owner_alerts, "_deliver_sms", lambda to, body: sent["sms"].append((to, body)) or True)
     monkeypatch.setenv("OWNER_SMS_ENABLED", "1")
     monkeypatch.setenv("OWNER_MOBILE", "+15555550100")

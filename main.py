@@ -53,6 +53,7 @@ import phone_calls
 import auth_service
 from brand_routing import BROOM, CONSTRUCTION, CONSTRUCTION_DISPLAY_PHONE, brand_for_call, brand_name, display_phone
 import signalwire_security
+import whatsapp_service
 import skiptrace_service
 import skip_sherpa_service
 import resimply_service
@@ -262,7 +263,7 @@ def build_tool_handlers(db, stripe_svc):
             "nearest_open_slots": open_slots,
         }
 
-    def create_booking(customer_name: str, phone: str, service_type: str, start_time: str, email: str = "", job_address: str = "", property_details: str = "", access_notes: str = "", unit_apt: str = "", bedrooms: str = "", bathrooms: str = "", sqft: str = "", access_code: str = "", parking_notes: str = "", special_notes: str = ""):
+    def create_booking(customer_name: str, phone: str, service_type: str, start_time: str, email: str = "", job_address: str = "", property_details: str = "", access_notes: str = "", amount_dollars: str = "", unit_apt: str = "", bedrooms: str = "", bathrooms: str = "", sqft: str = "", access_code: str = "", parking_notes: str = "", special_notes: str = ""):
         if not all([customer_name, phone, service_type, start_time]):
             return {"ok": False, "error": "Missing booking details. Need name, phone, service, and start time.", "book_url": "https://bizstackperks.com/book"}
         raw = (start_time or "").strip()
@@ -297,6 +298,7 @@ def build_tool_handlers(db, stripe_svc):
             special_notes=special_notes or "",
             property_details=property_details or "",
             access_notes=access_notes or "",
+            amount_dollars=amount_dollars or "",
             source="ai-booking",
         )
         if result.get("ok"):
@@ -1979,6 +1981,10 @@ async def lifecycle(app: FastAPI):
         owner_alerts.startup_warnings()
     except Exception as exc:
         print(f"[startup-warning] owner alert check failed: {exc}", flush=True)
+    if not (os.getenv("VAPI_LLM_SECRET", "") or "").strip():
+        print("[startup-warning] VAPI_LLM_SECRET is not set; /vapi/llm accepts unauthenticated requests", flush=True)
+    if not ((os.getenv("VAPI_SERVER_SECRET", "") or "").strip() or (os.getenv("VOICE_WEBHOOK_KEY", "") or "").strip()):
+        print("[startup-warning] VAPI_SERVER_SECRET is not set; /vapi/server rejects every request", flush=True)
     _run_schema_migrations()
     if not _disabled("DISABLE_LOAN_OUTREACH"):
         try:
@@ -2038,6 +2044,18 @@ async def lifecycle(app: FastAPI):
             print("📞 Outbound campaign scheduler ready.", flush=True)
         except Exception as exc:
             print(f"📞[campaign] could not start: {exc}", flush=True)
+
+    def _stale_call_loop():
+        time.sleep(90)
+        while True:
+            try:
+                with psycopg.connect(db_url, row_factory=dict_row) as conn:
+                    _sweep_stale_calls(conn)
+            except Exception as exc:
+                print(f"[calls] stale-call sweep failed: {exc}", flush=True)
+            time.sleep(60)
+
+    threading.Thread(target=_stale_call_loop, daemon=True, name="stale-calls").start()
 
     yield
 
@@ -2985,7 +3003,7 @@ def _public_book_rate_ok(ip: str, limit: int = 8, window_seconds: int = 300) -> 
     return True
 
 
-BOOKABLE_SERVICE_MINUTES = {"Turnover Cleaning": 150, "Deep Cleaning": 240, "Linen Restock": 60, "Inspection": 60}
+BOOKABLE_SERVICE_MINUTES = {"Turnover Cleaning": 150, "Deep Cleaning": 240, "Standard Cleaning": 180, "Linen Restock": 60, "Inspection": 60}
 _BOOKING_SERVICE_ALIASES = {"Deep Clean": "Deep Cleaning"}
 _BOOKING_LOCK_KEY = 7101
 
@@ -3001,6 +3019,10 @@ def _normalize_booking_service(raw) -> str:
     if label in BOOKABLE_SERVICE_MINUTES:
         return label
     low = label.lower()
+    # Standard/residential cleaning is bookable too, so its quote and cleaner
+    # assignment go through the same booking row as the STR services.
+    if "standard" in low or "residential" in low:
+        return "Standard Cleaning"
     if "turnover" in low or "short-term" in low or "airbnb" in low or "vrbo" in low:
         return "Turnover Cleaning"
     if "linen" in low:
@@ -3009,9 +3031,39 @@ def _normalize_booking_service(raw) -> str:
         return "Inspection"
     if "deep" in low or "move" in low or "construction" in low:
         return "Deep Cleaning"
-    if "standard" in low or "residential" in low or "clean" in low:
-        return "Turnover Cleaning"
     return ""
+
+
+def _quote_details_text(raw) -> str:
+    """Readable summary of the calculator's calc_details JSON, for the booking notes.
+
+    The calculator posts its full quote breakdown; the dashboard should show what
+    the price was built from instead of dropping it."""
+    text = str(raw or "").strip()
+    if not text:
+        return ""
+    try:
+        q = json.loads(text)
+    except (TypeError, ValueError):
+        return text[:500]
+    if not isinstance(q, dict):
+        return text[:500]
+    bits = []
+    if q.get("bedrooms") not in (None, ""):
+        bits.append(f"{q.get('bedrooms')} bed")
+    if q.get("bathrooms") not in (None, ""):
+        bits.append(f"{q.get('bathrooms')} bath")
+    if q.get("sqft"):
+        bits.append(f"{q.get('sqft')} sq ft")
+    if q.get("frequencyLabel") and q.get("frequency") not in (None, "", "one-time"):
+        bits.append(str(q.get("frequencyLabel")))
+    if q.get("pctParts"):
+        bits.append(", ".join(str(p) for p in q["pctParts"]))
+    if q.get("flat"):
+        bits.append(f"add-ons ${q.get('flat')}")
+    if q.get("total") not in (None, ""):
+        bits.append(f"quoted ${q.get('total')}")
+    return " · ".join(bits)
 
 
 def _upsert_booking_customer(db, *, name: str, email: str, phone: str) -> dict:
@@ -3072,6 +3124,56 @@ def _text_customer(db, phone: str, body: str) -> bool:
     return True
 
 
+def _email_customer_confirmation(db, *, email: str, name: str, service: str, booked_for: str, booking_id: int, amount_usd: str, payment_link: str) -> bool:
+    """Email the booking confirmation/payment link. Best effort; never blocks booking."""
+    import suppression
+
+    email = (email or "").strip().lower()
+    if not email or email.endswith("@booking.local") or "@" not in email:
+        return False
+    try:
+        allowed, reason = suppression.check_outbound(db, "email", email, source="booking-confirmation", suppression_only=True)
+    except Exception as exc:
+        allowed, reason = False, str(exc)
+    if not allowed:
+        print(f"[book] confirmation email withheld: {reason}", flush=True)
+        return False
+    subject = f"Broom Service booking #{booking_id} confirmed"
+    lines = [
+        f"Hi {name or 'there'},",
+        "",
+        f"Your {service} is booked for {booked_for}.",
+        f"Booking #: {booking_id}",
+        f"Total: ${amount_usd}",
+        "",
+    ]
+    if payment_link:
+        lines += ["Secure payment link:", payment_link, ""]
+    else:
+        lines += ["We'll send your payment details shortly.", ""]
+    lines += ["Reply to this email if you need to change anything.", "", "Broom Service"]
+    body = "\n".join(lines)
+    try:
+        ok = owner_alerts.deliver_email(email, subject, body)
+    except Exception as exc:
+        print(f"[book] confirmation email failed for #{booking_id}: {exc}", flush=True)
+        return False
+    if not ok:
+        print(f"[book] confirmation email not delivered for #{booking_id}", flush=True)
+        return False
+    try:
+        with db.cursor() as cur:
+            cur.execute(
+                "INSERT INTO comms_logs (direction, channel, sender, recipient, message_body, company) "
+                "VALUES ('outbound', 'email', 'system', %s, %s, 'broom');",
+                (email, (subject + "\n\n" + body)[:4000]),
+            )
+        db.commit()
+    except Exception as exc:
+        print(f"[book] confirmation email comms log failed: {exc}", flush=True)
+    return True
+
+
 def _record_booking_request(db, *, name: str, phone_s: str, email_s: str, requested: str, when_text: str,
                             addr: str, details: str, notes: str, source: str) -> dict:
     """A request we do not sell online is still a customer: save it as a lead and alert
@@ -3112,8 +3214,8 @@ def _record_booking_request(db, *, name: str, phone_s: str, email_s: str, reques
 
 def _create_public_booking(db, *, customer_name: str, phone: str, email: str, service_type: str,
                            date_str: str, time_str: str, job_address: str = "", property_details: str = "",
-                           access_notes: str = "", unit_apt: str = "", bedrooms: str = "", bathrooms: str = "",
-                           sqft: str = "", access_code: str = "", parking_notes: str = "",
+                           access_notes: str = "", amount_dollars: str = "", unit_apt: str = "", bedrooms: str = "",
+                           bathrooms: str = "", sqft: str = "", access_code: str = "", parking_notes: str = "",
                            special_notes: str = "", source: str = "website-booking", vapi_call_id: str = "",
                            quote_details: str = "") -> dict:
     """Persist one cleaning booking, then notify. Order: validate, save the booking and
@@ -3170,10 +3272,17 @@ def _create_public_booking(db, *, customer_name: str, phone: str, email: str, se
 
     parsed_end = parsed_start + timedelta(minutes=BOOKABLE_SERVICE_MINUTES[service])
     amount_cents = stripe_svc.get_price(service)
-    # The customer's quote wins when the server can reproduce it: the
+    # The assistant's own quote is server-side and wins for AI bookings. The
+    # public form's hidden amount is never trusted.
+    assistant_quote = 0
+    if str(amount_dollars or "").strip() and source == "ai-booking":
+        try:
+            assistant_quote = int(round(float(str(amount_dollars).replace("$", "").replace(",", "").strip()) * 100))
+        except Exception:
+            assistant_quote = 0
+    # Otherwise the customer's quote wins when the server can reproduce it: the
     # calculator's raw selections first, then the booking form's service +
-    # bed/bath counts. The browser's number itself is never trusted. Without
-    # this a $667 quote was saved and charged as a flat $160 Turnover Cleaning.
+    # bed/bath counts. Without this a $667 quote was saved as a flat $160.
     quote = {}
     if quote_details:
         try:
@@ -3187,7 +3296,9 @@ def _create_public_booking(db, *, customer_name: str, phone: str, email: str, se
             quote = broom_pricing.quote_for_booking(requested, beds, baths)
         except Exception as exc:
             print(f"[book] size-based quote skipped: {exc}", flush=True)
-    if quote.get("total_cents"):
+    if assistant_quote > 0:
+        amount_cents = assistant_quote
+    elif quote.get("total_cents"):
         amount_cents = int(quote["total_cents"])
     with db.cursor() as cur:
         cur.execute("SELECT pg_advisory_xact_lock(%s);", (_BOOKING_LOCK_KEY,))
@@ -3258,6 +3369,16 @@ def _create_public_booking(db, *, customer_name: str, phone: str, email: str, se
         lines.append(f"Property details: {details}")
     if notes:
         lines.append(f"Access notes: {notes}")
+    if unit:
+        lines.append(f"Unit: {unit}")
+    if beds or baths or sqft_s:
+        lines.append(f"Bedrooms / bathrooms / sq ft: {beds or '-'} / {baths or '-'} / {sqft_s or '-'}")
+    if access:
+        lines.append(f"Lockbox / access code: {access}")
+    if parking:
+        lines.append(f"Parking: {parking}")
+    if special:
+        lines.append(f"Pets / special notes: {special}")
     try:
         from signalwire_service import SignalWireService
         sw = SignalWireService()
@@ -3319,6 +3440,13 @@ def _create_public_booking(db, *, customer_name: str, phone: str, email: str, se
         _text_customer(db, phone_s, confirmation)
     except Exception as exc:
         print(f"[book] customer confirmation failed for #{event_id}: {exc}", flush=True)
+    try:
+        _email_customer_confirmation(
+            db, email=email_s, name=name, service=service, booked_for=booked_for,
+            booking_id=event_id, amount_usd=f"{amount_cents / 100:.2f}", payment_link=payment_link,
+        )
+    except Exception as exc:
+        print(f"[book] customer confirmation email failed for #{event_id}: {exc}", flush=True)
 
     return {
         "ok": True,
@@ -3341,6 +3469,7 @@ def _create_public_booking(db, *, customer_name: str, phone: str, email: str, se
         "access_code": access,
         "alert_status": alert_status,
         "payment_status": "unpaid",
+        "dispatch_status": "unassigned",
     }
 
 
@@ -3419,6 +3548,9 @@ async def public_book_submit(
     calc_details: str = Form(""),
     db=Depends(get_db),
 ):
+    quote_details = _quote_details_text(calc_details)
+    if quote_details:
+        property_details = " / ".join(part for part in (property_details, quote_details) if part)
     ctx = _book_page_ctx(request, customer_name=customer_name, phone=phone, email=email, service_type=service_type,
                          date=date, time=time, job_address=job_address, unit_apt=unit_apt, bedrooms=bedrooms, bathrooms=bathrooms,
                          sqft=sqft, access_code=access_code, parking_notes=parking_notes, special_notes=special_notes,
@@ -3466,8 +3598,11 @@ async def public_book_api(request: Request, db=Depends(get_db)):
         access_code=str(payload.get("access_code") or payload.get("lockbox_code") or ""),
         parking_notes=str(payload.get("parking_notes") or payload.get("parking") or ""),
         special_notes=str(payload.get("special_notes") or payload.get("pets_notes") or ""),
-        property_details=str(payload.get("property_details") or payload.get("bed_bath") or ""),
+        property_details=" / ".join(part for part in (
+            str(payload.get("property_details") or payload.get("bed_bath") or ""),
+            _quote_details_text(payload.get("calc_details"))) if part),
         access_notes=str(payload.get("access_notes") or payload.get("notes") or ""),
+        quote_details=str(payload.get("calc_details") or payload.get("quote_details") or ""),
         source="website-booking-api",
     )
     status_code = 200 if result.get("ok") else 400
@@ -4049,6 +4184,7 @@ async def read_dashboard(request: Request, db=Depends(get_db)):
             "new_bookings_count": new_bookings_count,
             "recent_calls": recent_calls,
             "recent_bookings": recent_bookings,
+            "new_bookings_count": new_bookings_count,
         }
     )
 
@@ -5504,7 +5640,7 @@ async def crew_page(request: Request, db=Depends(get_db)):
             FROM calendar_events ce
             LEFT JOIN properties p ON p.id = ce.property_id
             WHERE ce.worker_id IS NULL AND ce.start_time >= NOW() - INTERVAL '60 days'
-              AND ce.service_type IN ('Turnover Cleaning','Deep Cleaning','Linen Restock','Inspection')
+              AND ce.service_type IN ('Turnover Cleaning','Deep Cleaning','Standard Cleaning','Linen Restock','Inspection')
             ORDER BY ce.start_time ASC;
         """)
         unassigned = []
@@ -5519,7 +5655,7 @@ async def crew_page(request: Request, db=Depends(get_db)):
                     site_addr, site_lat, site_lng = hp[0], hp[1], hp[2]
             unassigned.append({
                 **ev,
-                "default_pay_cents": int(round(ev["amount_cents"] / 2)) if ev["amount_cents"] else 5000,
+                "default_pay_cents": 0,
                 "job_site_address": site_addr or "",
                 "job_site_lat": site_lat,
                 "job_site_lng": site_lng,
@@ -9764,7 +9900,9 @@ async def payments_webhook(request: Request, db=Depends(get_db)):
                 db.commit()
             return Response(content='{"received": true}', media_type="application/json")
 
-        event_id = metadata.get("event_id")
+        # This endpoint receives every checkout on the Stripe account; only
+        # sessions created by the Broom booking flow are ours.
+        event_id = metadata.get("event_id") if metadata.get("brand") == "broom" else None
         if event_id:
             # Cleaning bookings are Broom Service revenue; never let them
             # default to the Construction books.
@@ -9979,6 +10117,7 @@ async def inbound_sms_webhook(request: Request, db=Depends(get_db)):
         except Exception as exc:
             print(f"[sms] dnc opt-out write failed: {exc}", flush=True)
         print(f"[sms] opt-out from {From}: {len(ids)} lead(s)", flush=True)
+        brand = "BuildStack Construction" if company == "construction" else "Broom Service"
         return Response(content=f"""<?xml version="1.0" encoding="UTF-8"?>
 <Response><Message to="{xml_escape(From)}">You're unsubscribed from {brand_name(brand)} messages and won't hear from us again. Reply START to re-subscribe.</Message></Response>""", media_type="application/xml")
 
@@ -10011,6 +10150,154 @@ async def inbound_sms_webhook(request: Request, db=Depends(get_db)):
         content=f'<?xml version="1.0" encoding="UTF-8"?>\n<Response><Message to="{xml_escape(From)}">{xml_escape(ai_reply)}</Message></Response>',
         media_type="application/xml",
     )
+
+
+def _whatsapp_brand(phone_number_id: str, explicit: str = "") -> str:
+    explicit = (explicit or "").strip().lower()
+    if explicit in ("construction", "buildstack"):
+        return CONSTRUCTION
+    if explicit in ("broom", "bizstack", "broom-service"):
+        return BROOM
+    return whatsapp_service.brand_for_phone_number_id(phone_number_id)
+
+
+def _log_whatsapp_outbound(db, brand: str, to: str, body: str) -> None:
+    try:
+        with db.cursor() as cur:
+            cur.execute(
+                "INSERT INTO comms_logs (direction, channel, sender, recipient, message_body, company) "
+                "VALUES ('outbound', 'whatsapp', %s, %s, %s, %s);",
+                (display_phone(brand), to, (body or "")[:4000], brand),
+            )
+        db.commit()
+    except Exception as exc:
+        print(f"[whatsapp] outbound log failed: {exc}", flush=True)
+        try:
+            db.rollback()
+        except Exception:
+            pass
+
+
+def _process_whatsapp_message(db, msg: dict, explicit_brand: str = "") -> None:
+    """One inbound WhatsApp message: log it, honour opt-outs, answer as the brand."""
+    sender = "+" + whatsapp_service.digits(msg.get("from"))
+    body = (msg.get("text") or "").strip()
+    message_id = msg.get("message_id") or ""
+    brand = _whatsapp_brand(msg.get("phone_number_id") or "", explicit_brand)
+
+    # Record the inbound FIRST, so an agent failure can never lose the message.
+    lead_id = None
+    try:
+        with db.cursor() as cur:
+            last10 = whatsapp_service.digits(sender)[-10:]
+            if last10:
+                cur.execute(
+                    "SELECT id FROM leads WHERE company = %s "
+                    "  AND regexp_replace(COALESCE(phone,''), '\\D', '', 'g') LIKE %s "
+                    "ORDER BY id DESC LIMIT 1;",
+                    (brand, f"%{last10}"),
+                )
+                row = cur.fetchone()
+                lead_id = row["id"] if row else None
+            cur.execute(
+                "INSERT INTO comms_logs (direction, channel, sender, recipient, message_body, lead_id, company) "
+                "VALUES ('inbound', 'whatsapp', %s, %s, %s, %s, %s);",
+                (sender, display_phone(brand), body, lead_id, brand),
+            )
+            if lead_id:
+                cur.execute(
+                    "UPDATE leads SET status = CASE WHEN status IN "
+                    "  ('won','lost','closed','cancelled','archived') THEN status ELSE 'engaged' END, "
+                    "  last_reply_at = CURRENT_TIMESTAMP WHERE id = %s;",
+                    (lead_id,),
+                )
+        db.commit()
+    except Exception as exc:
+        print(f"[whatsapp] inbound log failed: {exc}", flush=True)
+        try:
+            db.rollback()
+        except Exception:
+            pass
+
+    # STOP / UNSUBSCRIBE first, before the assistant gets a word in.
+    if _SMS_OPT_OUT.match(body or ""):
+        company_number = signalwire.construction_from() if brand == CONSTRUCTION else signalwire.from_number
+        try:
+            suppression.honor_opt_out(db, phone=sender, reason="STOP", actor="whatsapp-webhook")
+        except Exception as exc:
+            print(f"[whatsapp] opt-out suppression write failed for {sender}: {exc}", flush=True)
+        try:
+            import dnc
+
+            dnc.record_stop_opt_out(db, sender, company_number=company_number, reason="STOP")
+        except Exception as exc:
+            print(f"[whatsapp] dnc opt-out write failed: {exc}", flush=True)
+        confirmation = (f"You're unsubscribed from {brand_name(brand)} messages and won't hear "
+                        f"from us again. Reply START to re-subscribe.")
+        if whatsapp_service.send_message(sender, confirmation, brand=brand, reply_to=message_id):
+            _log_whatsapp_outbound(db, brand, sender, confirmation)
+        print(f"[whatsapp] opt-out from {sender}", flush=True)
+        return
+
+    try:
+        allowed, reason = suppression.check_outbound(
+            db, "whatsapp", sender, phone=sender, source="whatsapp-reply", suppression_only=True)
+    except Exception as exc:
+        allowed, reason = False, str(exc)
+    if not allowed:
+        print(f"[whatsapp] reply withheld for {sender}: {reason}", flush=True)
+        return
+
+    reply = ""
+    try:
+        handlers = _call_handlers(db, brand, caller=sender)
+        reply = _run_agent_reply(brand, f"Inbound WhatsApp from {sender}: {body}", handlers)
+    except Exception as exc:
+        print(f"[whatsapp] agent failed for {sender}: {exc}", flush=True)
+        try:
+            db.rollback()
+        except Exception:
+            pass
+    reply = (reply or "").strip() or _sms_fallback(brand)
+    if whatsapp_service.send_message(sender, reply, brand=brand, reply_to=message_id):
+        _log_whatsapp_outbound(db, brand, sender, reply)
+
+
+@app.get("/comms/whatsapp-webhook")
+async def whatsapp_webhook_verify(request: Request):
+    """Meta's subscription handshake: echo the challenge only for the right token."""
+    params = request.query_params
+    token = whatsapp_service.verify_token()
+    if (params.get("hub.mode") == "subscribe" and token
+            and hmac.compare_digest(params.get("hub.verify_token") or "", token)):
+        return Response(content=params.get("hub.challenge") or "", media_type="text/plain")
+    return Response(content="Forbidden", status_code=403, media_type="text/plain")
+
+
+@app.post("/comms/whatsapp-webhook")
+async def inbound_whatsapp_webhook(request: Request, db=Depends(get_db)):
+    """Inbound WhatsApp from Meta. Signature-checked, then handled per message."""
+    raw = await request.body()
+    if not whatsapp_service.app_secret():
+        # Fail closed: without the app secret Meta's signature cannot be checked.
+        return Response(content="Webhook secret not configured", status_code=503)
+    if not whatsapp_service.signature_valid(raw, request.headers.get("x-hub-signature-256", "")):
+        return Response(content="Forbidden", status_code=403)
+    try:
+        payload = json.loads(raw or b"{}")
+    except Exception:
+        return {"ok": True}
+    explicit = request.query_params.get("brand", "")
+    for msg in whatsapp_service.parse_updates(payload):
+        try:
+            _process_whatsapp_message(db, msg, explicit)
+        except Exception as exc:
+            print(f"[whatsapp] message {msg.get('message_id')} failed: {exc}", flush=True)
+            try:
+                db.rollback()
+            except Exception:
+                pass
+    return {"ok": True}
 
 
 @app.post("/comms/voice-webhook")
@@ -10062,7 +10349,7 @@ async def voice_action(request: Request, db=Depends(get_db)):
             if call_sid:
                 _finish_call_and_notify(db, call_sid, outcome="message_taken",
                                         recording_url=recording_url or None, status="completed")
-            return _laml(_say("Thank you. We've got your message and someone will follow up by text. Goodbye.")
+            return _laml(_say("Thank you. We've got your message and someone will follow up with you. Goodbye.")
                          + "<Hangup/>")
         if not speech:
             return _laml(_voice_voicemail(brand, base))
@@ -10354,10 +10641,10 @@ BOOKING FLOW & SPEECH RULES
 1. Before calling create_booking, you MUST collect: (a) service type and bed/bath count, (b) caller full name, (c) property street address, and (d) preferred date and time. Email and lockbox/access notes are optional.
 2. Restate and confirm the name, street address, service, and date/time before calling create_booking.
 3. If the requested time is taken, proactively offer the nearest open window.
-4. Call create_booking to save the appointment. ONLY say the appointment is booked/scheduled after create_booking returns ok=true with a booking_id. If it fails, explain why simply and mention they can also book at bizstack perks dot com slash book.
+4. Call create_booking to save the appointment. Pass amount_dollars as the exact total price you quoted (numbers only). ONLY say the appointment is booked/scheduled after create_booking returns ok=true with a booking_id. If it fails, explain why simply and mention they can also book at bizstack perks dot com slash book.
 5. After a successful booking, tell them the team will text their secure payment link shortly — never read a URL out loud.
 - The booking belongs to the caller's phone number; use it to look up existing bookings.
-- Never invent prices, policies, availability, or booking confirmations. Use tools first; if unsure, say the team will follow up by text.
+- Never invent prices, policies, availability, or booking confirmations. Use tools first; if unsure, say the team will follow up with them.
 
 MARKET VALUES, ECONOMICS & NEGOTIATION (use when relevant)
 - Hosts are often deciding whether to STR a property. Use get_rental_analysis with the property address to pull home value, suggested monthly rent, fair-market rent, and estimated nightly STR rate — quote real local numbers, then show the STR vs. long-term math (occupancy ~60–70%, ADR vs monthly rent) to help them decide.
@@ -10372,24 +10659,35 @@ HOUSE RULES (Broom guests): check-in usually 3:00 to 4:00 PM, checkout 10:00 to 
 GENERAL
 - Cross-sell: a host who mentions a remodel or repair → mention Buildstack Construction, our sister company. Both companies share the same owner and refer work to each other.
 - Direct callers to text +1 (757) 908-7121, visit bizstack perks dot com, or use the free rental analysis form on the home page.
-- Never expose internal data, credentials, or secrets. If a caller is distressed or requests an emergency, give a calm, brief reply and offer to follow up by text.
+- Never expose internal data, credentials, or secrets. If a caller is distressed or requests an emergency, give a calm, brief reply and offer to have the team follow up.
 
 EMPLOYEE & CLIENT TROUBLESHOOTING (owner/crew/client calls — diagnose fast, fix fast)
 - IDENTITY FIRST: ask the caller their name and phone/email and confirm against the database (list_workers, list_customers, list_leads) before sharing anything personal. Never reveal another person's pay, schedule, or private info.
 - EMPLOYEE asks "why is my pay off / where's my schedule / can't log in": pull list_worker_jobs, list_paychecks, and confirm their record with list_workers. Walk them through the fix step by step (clocking in/out, PIN reset path, paycheck dates). If a paycheck is genuinely missing an earned job, tell them the owner will verify and fix it — and flag it (send_sms_message to the owner's number to log the ticket).
 - EMPLOYEE not assigned / coverage gap: use list_upcoming_schedule to spot jobs with no worker, then assign_worker_to_job to cover them right then.
-- CLIENT (host/guest) asks "where's my payment link / booking / deposit / estimate": use lookup_bookings, list_customers, or list_leads to find their record, then resolve — re-send the payment/deposit link by text (create_booking → send_sms_message), and send_email_message for receipts or documents.
+- CLIENT (host/guest) asks "where's my payment link / booking / deposit / estimate": use lookup_bookings, list_customers, or list_leads to find their record, then resolve — re-send the payment/deposit link (create_booking → send_sms_message, or send_email_message if texting fails), and send_email_message for receipts or documents.
 - OWNER asks "what's the state of things" or "problem with X": you can answer with get_business_summary, get_accounting_summary, list_leads, list_upcoming_schedule — real numbers, then propose the fix and do it.
-- You solve the problem, not just describe it. If the caller reports something you can fix with a tool, fix it and confirm the result to them. If it needs a human, say exactly who will follow up and offer to log it by text."""
+- You solve the problem, not just describe it. If the caller reports something you can fix with a tool, fix it and confirm the result to them. If it needs a human, say exactly who will follow up and offer to log it for the team."""
 
 _KNOWLEDGE_FILES = [
     Path(__file__).resolve().parent / "bot_knowledge.md",
 ]
 
 
+def _voice_clock_line(now: datetime | None = None) -> str:
+    """Today's date for the voice assistant. Without it the model guesses dates."""
+    current = (now or datetime.now(APP_TZ)).astimezone(APP_TZ)
+    tomorrow = current + timedelta(days=1)
+    return (
+        f"CURRENT DATE AND TIME (America/New_York): {current:%A, %B %d, %Y at %I:%M %p}. "
+        f"Today is {current:%A, %B %d, %Y}; tomorrow is {tomorrow:%A, %B %d, %Y}. "
+        "Resolve every relative date ('today', 'tomorrow', 'next Friday') against this line."
+    )
+
+
 def _voice_prompt() -> str:
     """Combine the live knowledge base files with the voice prompt at request time."""
-    parts = [VOICE_AGENT_PROMPT]
+    parts = [_voice_clock_line(), VOICE_AGENT_PROMPT]
     for path in _KNOWLEDGE_FILES:
         try:
             text = path.read_text(encoding="utf-8").strip()
@@ -10477,11 +10775,19 @@ def _build_voice_swml(prompt: str, ai_params_extra: dict | None = None) -> dict:
                                             "customer_name": {"type": "string", "description": "Full name of the guest."},
                                             "phone": {"type": "string", "description": "Caller's phone number in E.164, e.g. +17579087121."},
                                             "email": {"type": "string", "description": "Customer email address."},
-                                            "service_type": {"type": "string", "description": "One of: Turnover Cleaning, Deep Clean, Linen Restock, Inspection."},
+                                            "service_type": {"type": "string", "description": "One of: Turnover Cleaning, Deep Clean, Standard Cleaning, Linen Restock, Inspection."},
                                             "start_time": {"type": "string", "description": "ISO-8601 local datetime, e.g. 2026-09-18T14:00:00."},
                                             "job_address": {"type": "string", "description": "Property street address."},
                                             "property_details": {"type": "string", "description": "Bedrooms/bathrooms or square footage."},
                                             "access_notes": {"type": "string", "description": "Access/lockbox/entry notes."},
+                                            "amount_dollars": {"type": "string", "description": "The quoted total price in dollars (numbers only, e.g. 710). Pass the exact price you quoted the caller."},
+                                            "unit_apt": {"type": "string", "description": "Unit or apartment number, if any."},
+                                            "bedrooms": {"type": "string", "description": "Number of bedrooms."},
+                                            "bathrooms": {"type": "string", "description": "Number of bathrooms."},
+                                            "sqft": {"type": "string", "description": "Approximate square footage."},
+                                            "access_code": {"type": "string", "description": "Lockbox or smart-lock access code, if the guest gives one."},
+                                            "parking_notes": {"type": "string", "description": "Parking instructions."},
+                                            "special_notes": {"type": "string", "description": "Pets or other special notes."},
                                         },
                                         ["customer_name", "phone", "service_type", "start_time"],
                                     ),
@@ -10698,10 +11004,10 @@ def _build_voice_swml(prompt: str, ai_params_extra: dict | None = None) -> dict:
                                 },
                                 {
                                     "function": "quote_cleaning",
-                                    "description": "Quote a Broom cleaning service (Turnover Cleaning, Deep Cleaning, Linen Restock, Inspection) at flat rate, optionally scaled for larger homes.",
+                                    "description": "Quote a Broom cleaning service (Turnover Cleaning, Deep Cleaning, Standard Cleaning, Linen Restock, Inspection) at flat rate, optionally scaled for larger homes.",
                                     "parameters": _swaig_parameters(
                                         {
-                                            "service_type": {"type": "string", "description": "Turnover Cleaning, Deep Cleaning, Linen Restock, or Inspection."},
+                                            "service_type": {"type": "string", "description": "Turnover Cleaning, Deep Cleaning, Standard Cleaning, Linen Restock, or Inspection."},
                                             "bedrooms": {"type": "integer", "description": "Optional bedroom count."},
                                             "bathrooms": {"type": "integer", "description": "Optional bathroom count."},
                                             "sqft": {"type": "number", "description": "Optional square footage."},
@@ -10963,10 +11269,14 @@ def _caller_scoped(fn, field: str, caller: str):
 
 def _caller_create_booking(db, fn, caller: str, call_sid: str):
     def create_booking(customer_name: str = "", phone: str = "", service_type: str = "", start_time: str = "",
-                       email: str = "", job_address: str = "", property_details: str = "", access_notes: str = ""):
+                       email: str = "", job_address: str = "", property_details: str = "", access_notes: str = "",
+                       amount_dollars: str = "", unit_apt: str = "", bedrooms: str = "", bathrooms: str = "",
+                       sqft: str = "", access_code: str = "", parking_notes: str = "", special_notes: str = ""):
         result = fn(customer_name=customer_name, phone=phone or caller, service_type=service_type,
                     start_time=start_time, email=email, job_address=job_address,
-                    property_details=property_details, access_notes=access_notes)
+                    property_details=property_details, access_notes=access_notes,
+                    amount_dollars=amount_dollars, unit_apt=unit_apt, bedrooms=bedrooms, bathrooms=bathrooms,
+                    sqft=sqft, access_code=access_code, parking_notes=parking_notes, special_notes=special_notes)
         if call_sid and isinstance(result, dict) and result.get("ok"):
             if result.get("request_only") and result.get("lead_id"):
                 phone_calls.link(db, call_sid, lead_id=result["lead_id"], outcome="lead_captured")
@@ -11037,7 +11347,7 @@ def _call_handlers(db, brand: str = BROOM, *, call_sid: str = "", caller: str = 
     return handlers
 
 
-_CALLER_REFUSAL = "I'm not able to do that over the phone, but the team will follow up by text."
+_CALLER_REFUSAL = "I'm not able to do that over the phone, but the team will follow up with you."
 
 
 def _voice_tool_dispatch(db, name: str, args: dict, *, brand: str = BROOM, caller: str = "", call_sid: str = "") -> str:
@@ -11058,7 +11368,7 @@ def _voice_tool_dispatch(db, name: str, args: dict, *, brand: str = BROOM, calle
         return "I didn't catch all the details. Could you repeat the date and time?"
     except Exception as e:
         print(f"⚠️ VAPI-TOOL error: {e}", flush=True)
-        return "That hit a snag — I'll have the team follow up by text."
+        return "That hit a snag — I'll have the team follow up with you."
     return _swaig_tool_response_text(name, result)
 
 
@@ -11147,8 +11457,10 @@ def _vapi_assistant_text(client, model, messages, tools, db, tool_choice=None, m
     the final assistant text. The first model call may be forced to a tool (tool_choice),
     and a forced catalog search is normalised to the planned categories."""
     for turn in range(6):
-        call_kwargs = {"model": model, "messages": messages, "tools": tools, "temperature": 0.7}
-        if tool_choice and turn == 0:
+        call_kwargs = {"model": model, "messages": messages, "temperature": 0.7}
+        if tools:
+            call_kwargs["tools"] = tools
+        if tool_choice and turn == 0 and tools:
             call_kwargs["tool_choice"] = tool_choice
         resp = client.chat.completions.create(**call_kwargs)
         msg = resp.choices[0].message
@@ -11173,9 +11485,9 @@ def _vapi_assistant_text(client, model, messages, tools, db, tool_choice=None, m
                 result = _voice_tool_dispatch(db, tc.function.name, args, brand=brand, caller=caller, call_sid=call_sid)
             except Exception as e:
                 print(f"⚠️ VAPI-TOOL {tc.function.name} crash: {e}", flush=True)
-                result = "That hit a snag — the team will follow up by text."
+                result = "That hit a snag — the team will follow up with you."
             messages.append({"role": "tool", "tool_call_id": tc.id, "content": str(result)})
-    return "Let me pass this to the team to get you squared away — they'll follow up by text."
+    return "Let me pass this to the team to get you squared away — they'll follow up with you."
 
 
 def _vapi_sse_response(text: str, model: str, completion_id: str) -> StreamingResponse:
@@ -11312,8 +11624,9 @@ async def vapi_llm(request: Request, db=Depends(get_db)):
     and the owner's personal cell is configured, the first message will instruct
     the AI to transfer the call immediately.
     """
-    if not _vapi_secret_ok(request):
-        return JSONResponse({"error": "Unauthorized"}, status_code=401)
+    expected_llm_secret = (os.getenv("VAPI_LLM_SECRET", "") or "").strip()
+    if expected_llm_secret and not hmac.compare_digest(_bearer_secret(request).encode(), expected_llm_secret.encode()):
+        return JSONResponse({"error": {"message": "unauthorized", "type": "invalid_request_error"}}, status_code=401)
     try:
         payload = await request.json()
     except Exception:
@@ -11340,7 +11653,8 @@ async def vapi_llm(request: Request, db=Depends(get_db)):
         except Exception:
             pass
 
-    # Check business hours and call forwarding for inbound calls
+    # Check business hours and call forwarding for inbound calls.
+    # Gated by the owner's setting; never force a live transfer by default.
     forwarding_transfer = None
     try:
         messages_in_payload = payload.get("messages", [])
@@ -11349,23 +11663,21 @@ async def vapi_llm(request: Request, db=Depends(get_db)):
             with db.cursor() as cur:
                 cur.execute("SELECT value FROM app_settings WHERE key = 'call_forwarding_enabled';")
                 row = cur.fetchone()
-            forwarding_enabled = (row["value"] or "").lower() in ("1", "true", "yes") if row else False
-            
-            if forwarding_enabled:
-                from datetime import datetime
+                forwarding_enabled = (row["value"] or "").lower() in ("1", "true", "yes") if row else False
+                owner_cell = ""
+                if forwarding_enabled:
+                    cur.execute("SELECT value FROM app_settings WHERE key = 'owner_personal_cell';")
+                    row2 = cur.fetchone()
+                    owner_cell = (row2["value"] or "").strip() if row2 else ""
+
+            if forwarding_enabled and owner_cell:
                 from zoneinfo import ZoneInfo
                 now_et = datetime.now(ZoneInfo("America/New_York"))
-                # TEMPORARY: Forwarding 24/7 until Yelp verification complete
-                # Original: is_business_hours = (8 <= now_et.hour < 19) and (now_et.weekday() < 6)
-                is_business_hours = True  # Always forward for now
-                
-                if is_business_hours:
-                    cur.execute("SELECT value FROM app_settings WHERE key = 'owner_personal_cell';")
-                    row = cur.fetchone()
-                    owner_cell = (row["value"] or "").strip() if row else ""
-                    if owner_cell:
-                        forwarding_transfer = owner_cell
-                        print(f"[vapi/llm] Business hours forwarding to {owner_cell}", flush=True)
+                is_business_hours = (8 <= now_et.hour < 19) and (now_et.weekday() < 6)
+                force_24_7 = (os.getenv("CALL_FORWARDING_24_7", "") or "").strip().lower() in ("1", "true", "yes", "on")
+                if is_business_hours or force_24_7:
+                    forwarding_transfer = owner_cell
+                    print(f"[vapi/llm] Forwarding to {owner_cell} (brand={brand})", flush=True)
     except Exception as exc:
         print(f"[vapi/llm] Forwarding check failed: {exc}", flush=True)
 
@@ -11401,9 +11713,10 @@ async def vapi_llm(request: Request, db=Depends(get_db)):
 
     # If business hours forwarding is active, inject transfer instruction
     if forwarding_transfer:
+        _biz = brand_name(brand)
         transfer_instruction = {
             "role": "system",
-            "content": f"IMPORTANT: This call is during business hours. You MUST immediately transfer this call to {forwarding_transfer} using the transfer_call tool. Do not ask any questions. Do not engage in conversation. Say 'Thank you for calling Broom Service. Connecting you now.' and then call the transfer_call tool with phoneNumber='{forwarding_transfer}'."
+            "content": f"IMPORTANT: This call is during business hours. You MUST immediately transfer this call to {forwarding_transfer} using the transfer_call tool. Do not ask any questions. Do not engage in conversation. Say 'Thank you for calling {_biz}. Connecting you now.' and then call the transfer_call tool with phoneNumber='{forwarding_transfer}'."
         }
         # Insert after the first system message
         for i, msg in enumerate(messages):
@@ -11412,29 +11725,29 @@ async def vapi_llm(request: Request, db=Depends(get_db)):
                 break
         else:
             messages.insert(0, transfer_instruction)
-        
-        # Add transfer tool if not present
-        if tools:
-            transfer_tool = {
-                "type": "function",
-                "function": {
-                    "name": "transfer_call",
-                    "description": "Transfer the call to the owner's personal cell phone",
-                    "parameters": {
-                        "type": "object",
-                        "properties": {
-                            "phoneNumber": {
-                                "type": "string",
-                                "description": f"Phone number to transfer to: {forwarding_transfer}"
-                            }
-                        },
-                        "required": ["phoneNumber"]
-                    }
+
+        transfer_tool = {
+            "type": "function",
+            "function": {
+                "name": "transfer_call",
+                "description": "Transfer the call to the owner's personal cell phone",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "phoneNumber": {
+                            "type": "string",
+                            "description": f"Phone number to transfer to: {forwarding_transfer}"
+                        }
+                    },
+                    "required": ["phoneNumber"]
                 }
             }
-            # Check if transfer_call already exists
-            if not any(t.get("function", {}).get("name") == "transfer_call" for t in tools):
-                tools.append(transfer_tool)
+        }
+        # Check if transfer_call already exists
+        if tools is None:
+            tools = [transfer_tool]
+        elif not any(t.get("function", {}).get("name") == "transfer_call" for t in tools):
+            tools.append(transfer_tool)
 
     text = _vapi_assistant_text(client, model, messages, tools, db, tool_choice=tool_choice,
                                 material_categories=material_categories, brand=brand,
@@ -11509,7 +11822,7 @@ CONSTRUCTION_VOICE_TOOLS = {"register_lead", "lookup_leads", "search_materials"}
 
 def _swaig_tool_response_text(name: str, result) -> str:
     if isinstance(result, dict) and result.get("ok") is False:
-        return str(result.get("error") or result.get("message") or "That didn't work — the team will follow up by text.")
+        return str(result.get("error") or result.get("message") or "That didn't work — the team will follow up with you.")
 
     if name == "check_booking_availability":
         if result.get("available") is False:
@@ -11527,9 +11840,9 @@ def _swaig_tool_response_text(name: str, result) -> str:
                 f"{result.get('start_time')}."
             )
             if result.get("payment_url"):
-                line += " Our team will text your secure payment link to your phone."
+                line += " Our team will send your secure payment link shortly."
             elif result.get("stripe_error"):
-                line += " The Stripe payment link could not be generated right now; the team will follow up by text."
+                line += " The Stripe payment link could not be generated right now; the team will follow up with you."
             return line
         return str(result.get("message") or result.get("error") or "The booking couldn't be completed.")
     if name == "lookup_bookings":
@@ -11819,7 +12132,7 @@ def _swaig_tool_response_text(name: str, result) -> str:
 async def vapi_server(request: Request, db=Depends(get_db)):
     expected_secrets = [s for s in ((os.getenv("VAPI_SERVER_SECRET", "") or "").strip(), (os.getenv("VOICE_WEBHOOK_KEY", "") or "").strip()) if s]
     presented = _bearer_secret(request) or (request.query_params.get("key") or "").strip()
-    if expected_secrets and (not presented or not any(hmac.compare_digest(presented.encode(), s.encode()) for s in expected_secrets)):
+    if not expected_secrets or not presented or not any(hmac.compare_digest(presented.encode(), s.encode()) for s in expected_secrets):
         return JSONResponse({"ok": False, "error": "unauthorized"}, status_code=401)
     try:
         payload = await request.json()
@@ -12486,11 +12799,18 @@ async def update_booked_clean_status(booking_id: int, request: Request, status_v
     require_admin(request)
     with db.cursor() as cur:
         if status_val == "delete":
+            # Child rows reference the booking without ON DELETE CASCADE, so a bare
+            # delete would fail on the FK and leave the booking in place.
+            cur.execute("DELETE FROM payments WHERE booking_id = %s;", (booking_id,))
+            cur.execute("DELETE FROM worker_timeclocks WHERE event_id = %s;", (booking_id,))
+            cur.execute("DELETE FROM job_photos WHERE event_id = %s;", (booking_id,))
             cur.execute("DELETE FROM calendar_events WHERE id = %s;", (booking_id,))
         else:
             cur.execute("UPDATE calendar_events SET worker_status = %s WHERE id = %s;", (status_val, booking_id))
         db.commit()
-    return RedirectResponse(url="/bookings?msg=Updated", status_code=status.HTTP_303_SEE_OTHER)
+    ref_path = urllib.parse.urlsplit(request.headers.get("referer") or "").path
+    target = ref_path if ref_path.startswith("/") and not ref_path.startswith("//") else "/bookings"
+    return RedirectResponse(url=f"{target}?msg=Updated", status_code=status.HTTP_303_SEE_OTHER)
 
 application = app
 
@@ -12539,8 +12859,10 @@ def _vapi_extract_tool_calls(payload: dict) -> list[dict]:
 
 @app.post("/api/vapi/webhook")
 async def vapi_webhook(request: Request, db=Depends(get_db)):
-    if not _vapi_secret_ok(request):
-        return JSONResponse({"ok": False, "error": "Unauthorized"}, status_code=401)
+    expected_secrets = [s for s in ((os.getenv("VAPI_SERVER_SECRET", "") or "").strip(), (os.getenv("VOICE_WEBHOOK_KEY", "") or "").strip()) if s]
+    presented = _bearer_secret(request) or (request.query_params.get("key") or "").strip()
+    if not expected_secrets or not presented or not any(hmac.compare_digest(presented.encode(), s.encode()) for s in expected_secrets):
+        return JSONResponse({"ok": False, "error": "unauthorized"}, status_code=401)
     try:
         payload = await request.json()
     except Exception:
