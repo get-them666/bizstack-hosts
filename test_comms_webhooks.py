@@ -126,6 +126,35 @@ class TestSignalWireSMS:
         assert "unsubscribed from Broom Service" in resp.text
         assert query("SELECT COUNT(*) AS n FROM suppression_list")[0]["n"] >= 1
 
+    def test_new_sms_lead_alerts_owner(self, client, query, owner_mail, main_app, monkeypatch):
+        monkeypatch.setattr(main_app, "_run_agent_reply", lambda brand, context, handlers: "Thanks for texting.")
+        resp = client.post("/comms/sms-webhook", data={"From": CALLER, "To": BROOM_NUMBER, "Body": "I need a turnover clean"})
+        assert resp.status_code == 200
+        # A lead row was created for the texter
+        leads = query("SELECT id, name, phone, source, company FROM leads WHERE phone = %s AND company = 'broom'", (CALLER,))
+        assert len(leads) == 1
+        assert leads[0]["source"] == "inbound-sms"
+        assert leads[0]["name"] == f"Inbound SMS {CALLER}"
+        # Owner got an email alert about the new lead
+        lead_emails = [s for _, s, _ in owner_mail["email"] if s.startswith(f"New Broom Service lead #{leads[0]['id']}:")]
+        assert len(lead_emails) == 1
+        assert f"Phone: {CALLER}" in owner_mail["email"][0][2]
+        # And an SMS alert when OWNER_SMS_ENABLED is on
+        assert len(owner_mail["sms"]) >= 1
+        assert CALLER in owner_mail["sms"][0][1]
+
+    def test_re_texter_does_not_get_duplicate_lead_alert(self, client, query, owner_mail, main_app, monkeypatch):
+        monkeypatch.setattr(main_app, "_run_agent_reply", lambda brand, context, handlers: "Thanks again.")
+        # First text creates the lead and alerts
+        client.post("/comms/sms-webhook", data={"From": CALLER, "To": BROOM_NUMBER, "Body": "Hi"})
+        lead_id = query("SELECT id FROM leads WHERE phone = %s AND company = 'broom'", (CALLER,))[0]["id"]
+        alerts_before = query("SELECT COUNT(*) AS n FROM alerts WHERE kind = 'new_lead' AND message LIKE %s", (f'%lead #{lead_id}%',))[0]["n"]
+        assert alerts_before >= 1
+        # Second text from the same number must not create another alert
+        client.post("/comms/sms-webhook", data={"From": CALLER, "To": BROOM_NUMBER, "Body": "Still need that clean"})
+        alerts_after = query("SELECT COUNT(*) AS n FROM alerts WHERE kind = 'new_lead' AND message LIKE %s", (f'%lead #{lead_id}%',))[0]["n"]
+        assert alerts_after == alerts_before
+
 
 @needs_db
 class TestVapi:

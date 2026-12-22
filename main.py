@@ -10122,6 +10122,7 @@ async def inbound_sms_webhook(request: Request, db=Depends(get_db)):
 <Response><Message to="{xml_escape(From)}">You're unsubscribed from {brand_name(brand)} messages and won't hear from us again. Reply START to re-subscribe.</Message></Response>""", media_type="application/xml")
 
     # Ensure a lead record exists for the inbound texter (brand-scoped).
+    new_lead_id = None
     try:
         digits = _re.sub(r"\D", "", From or "")[-10:]
         if digits:
@@ -10130,9 +10131,29 @@ async def inbound_sms_webhook(request: Request, db=Depends(get_db)):
                 row = cur.fetchone()
                 if not row:
                     cur.execute("INSERT INTO leads (name,email,phone,status,source,company) VALUES (%s,%s,%s,'inbound_call','inbound-sms',%s) RETURNING id;", (f"Inbound SMS {From}", f"{digits}@lead.local", From, brand))
+                    new_lead_id = cur.fetchone()["id"]
                 db.commit()
     except Exception as exc:
         print(f"[sms] lead upsert failed: {exc}", flush=True)
+
+    # Alert the owner the first time this number texts, so a new lead is never
+    # silent. A re-texter with an existing lead gets no duplicate alert.
+    if new_lead_id:
+        try:
+            owner_alerts.notify_owner(
+                db, brand=brand, kind="new_lead", lead_id=new_lead_id,
+                subject=f"New {brand_name(brand)} lead #{new_lead_id}: inbound text",
+                body="\n".join([
+                    f"Brand: {brand_name(brand)}",
+                    f"Name: Inbound SMS {From}",
+                    f"Phone: {From}",
+                    f"Message: {Body}",
+                    "Source: inbound-sms",
+                ]),
+                sms=f"New {brand_name(brand)} lead #{new_lead_id}: {From} texted — {Body[:120]}",
+            )
+        except Exception as exc:
+            print(f"[sms] owner alert failed for lead {new_lead_id}: {exc}", flush=True)
 
     ai_reply = ""
     try:
