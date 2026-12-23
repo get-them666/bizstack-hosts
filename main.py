@@ -506,7 +506,8 @@ def build_tool_handlers(db, stripe_svc):
         if not res.get("ok"):
             return res
         return {"ok": True, "paycheck_id": res["paycheck_id"], "worker": res["worker"],
-                "job_count": res["job_count"], "gross_dollars": res["gross_dollars"]}
+                "job_count": res["job_count"], "gross_dollars": res["gross_dollars"],
+                "zoho_bill_recorded": res.get("zoho_bill_ok", False), "zoho_message": res.get("zoho_msg", "")}
 
     def list_paychecks(worker_id: int = 0):
         with db.cursor() as cur:
@@ -6043,8 +6044,17 @@ def _create_paycheck(db, worker_id: int, period_start_d: date, period_end_d: dat
              gross_cents),
         )
         db.commit()
+    # Record the unpaid bill in Broom's Zoho Books right away. A Zoho hiccup never
+    # blocks local payroll: the page reports it and offers a one-click retry.
+    zoho_ok, zoho_msg = False, ""
+    try:
+        zoho_ok, zoho_msg = worker_payouts.push_bill_to_zoho(db, paycheck_id)
+    except Exception as exc:
+        print(f"[payroll] Zoho bill push failed for paycheck {paycheck_id}: {type(exc).__name__}", flush=True)
+        zoho_msg = "Could not reach Zoho Books right now — use Send bill to Zoho Books now to retry."
     return {"ok": True, "paycheck_id": paycheck_id, "worker": name, "job_count": len(job_ids),
-            "gross_cents": gross_cents, "gross_dollars": round(gross_cents / 100, 2)}
+            "gross_cents": gross_cents, "gross_dollars": round(gross_cents / 100, 2),
+            "zoho_bill_ok": zoho_ok, "zoho_msg": zoho_msg}
 
 @app.post("/api/workers/{worker_id}/paycheck")
 async def generate_paycheck(request: Request, worker_id: int, period_start: str = Form(...), period_end: str = Form(...), db=Depends(get_db)):
@@ -6059,7 +6069,11 @@ async def generate_paycheck(request: Request, worker_id: int, period_start: str 
     res = _create_paycheck(db, worker_id, period_start_d, period_end_d)
     if not res["ok"]:
         return RedirectResponse(url="/crew?pay_error=" + urllib.parse.quote(res["error"]), status_code=303)
-    return RedirectResponse(url=f"/crew/paycheck/{res['paycheck_id']}", status_code=303)
+    if res.get("zoho_bill_ok"):
+        msg = urllib.parse.quote(f"Paycheck created (${res['gross_dollars']:.2f}) and bill recorded in Zoho Books.")
+        return RedirectResponse(url=f"/crew/paycheck/{res['paycheck_id']}?pay_ok={msg}", status_code=303)
+    msg = urllib.parse.quote(f"Paycheck created (${res['gross_dollars']:.2f}), but Zoho Books bill was not recorded: {res.get('zoho_msg') or 'unknown reason'}")
+    return RedirectResponse(url=f"/crew/paycheck/{res['paycheck_id']}?pay_error={msg}", status_code=303)
 
 @app.get("/crew/paycheck/{paycheck_id}", response_class=HTMLResponse)
 @app.get("/worker/paycheck/{paycheck_id}", response_class=HTMLResponse)
@@ -6130,12 +6144,15 @@ async def cancel_unpaid_paycheck(paycheck_id: int, request: Request, db=Depends(
     require_admin(request)
     back = f"/crew/paycheck/{paycheck_id}"
     with db.cursor() as cur:
-        cur.execute("SELECT id, payout_status, ach_sent_at FROM worker_paychecks WHERE id = %s;", (paycheck_id,))
+        cur.execute("SELECT id, payout_status, ach_sent_at, zoho_bill_id, zoho_pushed_at FROM worker_paychecks WHERE id = %s;", (paycheck_id,))
         row = cur.fetchone()
         if not row:
             return RedirectResponse(url="/crew?pay_error=" + urllib.parse.quote("Paycheck not found."), status_code=303)
-        pstatus = (row.get("payout_status") or "unpaid") if isinstance(row, dict) else (row[1] or "unpaid")
-        ach_sent = row.get("ach_sent_at") if isinstance(row, dict) else row[2]
+        is_dict = isinstance(row, dict)
+        pstatus = (row.get("payout_status") if is_dict else row[1]) or "unpaid"
+        ach_sent = row.get("ach_sent_at") if is_dict else row[2]
+        zoho_bill_id = (row.get("zoho_bill_id") if is_dict else row[3]) or ""
+        zoho_pushed = row.get("zoho_pushed_at") if is_dict else row[4]
         if pstatus != "unpaid" or ach_sent is not None:
             return RedirectResponse(url=back + "?pay_error=" + urllib.parse.quote("Only an unpaid paycheck that has not been sent to the bank can be cancelled."), status_code=303)
         cur.execute("SELECT COUNT(*) AS count FROM checks WHERE paycheck_id = %s;", (paycheck_id,))
@@ -6145,7 +6162,39 @@ async def cancel_unpaid_paycheck(paycheck_id: int, request: Request, db=Depends(
         cur.execute("DELETE FROM ledger_entries WHERE ref_type = 'paycheck' AND ref_id = %s;", (paycheck_id,))
         cur.execute("DELETE FROM worker_paychecks WHERE id = %s AND COALESCE(payout_status, 'unpaid') = 'unpaid' AND ach_sent_at IS NULL;", (paycheck_id,))
         db.commit()
-    return RedirectResponse(url="/crew?pay_ok=" + urllib.parse.quote("Unpaid paycheck cancelled. Its jobs are back in the unpaid pool."), status_code=303)
+    msg = "Unpaid paycheck cancelled. Its jobs are back in the unpaid pool."
+    err_note = ""
+    # Keep Broom's Zoho Books in sync: remove its unpaid bill only if Zoho shows no payment applied.
+    if zoho_bill_id and not zoho_pushed:
+        try:
+            b = zoho_books.get_bill(zoho_bill_id) or {}
+            total = float(b.get("total") or 0)
+            balance = float(b.get("balance", total) or 0)
+            if b and total > 0 and balance == total:
+                if zoho_books.delete_bill(zoho_bill_id):
+                    msg += " Its unpaid bill was also deleted in Zoho Books."
+                else:
+                    err_note = " Zoho Books did not delete the bill — please delete it in Zoho Books manually."
+            else:
+                err_note = " Zoho Books bill was left alone because Zoho shows payment activity on it — check it in Zoho Books."
+        except Exception:
+            err_note = " Could not reach Zoho Books to clean up its bill — check Zoho Books manually."
+    if err_note:
+        return RedirectResponse(url="/crew?pay_error=" + urllib.parse.quote(msg + err_note), status_code=303)
+    return RedirectResponse(url="/crew?pay_ok=" + urllib.parse.quote(msg), status_code=303)
+
+
+@app.post("/api/paychecks/{paycheck_id}/zoho-bill")
+async def paycheck_zoho_bill(paycheck_id: int, request: Request, db=Depends(get_db)):
+    """Send (or retry sending) an unpaid paycheck's bill to Broom's Zoho Books Accounts Payable."""
+    require_admin(request)
+    back = f"/crew/paycheck/{paycheck_id}"
+    try:
+        ok, msg = worker_payouts.push_bill_to_zoho(db, paycheck_id)
+    except Exception:
+        ok, msg = False, "Could not reach Zoho Books. Please try again."
+    key = "pay_ok" if ok else "pay_error"
+    return RedirectResponse(url=f"{back}?{key}={urllib.parse.quote(msg)}", status_code=303)
 
 
 @app.post("/api/paychecks/{paycheck_id}/pay")
@@ -7809,23 +7858,30 @@ async def payouts_ach_mark_sent(request: Request, paycheck_ids: str = Form(""), 
     if not ids:
         raise HTTPException(status_code=400, detail="Choose a paycheck")
     back = f"/crew/paycheck/{ids[0]}"
-    try:
-        worker_payouts.build_file(db, ids)
-    except worker_payouts.NotReady as exc:
-        return RedirectResponse(url=back + "?pay_error=" + urllib.parse.quote("; ".join(exc.problems)[:300]), status_code=303)
-    except worker_payouts.NotConfigured:
-        return RedirectResponse(url=back + "?pay_error=BANK_ENCRYPTION_KEY+is+not+set", status_code=303)
+    # Marking paid + recording in Zoho Books must never depend on Bluevine NACHA file settings:
+    # the owner may also have paid via Bluevine transfer, Zelle or check.
+    problems = worker_payouts.payable_blockers(db, ids)
+    if problems:
+        return RedirectResponse(url=back + "?pay_error=" + urllib.parse.quote("; ".join(problems)[:300]), status_code=303)
     marked = worker_payouts.mark_sent(db, ids)
-    results = [worker_payouts.push_to_zoho(db, pid) for pid in ids]
+    results = []
+    for pid in ids:
+        try:
+            results.append(worker_payouts.push_to_zoho(db, pid))
+        except Exception:
+            results.append((False, "Could not reach Zoho Books — use Record payment in Zoho Books to retry."))
     failed = [msg for ok, msg in results if not ok]
     if failed:
-        return RedirectResponse(url=back + "?pay_error=" + urllib.parse.quote("Marked paid. Zoho: " + "; ".join(failed))[:400], status_code=303)
-    return RedirectResponse(url=back + "?pay_ok=" + urllib.parse.quote(f"Marked paid ({marked}). Recorded in Zoho Books."), status_code=303)
+        return RedirectResponse(url=back + "?pay_error=" + urllib.parse.quote(("Marked paid locally. Zoho: " + "; ".join(failed))[:300]), status_code=303)
+    return RedirectResponse(url=back + "?pay_ok=" + urllib.parse.quote(f"Marked paid ({marked}) and payment recorded in Zoho Books."), status_code=303)
 
 @app.post("/api/payouts/zoho/{paycheck_id}")
 async def payouts_zoho_retry(paycheck_id: int, request: Request, db=Depends(get_db)):
     require_admin(request)
-    ok, msg = worker_payouts.push_to_zoho(db, paycheck_id)
+    try:
+        ok, msg = worker_payouts.push_to_zoho(db, paycheck_id)
+    except Exception:
+        ok, msg = False, "Could not reach Zoho Books. Please try again."
     key = "pay_ok" if ok else "pay_error"
     return RedirectResponse(url=f"/crew/paycheck/{paycheck_id}?{key}={urllib.parse.quote(msg)}", status_code=303)
 

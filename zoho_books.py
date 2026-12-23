@@ -383,6 +383,40 @@ def record_vendor_payment(payment_data: Dict[str, Any]) -> Optional[Dict]:
         return None
 
 
+def get_bill(bill_id: str) -> Optional[Dict]:
+    """Read one bill from Broom's Zoho Books. GET only, so it never changes Zoho."""
+    if not zoho_client.is_configured() or not ORG_ID:
+        return None
+    headers = get_headers_with_org()
+    if not headers:
+        return None
+    resp = zoho_client.api_request(
+        "GET", f"{BOOKS_BASE}/bills/{bill_id}",
+        headers=headers, params={"organization_id": ORG_ID})
+    if not resp or resp.status_code != 200:
+        return None
+    try:
+        return resp.json().get("bill")
+    except Exception:
+        return None
+
+
+def delete_bill(bill_id: str) -> bool:
+    """Delete one bill from Broom's Zoho Books. Zoho refuses bills that have payments applied."""
+    if not zoho_client.is_configured() or not ORG_ID:
+        return False
+    headers = get_headers_with_org()
+    if not headers:
+        return False
+    resp = zoho_client.api_request(
+        "DELETE", f"{BOOKS_BASE}/bills/{bill_id}",
+        headers=headers, params={"organization_id": ORG_ID})
+    if not resp or resp.status_code not in (200, 201):
+        print(f"[zoho_books] delete_bill failed: {getattr(resp, 'status_code', None)}", flush=True)
+        return False
+    return True
+
+
 def get_or_create_customer(customer_data: Dict[str, Any]) -> Optional[str]:
     """Find a Zoho Books contact by email/phone, or create one.
 

@@ -370,8 +370,32 @@ def mark_sent(conn, paycheck_ids) -> int:
     return n
 
 
-def push_to_zoho(conn, paycheck_id: int) -> tuple[bool, str]:
-    """Record one paycheck in Broom's Zoho Books: vendor, bill, and payment. Idempotent."""
+def payable_blockers(conn, paycheck_ids: list[int]) -> list[str]:
+    """Checks before recording a payment locally. Independent of NACHA bank-file settings,
+    because payment can also be made by Bluevine transfer, Zelle or check."""
+    ids = sorted({int(i) for i in paycheck_ids})
+    if not ids:
+        return ["Choose at least one paycheck"]
+    with conn.cursor() as cur:
+        cur.execute("SELECT id, gross_cents, payout_status FROM worker_paychecks WHERE id = ANY(%s);", (ids,))
+        rows = cur.fetchall()
+    by_id = {(r["id"] if isinstance(r, dict) else r[0]): r for r in rows}
+    problems: list[str] = []
+    for pid in ids:
+        r = by_id.get(pid)
+        if not r:
+            problems.append(f"Paycheck {pid} was not found")
+            continue
+        gross = r["gross_cents"] if isinstance(r, dict) else r[1]
+        status = (r.get("payout_status") if isinstance(r, dict) else r[2]) or "unpaid"
+        if status in ("paid", "processing"):
+            problems.append(f"Paycheck {pid} is already marked {status}")
+        if int(gross or 0) <= 0:
+            problems.append(f"Paycheck {pid} has a zero amount")
+    return problems
+
+
+def _fetch_paycheck(conn, paycheck_id: int) -> dict | None:
     with conn.cursor() as cur:
         cur.execute("""
             SELECT p.id, p.gross_cents, p.period_start, p.period_end, p.zoho_bill_id, p.zoho_pushed_at,
@@ -379,19 +403,11 @@ def push_to_zoho(conn, paycheck_id: int) -> tuple[bool, str]:
               FROM worker_paychecks p JOIN workers w ON w.id = p.worker_id
              WHERE p.id = %s;
         """, (int(paycheck_id),))
-        row = cur.fetchone()
-    if not row:
-        return False, "Paycheck not found"
-    if row.get("zoho_pushed_at"):
-        return True, "Already recorded in Zoho Books"
-    payroll_account = (os.getenv("ZOHO_BOOKS_PAYROLL_ACCOUNT_ID") or "").strip()
-    expense_account = (os.getenv("ZOHO_BOOKS_WORKER_EXPENSE_ACCOUNT_ID") or "").strip()
-    if not (payroll_account and expense_account):
-        return False, "Zoho Books payroll accounts are not set on the server"
+        return cur.fetchone()
 
-    amount = round(int(row["gross_cents"] or 0) / 100.0, 2)
-    reference = f"BROOM-PAY-{int(row['id'])}"
 
+def _ensure_bill(conn, row: dict, expense_account: str) -> tuple[bool, str]:
+    """Create the cleaner vendor (if needed) and the unpaid bill (if not yet created). Updates row in place."""
     vendor_id = row.get("zoho_vendor_id")
     if not vendor_id:
         contact = zoho_books.create_vendor({"name": row["name"]}) or {}
@@ -401,37 +417,74 @@ def push_to_zoho(conn, paycheck_id: int) -> tuple[bool, str]:
         with conn.cursor() as cur:
             cur.execute("UPDATE workers SET zoho_vendor_id = %s WHERE id = %s;", (str(vendor_id), row["worker_id"]))
         conn.commit()
+        row["zoho_vendor_id"] = str(vendor_id)
 
     bill_id = row.get("zoho_bill_id")
     if not bill_id:
         bill_date = row["period_end"].isoformat()
         bill = zoho_books.create_bill({
             "vendor_id": vendor_id,
-            "bill_number": reference,
+            "bill_number": f"BROOM-PAY-{int(row['id'])}",
             "date": bill_date,
             "due_date": bill_date,
             "account_id": expense_account,
-            "amount": amount,
+            "amount": round(int(row["gross_cents"] or 0) / 100.0, 2),
             "description": f"Cleaner pay {row['period_start'].isoformat()} to {bill_date}",
         }) or {}
         bill_id = (bill.get("bill") or {}).get("bill_id")
         if not bill_id:
-            return False, "Zoho Books did not create the bill"
+            return False, "Zoho Books did not create the bill. Check that Zoho is connected."
         with conn.cursor() as cur:
             cur.execute("UPDATE worker_paychecks SET zoho_bill_id = %s WHERE id = %s;", (str(bill_id), row["id"]))
         conn.commit()
+        row["zoho_bill_id"] = str(bill_id)
+    return True, "Bill in Zoho Books"
 
+
+def push_bill_to_zoho(conn, paycheck_id: int) -> tuple[bool, str]:
+    """Record just the unpaid bill in Broom's Zoho Books (Accounts Payable). Idempotent; never pays it."""
+    row = _fetch_paycheck(conn, paycheck_id)
+    if not row:
+        return False, "Paycheck not found"
+    if int(row["gross_cents"] or 0) <= 0:
+        return False, "Paycheck amount is zero, nothing to bill in Zoho Books"
+    if row.get("zoho_bill_id"):
+        return True, "Bill already recorded in Zoho Books"
+    expense_account = (os.getenv("ZOHO_BOOKS_WORKER_EXPENSE_ACCOUNT_ID") or "").strip()
+    if not expense_account:
+        return False, "Zoho Books expense account is not set on the server"
+    return _ensure_bill(conn, row, expense_account)
+
+
+def push_to_zoho(conn, paycheck_id: int) -> tuple[bool, str]:
+    """Record payment in Broom's Zoho Books for a paycheck (creating vendor/bill if needed). Idempotent."""
+    row = _fetch_paycheck(conn, paycheck_id)
+    if not row:
+        return False, "Paycheck not found"
+    if row.get("zoho_pushed_at"):
+        return True, "Already recorded in Zoho Books"
+    payroll_account = (os.getenv("ZOHO_BOOKS_PAYROLL_ACCOUNT_ID") or "").strip()
+    expense_account = (os.getenv("ZOHO_BOOKS_WORKER_EXPENSE_ACCOUNT_ID") or "").strip()
+    if not (payroll_account and expense_account):
+        return False, "Zoho Books payroll accounts are not set on the server"
+
+    ok_bill, bill_msg = _ensure_bill(conn, row, expense_account)
+    if not ok_bill:
+        return False, bill_msg
+
+    amount = round(int(row["gross_cents"] or 0) / 100.0, 2)
+    reference = f"BROOM-PAY-{int(row['id'])}"
     payment = zoho_books.record_vendor_payment({
-        "vendor_id": vendor_id,
-        "bill_id": bill_id,
+        "vendor_id": row["zoho_vendor_id"],
+        "bill_id": row["zoho_bill_id"],
         "amount": amount,
         "date": date.today().isoformat(),
         "paid_through_account_id": payroll_account,
         "reference_number": reference,
-        "description": f"Bank file payment for paycheck {row['id']}",
+        "description": f"Paycheck {row['id']} payment",
     })
     if not payment:
-        return False, "Zoho Books did not record the payment. Try again."
+        return False, "Zoho Books did not record the payment. Use Record payment in Zoho Books to retry."
     with conn.cursor() as cur:
         cur.execute("UPDATE worker_paychecks SET zoho_pushed_at = NOW() WHERE id = %s;", (row["id"],))
     conn.commit()
