@@ -133,15 +133,10 @@
                     <p id="jobs-title" class="text-sm font-bold text-slate-900 mb-3">My Jobs</p>
                     <div id="jobs-list" class="space-y-3"></div>
 
-                    <div id="pay-title" class="mt-8 mb-3 flex items-center justify-between gap-3">
-                        <p class="text-sm font-bold text-slate-900">My Paychecks</p>
-                        <a id="pay-setup-link" href="/worker" class="hidden text-xs font-semibold text-indigo-600 hover:text-indigo-700">Set up direct deposit →</a>
-                    </div>
+                    <p id="pay-title" class="text-sm font-bold text-slate-900 mt-8 mb-3">My Paychecks</p>
                     <div id="payout-card" class="hidden mb-4 p-4 rounded-2xl bg-slate-50 border border-slate-100">
-                        <p class="text-sm font-bold text-slate-900">Direct deposit / pay card</p>
+                        <p class="text-sm font-bold text-slate-900">Direct deposit</p>
                         <p id="payout-status" class="text-xs text-slate-500 mt-1"></p>
-                        <a id="payout-action" href="/worker" class="mt-3 inline-flex items-center justify-center px-4 py-2.5 text-xs font-bold text-white bg-indigo-600 hover:bg-indigo-700 rounded-xl">Set up payouts</a>
-                        <p class="mt-2 text-[11px] text-slate-400">Opens secure setup. Broom Service does not store your card or bank numbers.</p>
                     </div>
                     <div id="paychecks-list" class="space-y-3"></div>
                 </section>
@@ -393,32 +388,9 @@
 
         function renderPayout() {
             const p = state.payout || {};
-            const status = $('payout-status');
-            const action = $('payout-action');
-            const link = $('pay-setup-link');
-            if (!p.stripe_configured) {
-                status.textContent = 'Direct deposit setup is not available yet.';
-                action.classList.add('hidden');
-                link.classList.add('hidden');
-                return;
-            }
-            if (p.payouts_enabled) {
-                status.textContent = '✅ Direct deposit / pay card is set up. You are ready to receive pay.';
-                action.textContent = 'Manage payout method';
-            } else if (p.details_submitted) {
-                status.textContent = '⏳ Setup submitted. Verification is in progress.';
-                action.textContent = 'Check / finish setup';
-            } else if (p.connected) {
-                status.textContent = '⚠️ Setup started but not finished.';
-                action.textContent = 'Finish payout setup';
-            } else {
-                status.textContent = 'Set up direct deposit or a pay card so you can get paid.';
-                action.textContent = 'Set up direct deposit';
-            }
-            action.href = '/worker';
-            action.classList.remove('hidden');
-            link.href = '/worker';
-            link.classList.toggle('hidden', !!p.payouts_enabled);
+            $('payout-status').textContent = p.payouts_enabled
+                ? 'Direct deposit is set up.'
+                : 'Not set up yet. Ask the office to set up your direct deposit.';
         }
 
         function renderPaychecks() {

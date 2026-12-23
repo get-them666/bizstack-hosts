@@ -42,6 +42,7 @@ from stripe_service import StripeService
 import deposit_instructions
 import zoho_client
 import zoho_books
+import zoho_oauth
 import stripe
 import site_theme
 from signalwire_service import SignalWireService
@@ -1344,6 +1345,8 @@ def _run_schema_migrations():
                     created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
                 );
                 """)
+                cur.execute("ALTER TABLE payments ADD COLUMN IF NOT EXISTS zoho_invoice_id VARCHAR(64);")
+                cur.execute("ALTER TABLE payments ADD COLUMN IF NOT EXISTS zoho_pushed_at TIMESTAMP WITH TIME ZONE;")
                 cur.execute("""
                 CREATE TABLE IF NOT EXISTS comms_logs (
                     id SERIAL PRIMARY KEY,
@@ -7690,18 +7693,28 @@ def _broom_books_configured() -> bool:
     return bool(zoho_client.is_configured() and (os.getenv("ZOHO_BOOKS_ORG_ID") or "").strip())
 
 
-def _record_broom_payment_in_books(db, *, amount_cents: int, reference: str, description: str, payment_date=None, mode: str = "cash") -> bool:
-    """Best-effort record of a Broom payment in Zoho Books (Broom's own books).
+def _record_broom_payment_in_books(db, *, booking_id: int, amount_cents: int, reference: str, description: str,
+                                   customer_name: str = "", payment_date=None, mode: str = "stripe") -> bool:
+    """Record one Broom booking payment in Zoho Books (Broom's own org), once.
 
-    Never raises; never blocks the local ledger. Returns True on success.
+    The Zoho invoice id and a success marker are kept on the payments row, so a
+    redelivered Stripe event never posts a second invoice or payment, and a
+    failed payment is retried on the invoice already created. Never raises and
+    never blocks the local ledger. Returns True when the payment is in Zoho.
     """
     global _BROOM_BOOKS_LAST_ERR
     if not _broom_books_configured():
-        _BROOM_BOOKS_LAST_ERR = "Zoho Books not configured for Broom"
+        _BROOM_BOOKS_LAST_ERR = "Zoho Books not connected for Broom"
         return False
     try:
-        customer = {
-            "name": "Broom Service Customer",
+        with db.cursor() as cur:
+            cur.execute("SELECT zoho_invoice_id, zoho_pushed_at FROM payments WHERE booking_id = %s;", (int(booking_id),))
+            row = cur.fetchone() or {}
+        if row.get("zoho_pushed_at"):
+            return True
+        day = (payment_date or date.today()).isoformat()
+        contact_id = zoho_books.get_or_create_customer({
+            "name": (customer_name or "").strip()[:100] or "Broom Service Customer",
             "company_name": "Broom Service",
             "email": "",
             "phone": "",
@@ -7709,29 +7722,32 @@ def _record_broom_payment_in_books(db, *, amount_cents: int, reference: str, des
             "city": "",
             "state": "",
             "zip_code": "",
-        }
-        contact_id = zoho_books.get_or_create_customer(customer)
+        })
         if not contact_id:
             _BROOM_BOOKS_LAST_ERR = "could not create/find Zoho Books contact"
             return False
-        inv = zoho_books.create_invoice({
-            "customer_id": contact_id,
-            "date": (payment_date or date.today()).isoformat(),
-            "due_date": (payment_date or date.today()).isoformat(),
-            "line_items": [{"name": (description or "Broom service payment")[:120], "rate": round(amount_cents / 100.0, 2), "quantity": 1}],
-            "notes": reference or "",
-        })
-        invoice = (inv or {}).get("invoice") or {}
-        invoice_id = invoice.get("invoice_id")
+        invoice_id = row.get("zoho_invoice_id")
         if not invoice_id:
-            _BROOM_BOOKS_LAST_ERR = "Zoho Books invoice was not created"
-            return False
-        mode_map = {"stripe":"creditcard","card":"creditcard","ach":"banktransfer","zelle":"banktransfer","cash":"cash","check":"check","other":"others","venmo":"others"}
+            inv = zoho_books.create_invoice({
+                "customer_id": contact_id,
+                "date": day,
+                "due_date": day,
+                "line_items": [{"name": (description or "Broom service payment")[:120], "rate": round(amount_cents / 100.0, 2), "quantity": 1}],
+                "notes": reference or "",
+            })
+            invoice_id = ((inv or {}).get("invoice") or {}).get("invoice_id")
+            if not invoice_id:
+                _BROOM_BOOKS_LAST_ERR = "Zoho Books invoice was not created"
+                return False
+            with db.cursor() as cur:
+                cur.execute("UPDATE payments SET zoho_invoice_id = %s WHERE booking_id = %s;", (str(invoice_id), int(booking_id)))
+            db.commit()
+        mode_map = {"stripe": "creditcard", "card": "creditcard", "ach": "banktransfer", "zelle": "banktransfer", "cash": "cash", "check": "check", "other": "others", "venmo": "others"}
         pay = zoho_books.record_payment({
             "invoice_id": invoice_id,
             "customer_id": contact_id,
             "amount": round(amount_cents / 100.0, 2),
-            "date": (payment_date or date.today()).isoformat(),
+            "date": day,
             "payment_mode": mode_map.get((mode or "").lower(), "cash"),
             "description": description or "Broom service payment",
             "reference_number": (reference or "")[:100],
@@ -7739,12 +7755,17 @@ def _record_broom_payment_in_books(db, *, amount_cents: int, reference: str, des
         if not pay:
             _BROOM_BOOKS_LAST_ERR = "Zoho Books payment was not recorded"
             return False
+        with db.cursor() as cur:
+            cur.execute("UPDATE payments SET zoho_pushed_at = NOW() WHERE booking_id = %s;", (int(booking_id),))
+        db.commit()
         _BROOM_BOOKS_LAST_ERR = ""
         return True
     except Exception as e:
         _BROOM_BOOKS_LAST_ERR = str(e)[:200]
         print(f"[broom_books] record failed: {e}", flush=True)
         return False
+
+
 def _disabled(var: str) -> bool:
     """True only when `var` is genuinely switched on.
 
@@ -9386,6 +9407,32 @@ async def save_banking_settings(request: Request, pnc_account_last4: str = Form(
     return RedirectResponse(url="/settings?saved=banking#banking", status_code=status.HTTP_303_SEE_OTHER)
 
 
+@app.get("/oauth/zoho/connect")
+async def broom_zoho_connect(request: Request):
+    """Start Broom's own Zoho sign-in (admin only). The callback stores the token."""
+    require_admin(request)
+    if not zoho_oauth.configured():
+        return RedirectResponse(url="/settings?error=Zoho+client+ID+and+secret+are+missing#banking", status_code=status.HTTP_303_SEE_OTHER)
+    return RedirectResponse(url=zoho_oauth.auth_url(zoho_oauth.new_state()), status_code=status.HTTP_303_SEE_OTHER)
+
+
+@app.get("/oauth/zoho/callback")
+async def broom_zoho_callback(request: Request):
+    require_admin(request)
+    if request.query_params.get("error"):
+        return RedirectResponse(url="/settings?error=Zoho+sign-in+was+cancelled#banking", status_code=status.HTTP_303_SEE_OTHER)
+    if not zoho_oauth.consume_state(request.query_params.get("state", "")):
+        return RedirectResponse(url="/settings?error=Zoho+sign-in+expired.+Click+Connect+Zoho+again#banking", status_code=status.HTTP_303_SEE_OTHER)
+    try:
+        body = zoho_oauth.exchange_code(request.query_params.get("code", ""))
+    except Exception as exc:
+        print(f"[zoho_oauth] Broom token exchange failed: {exc}", flush=True)
+        return RedirectResponse(url="/settings?error=Zoho+did+not+accept+the+sign-in.+Click+Connect+Zoho+again#banking", status_code=status.HTTP_303_SEE_OTHER)
+    zoho_oauth.save_connection(body["refresh_token"], body.get("scope", ""))
+    zoho_client.invalidate_token_cache()
+    return RedirectResponse(url="/settings?saved=zoho#banking", status_code=status.HTTP_303_SEE_OTHER)
+
+
 @app.get("/pay/deposit/{token}", response_class=HTMLResponse)
 async def broom_deposit_pay_page(token: str, request: Request, db=Depends(get_db)):
     rec = deposit_instructions.record_from_token(token)
@@ -10095,7 +10142,7 @@ async def payments_webhook(request: Request, db=Depends(get_db)):
                 # Best-effort Broom Zoho Books record (separate books/org configured via env).
                 try:
                     desc = f"Host payment — {(evt['customer_name'] if evt else 'Host')} ({(evt['service_type'] if evt else 'service') or 'service'})"
-                    _record_broom_payment_in_books(db, amount_cents=amount_total, reference=f"stripe:{session.get('id')}", description=desc, mode="stripe")
+                    _record_broom_payment_in_books(db, booking_id=int(event_id), amount_cents=amount_total, reference=f"stripe:{session.get('id')}", description=desc, customer_name=(evt['customer_name'] if evt else "") or "", mode="stripe")
                 except Exception as e:
                     print(f"[broom_books] stripe webhook sync failed: {e}", flush=True)
 
