@@ -10,11 +10,12 @@ Zoho Books (Broom's own org only) gets one bill per cleaner and a payment from t
 Payroll account, once per paycheck. Zoho problems never block the local ledger or
 the bank file.
 
-Settings the bank assigns (all required before a file can be downloaded):
-  ACH_IMMEDIATE_DEST    the receiving bank's 9-digit routing number
+Settings the bank assigns (required before a file can be downloaded):
+  ACH_IMMEDIATE_DEST    the receiving bank's 9-digit routing number (Bluevine's routing number)
   ACH_IMMEDIATE_ORIGIN  the originator id the bank assigns (10 chars)
-  ACH_COMPANY_ID        company identification in the batch header (10 chars)
-  ACH_ODFI_ROUTING      first 8 digits of the originating bank's routing number
+Optional overrides (derived from the two above when unset):
+  ACH_COMPANY_ID        company identification in the batch header (defaults to ACH_IMMEDIATE_ORIGIN)
+  ACH_ODFI_ROUTING      first 8 digits of the originating bank's routing number (defaults to ACH_IMMEDIATE_DEST[:8])
 Optional: ACH_COMPANY_NAME (16 chars), ACH_DEST_NAME (23 chars)
 Zoho Books (Broom org): ZOHO_BOOKS_PAYROLL_ACCOUNT_ID, ZOHO_BOOKS_WORKER_EXPENSE_ACCOUNT_ID
 """
@@ -28,7 +29,7 @@ from cryptography.fernet import Fernet, InvalidToken
 
 import zoho_books
 
-ACH_ENV = ("ACH_IMMEDIATE_DEST", "ACH_IMMEDIATE_ORIGIN", "ACH_COMPANY_ID", "ACH_ODFI_ROUTING")
+ACH_ENV = ("ACH_IMMEDIATE_DEST", "ACH_IMMEDIATE_ORIGIN")
 
 SCHEMA = [
     """CREATE TABLE IF NOT EXISTS worker_bank_accounts (
@@ -289,7 +290,7 @@ def nacha(lines: list[dict], *, company_name: str, effective: date | None = None
     effective = effective or _next_business_day(created.date())
     dest = _digits(os.getenv("ACH_IMMEDIATE_DEST"))[:9]
     origin = (os.getenv("ACH_IMMEDIATE_ORIGIN") or "").strip()[:10]
-    company_id = (os.getenv("ACH_COMPANY_ID") or "").strip()[:10]
+    company_id = (os.getenv("ACH_COMPANY_ID") or origin).strip()[:10]
     odfi = _digits(os.getenv("ACH_ODFI_ROUTING") or dest)[:8]
     cname = (os.getenv("ACH_COMPANY_NAME") or company_name or "")[:16]
     dest_name = (os.getenv("ACH_DEST_NAME") or "BLUEVINE")[:23]

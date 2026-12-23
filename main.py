@@ -500,33 +500,13 @@ def build_tool_handlers(db, stripe_svc):
             period_end_d = date.fromisoformat(period_end)
         except ValueError:
             return {"ok": False, "error": "Dates must be YYYY-MM-DD."}
-        with db.cursor() as cur:
-            cur.execute("SELECT name FROM workers WHERE id = %s;", (worker_id,))
-            w = cur.fetchone()
-            if not w:
-                return {"ok": False, "error": "Worker not found."}
-            cur.execute("""
-                SELECT COUNT(*) AS job_count, COALESCE(SUM(worker_pay_cents), 0) AS gross_cents
-                FROM calendar_events
-                WHERE worker_id = %s AND worker_status = 'completed'
-                  AND start_time::date BETWEEN %s AND %s;
-            """, (worker_id, period_start_d, period_end_d))
-            totals = cur.fetchone()
-            cur.execute(
-                "INSERT INTO worker_paychecks (worker_id, period_start, period_end, job_count, gross_cents) VALUES (%s, %s, %s, %s, %s) RETURNING id;",
-                (worker_id, period_start_d, period_end_d, totals["job_count"], totals["gross_cents"]),
-            )
-            paycheck_id = cur.fetchone()["id"]
-            cur.execute(
-                "INSERT INTO ledger_entries (tx_type, ref_type, ref_id, description, amount_cents) VALUES (%s, %s, %s, %s, %s) ON CONFLICT (ref_type, ref_id) DO NOTHING;",
-                ("expense", "paycheck", paycheck_id,
-                 f"Worker payroll — {w['name']} ({period_start_d.strftime('%b %d')} – {period_end_d.strftime('%b %d, %Y')})",
-                 totals["gross_cents"]),
-            )
-            db.commit()
-        return {"ok": True, "paycheck_id": paycheck_id, "worker": w["name"],
-                "job_count": totals["job_count"],
-                "gross_dollars": round(totals["gross_cents"] / 100, 2)}
+        if period_end_d < period_start_d:
+            return {"ok": False, "error": "Pay period end must be on or after the start."}
+        res = _create_paycheck(db, worker_id, period_start_d, period_end_d)
+        if not res.get("ok"):
+            return res
+        return {"ok": True, "paycheck_id": res["paycheck_id"], "worker": res["worker"],
+                "job_count": res["job_count"], "gross_dollars": res["gross_dollars"]}
 
     def list_paychecks(worker_id: int = 0):
         with db.cursor() as cur:
@@ -1590,6 +1570,19 @@ def _run_schema_migrations():
                     in_fence BOOLEAN,
                     created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
                 );
+                """)
+                cur.execute("ALTER TABLE calendar_events ADD COLUMN IF NOT EXISTS completed_at TIMESTAMP WITH TIME ZONE;")
+                cur.execute("ALTER TABLE calendar_events ADD COLUMN IF NOT EXISTS paycheck_id INTEGER;")
+                # Paychecks pay for work completed in the period. For jobs already marked
+                # completed before completed_at existed, backfill from their last clock-out
+                # (when the cleaner actually finished), falling back to scheduled start.
+                cur.execute("""
+                    UPDATE calendar_events ce
+                       SET completed_at = COALESCE(
+                           (SELECT MAX(wt.created_at) FROM worker_timeclocks wt
+                             WHERE wt.event_id = ce.id AND wt.action = 'out'),
+                           ce.start_time)
+                     WHERE ce.worker_status = 'completed' AND ce.completed_at IS NULL;
                 """)
                 cur.execute("ALTER TABLE hosts ADD COLUMN IF NOT EXISTS property_address VARCHAR(500);")
                 # Host/property intel: allergens, supplies on hand, special instructions
@@ -5740,6 +5733,8 @@ async def crew_page(request: Request, db=Depends(get_db)):
             "worker_choices": [{"id": w["id"], "name": w["name"]} for w in workers],
             "worker_rates": {w["id"]: w["pay_rate_cents"] for w in workers},
             "quiz_map": quiz_map,
+            "pay_error": request.query_params.get("pay_error", ""),
+            "pay_ok": request.query_params.get("pay_ok", ""),
         },
     )
 
@@ -5979,9 +5974,77 @@ async def assign_worker_job(request: Request, worker_id: int, event_id: int = Fo
 async def complete_worker_job(event_id: int, request: Request, db=Depends(get_db)):
     require_admin(request)
     with db.cursor() as cur:
-        cur.execute("UPDATE calendar_events SET worker_status = 'completed' WHERE id = %s;", (event_id,))
+        cur.execute("UPDATE calendar_events SET worker_status = 'completed', completed_at = COALESCE(completed_at, NOW()) WHERE id = %s;", (event_id,))
         db.commit()
     return RedirectResponse(url="/crew", status_code=303)
+
+# A job counts in payroll on the day it was completed (Eastern time), not the day it
+# was scheduled for: cleaners can finish ahead of the booking date, and a Dec 23 job
+# finished on a Dec 24 booking still belongs on the Dec 23 paycheck.
+_PAY_DATE_SQL = "COALESCE((ce.completed_at AT TIME ZONE 'America/New_York')::date, (ce.start_time AT TIME ZONE 'America/New_York')::date)"
+
+
+def _row_count(row) -> int:
+    if not row:
+        return 0
+    return int((row.get("count") if isinstance(row, dict) else row[0]) or 0)
+
+
+def _create_paycheck(db, worker_id: int, period_start_d: date, period_end_d: date) -> dict:
+    """Create one unpaid paycheck from completed jobs not yet on a paycheck, and lock those jobs to it.
+
+    Never creates a $0 paycheck: an empty run leaves no stub and no ledger expense.
+    """
+    with db.cursor() as cur:
+        cur.execute("SELECT name FROM workers WHERE id = %s;", (worker_id,))
+        w = cur.fetchone()
+        if not w:
+            return {"ok": False, "error": "Cleaner not found."}
+        name = (w.get("name") if isinstance(w, dict) else w[0]) or "Cleaner"
+        cur.execute(f"""
+            SELECT ce.id, COALESCE(ce.worker_pay_cents, 0) AS worker_pay_cents
+            FROM calendar_events ce
+            WHERE ce.worker_id = %s AND ce.worker_status = 'completed'
+              AND ce.paycheck_id IS NULL
+              AND {_PAY_DATE_SQL} BETWEEN %s AND %s
+            ORDER BY ce.start_time, ce.id;
+        """, (worker_id, period_start_d, period_end_d))
+        jobs = cur.fetchall()
+        job_ids = [j["id"] if isinstance(j, dict) else j[0] for j in jobs]
+        if not job_ids:
+            cur.execute(f"""
+                SELECT COUNT(*) AS count FROM calendar_events ce
+                WHERE ce.worker_id = %s AND ce.worker_status = 'completed'
+                  AND ce.paycheck_id IS NOT NULL
+                  AND {_PAY_DATE_SQL} BETWEEN %s AND %s;
+            """, (worker_id, period_start_d, period_end_d))
+            already = _row_count(cur.fetchone())
+            if already:
+                err = (f"No unpaid completed jobs for {name} between {period_start_d.isoformat()} and {period_end_d.isoformat()}: "
+                       f"{already} completed job(s) in that range are already on another paycheck.")
+            else:
+                err = (f"No completed jobs for {name} finished between {period_start_d.isoformat()} and {period_end_d.isoformat()}. "
+                       "Pay periods count the day a job is marked Done, not its scheduled date. Mark the job Done or adjust the dates.")
+            return {"ok": False, "error": err}
+        gross_cents = sum(int((j.get("worker_pay_cents") if isinstance(j, dict) else j[1]) or 0) for j in jobs)
+        if gross_cents <= 0:
+            return {"ok": False, "error": f"The completed job(s) for {name} in that period have $0.00 pay set. Check the cleaner's pay rate and job pay first."}
+        cur.execute(
+            "INSERT INTO worker_paychecks (worker_id, period_start, period_end, job_count, gross_cents) VALUES (%s, %s, %s, %s, %s) RETURNING id;",
+            (worker_id, period_start_d, period_end_d, len(job_ids), gross_cents),
+        )
+        pc_row = cur.fetchone()
+        paycheck_id = pc_row["id"] if isinstance(pc_row, dict) else pc_row[0]
+        cur.execute("UPDATE calendar_events SET paycheck_id = %s WHERE id = ANY(%s) AND paycheck_id IS NULL;", (paycheck_id, job_ids))
+        cur.execute(
+            "INSERT INTO ledger_entries (tx_type, ref_type, ref_id, description, amount_cents) VALUES (%s, %s, %s, %s, %s) ON CONFLICT (ref_type, ref_id) DO NOTHING;",
+            ("expense", "paycheck", paycheck_id,
+             f"Worker payroll — {name} ({period_start_d.strftime('%b %d')} – {period_end_d.strftime('%b %d, %Y')})",
+             gross_cents),
+        )
+        db.commit()
+    return {"ok": True, "paycheck_id": paycheck_id, "worker": name, "job_count": len(job_ids),
+            "gross_cents": gross_cents, "gross_dollars": round(gross_cents / 100, 2)}
 
 @app.post("/api/workers/{worker_id}/paycheck")
 async def generate_paycheck(request: Request, worker_id: int, period_start: str = Form(...), period_end: str = Form(...), db=Depends(get_db)):
@@ -5993,29 +6056,10 @@ async def generate_paycheck(request: Request, worker_id: int, period_start: str 
         raise HTTPException(status_code=400, detail="Pay period dates must be YYYY-MM-DD")
     if period_end_d < period_start_d:
         raise HTTPException(status_code=400, detail="Pay period end must be on or after the start")
-    with db.cursor() as cur:
-        cur.execute("""
-            SELECT COUNT(*) AS job_count, COALESCE(SUM(worker_pay_cents), 0) AS gross_cents
-            FROM calendar_events
-            WHERE worker_id = %s AND worker_status = 'completed'
-              AND start_time::date BETWEEN %s AND %s;
-        """, (worker_id, period_start_d, period_end_d))
-        totals = cur.fetchone()
-        cur.execute(
-            "INSERT INTO worker_paychecks (worker_id, period_start, period_end, job_count, gross_cents) VALUES (%s, %s, %s, %s, %s) RETURNING id;",
-            (worker_id, period_start_d, period_end_d, totals["job_count"], totals["gross_cents"]),
-        )
-        paycheck_id = cur.fetchone()["id"]
-        cur.execute("SELECT name FROM workers WHERE id = %s;", (worker_id,))
-        w = cur.fetchone()
-        cur.execute(
-            "INSERT INTO ledger_entries (tx_type, ref_type, ref_id, description, amount_cents) VALUES (%s, %s, %s, %s, %s) ON CONFLICT (ref_type, ref_id) DO NOTHING;",
-            ("expense", "paycheck", paycheck_id,
-             f"Worker payroll — {w['name']} ({period_start_d.strftime('%b %d')} – {period_end_d.strftime('%b %d, %Y')})",
-             totals["gross_cents"]),
-        )
-        db.commit()
-    return RedirectResponse(url=f"/crew/paycheck/{paycheck_id}", status_code=303)
+    res = _create_paycheck(db, worker_id, period_start_d, period_end_d)
+    if not res["ok"]:
+        return RedirectResponse(url="/crew?pay_error=" + urllib.parse.quote(res["error"]), status_code=303)
+    return RedirectResponse(url=f"/crew/paycheck/{res['paycheck_id']}", status_code=303)
 
 @app.get("/crew/paycheck/{paycheck_id}", response_class=HTMLResponse)
 @app.get("/worker/paycheck/{paycheck_id}", response_class=HTMLResponse)
@@ -6037,6 +6081,14 @@ async def view_paycheck(paycheck_id: int, request: Request, db=Depends(get_db)):
         is_admin
         or ((actor and actor.get("role") == "worker") and _feature_enabled(db, "worker", "paystubs"))
     )
+    stub_jobs = []
+    if is_admin:
+        with db.cursor() as cur:
+            cur.execute("""
+                SELECT id, service_type, start_time, completed_at, worker_pay_cents
+                FROM calendar_events WHERE paycheck_id = %s ORDER BY start_time, id;
+            """, (paycheck_id,))
+            stub_jobs = cur.fetchall()
     return templates.TemplateResponse(
         request=request,
         name="paycheck.html",
@@ -6049,10 +6101,51 @@ async def view_paycheck(paycheck_id: int, request: Request, db=Depends(get_db)):
             "is_admin": is_admin,
             "stripe_configured": stripe_svc.is_configured(),
             "payout": worker_payouts.payout_status(db, row["worker_id"]),
+            "stub_jobs": stub_jobs,
+            "ach_missing": worker_payouts.missing_env(),
             "pay_error": request.query_params.get("pay_error", ""),
             "pay_ok": request.query_params.get("pay_ok", ""),
         },
     )
+
+
+@app.get("/crew/paycheck/{paycheck_id}/bank-file")
+async def paycheck_bank_file(paycheck_id: int, request: Request, db=Depends(get_db)):
+    """Browser-friendly ACH download: returns the .ach file, or lands back on the stub with the reason."""
+    require_admin(request)
+    back = f"/crew/paycheck/{paycheck_id}"
+    try:
+        text, _summary = worker_payouts.build_file(db, [paycheck_id], company_name="Broom Service")
+    except worker_payouts.NotReady as exc:
+        return RedirectResponse(url=back + "?pay_error=" + urllib.parse.quote("; ".join(exc.problems)), status_code=303)
+    except worker_payouts.NotConfigured as exc:
+        return RedirectResponse(url=back + "?pay_error=" + urllib.parse.quote(str(exc) or "Bank encryption key is not set on the server."), status_code=303)
+    return Response(content=text, media_type="text/plain", headers={
+        "Content-Disposition": f'attachment; filename="broom-payroll-{date.today().isoformat()}.ach"'})
+
+
+@app.post("/api/paychecks/{paycheck_id}/cancel")
+async def cancel_unpaid_paycheck(paycheck_id: int, request: Request, db=Depends(get_db)):
+    """Cancel an unpaid paycheck that has not been sent to the bank, releasing its jobs and ledger expense."""
+    require_admin(request)
+    back = f"/crew/paycheck/{paycheck_id}"
+    with db.cursor() as cur:
+        cur.execute("SELECT id, payout_status, ach_sent_at FROM worker_paychecks WHERE id = %s;", (paycheck_id,))
+        row = cur.fetchone()
+        if not row:
+            return RedirectResponse(url="/crew?pay_error=" + urllib.parse.quote("Paycheck not found."), status_code=303)
+        pstatus = (row.get("payout_status") or "unpaid") if isinstance(row, dict) else (row[1] or "unpaid")
+        ach_sent = row.get("ach_sent_at") if isinstance(row, dict) else row[2]
+        if pstatus != "unpaid" or ach_sent is not None:
+            return RedirectResponse(url=back + "?pay_error=" + urllib.parse.quote("Only an unpaid paycheck that has not been sent to the bank can be cancelled."), status_code=303)
+        cur.execute("SELECT COUNT(*) AS count FROM checks WHERE paycheck_id = %s;", (paycheck_id,))
+        if _row_count(cur.fetchone()):
+            return RedirectResponse(url=back + "?pay_error=" + urllib.parse.quote("A printed check is linked to this paycheck, so it cannot be cancelled here."), status_code=303)
+        cur.execute("UPDATE calendar_events SET paycheck_id = NULL WHERE paycheck_id = %s;", (paycheck_id,))
+        cur.execute("DELETE FROM ledger_entries WHERE ref_type = 'paycheck' AND ref_id = %s;", (paycheck_id,))
+        cur.execute("DELETE FROM worker_paychecks WHERE id = %s AND COALESCE(payout_status, 'unpaid') = 'unpaid' AND ach_sent_at IS NULL;", (paycheck_id,))
+        db.commit()
+    return RedirectResponse(url="/crew?pay_ok=" + urllib.parse.quote("Unpaid paycheck cancelled. Its jobs are back in the unpaid pool."), status_code=303)
 
 
 @app.post("/api/paychecks/{paycheck_id}/pay")
@@ -6463,7 +6556,7 @@ async def worker_complete_job(event_id: int, request: Request, db=Depends(get_db
     if not worker:
         raise HTTPException(status_code=401, detail="Not authenticated")
     with db.cursor() as cur:
-        cur.execute("UPDATE calendar_events SET worker_status = 'completed' WHERE id = %s AND worker_id = %s;", (event_id, worker["id"]))
+        cur.execute("UPDATE calendar_events SET worker_status = 'completed', completed_at = COALESCE(completed_at, NOW()) WHERE id = %s AND worker_id = %s;", (event_id, worker["id"]))
         updated = cur.rowcount
         db.commit()
     if updated == 0:
@@ -13133,6 +13226,8 @@ async def update_booked_clean_status(booking_id: int, request: Request, status_v
             cur.execute("DELETE FROM worker_timeclocks WHERE event_id = %s;", (booking_id,))
             cur.execute("DELETE FROM job_photos WHERE event_id = %s;", (booking_id,))
             cur.execute("DELETE FROM calendar_events WHERE id = %s;", (booking_id,))
+        elif status_val == "completed":
+            cur.execute("UPDATE calendar_events SET worker_status = 'completed', completed_at = COALESCE(completed_at, NOW()) WHERE id = %s;", (booking_id,))
         else:
             cur.execute("UPDATE calendar_events SET worker_status = %s WHERE id = %s;", (status_val, booking_id))
         db.commit()
