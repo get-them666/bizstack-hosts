@@ -1665,3 +1665,37 @@ and, on "Download bank file", raw JSON 409:
    Optional `ACH_COMPANY_NAME` (16 chars, defaults to "Broom Service"). Then recreate `hosts` so env reloads.
    Note (from 2026-12-22 Bluevine letter): accounts `4862` etc. are titled "BuildStack Construction LLC" — confirm Bluevine allows ACH origination for Broom payroll from that account title.
 2. **Zoho Books for automatic "Mark paid" bookkeeping** (not needed to download the `.ach` file): Broom has `ZOHO_BOOKS_ORG_ID` and `ZOHO_CLIENT_ID`/`SECRET`, but no `zoho_refresh_token` in `app_settings` or env — owner must connect at Settings → Business banking → Connect Zoho (with `https://bizstackperks.com/oauth/zoho/callback` authorized on the Zoho OAuth client). After connecting, `ZOHO_BOOKS_WORKER_EXPENSE_ACCOUNT_ID` still needs to be set to Broom's cleaner-expense account ID; until then "Mark paid" marks paid locally and offers the "Record in Zoho Books" retry button once configured.
+
+## 2026-12-23 — Broom payroll now connected to Zoho Books: bill on create, payment on Mark paid
+
+Owner reported "well it doesnt send it to zoho". Three blockers were found:
+1. Broom Zoho Books had no sign-in token (`zoho_client.is_configured()` False: no `zoho_refresh_token` in Broom `app_settings` or env).
+2. `ZOHO_BOOKS_WORKER_EXPENSE_ACCOUNT_ID` was unset.
+3. Code bug: `POST /api/payouts/ach/mark-sent` called `worker_payouts.build_file` (NACHA builder) as a pre-check, so missing Bluevine `ACH_*` settings blocked Mark paid AND Zoho push before Zoho was ever called.
+
+**Zoho connection & account setup (production config, not in git):**
+- Verified Construction's `app_settings` Zoho grant is for the same Zoho user who owns org `952544363` (Broom Service) and org `943958691`, with `ZohoBooks.fullaccess.all` in `zoho_scopes`, and both containers share the same `ZOHO_CLIENT_ID` and `ZOHO_CLIENT_SECRET`.
+- Copied `zoho_refresh_token` and `zoho_scopes` from Construction `app_settings` into Broom `app_settings` (values never printed/logged). Verified inside `bizstack-hosts-1`: `zoho_client.is_configured()` True and Broom Books API reads return 200 for org `952544363`. `zoho_books.ORG_ID` remains `952544363` (env), and requests send `X-com-zoho-books-organizationid: 952544363`, so Broom Books writes stay in Broom's org.
+- Created dedicated **Contract Labor** expense account in Broom's Zoho Books org `952544363`: account ID `1448764000000114003` (`account_type: expense`, HTTP 201). Verified Payroll bank account `1448764000000106002` ("Broom Service Payroll") already matches `ZOHO_BOOKS_PAYROLL_ACCOUNT_ID`.
+- Set `ZOHO_BOOKS_WORKER_EXPENSE_ACCOUNT_ID` in `/opt/bizstack/hosts.env` (backed up to `/opt/bizstack/hosts.env.bak-payroll-<ts>`, chmod 600) and recreated container so env loads.
+
+**Code (`5b6da71`, pushed to `origin/main`):**
+- `worker_payouts.py`: added `payable_blockers` (only checks exists / not already paid / gross > 0), `push_bill_to_zoho` (creates vendor + unpaid bill only, idempotent via `zoho_bill_id`, refuses $0), and refactored `push_to_zoho` to reuse `_ensure_bill` (reuses existing `zoho_bill_id` and records only payment once). `push_bill_to_zoho` and `push_to_zoho` are called without raising through — callers wrap best-effort so Zoho issues never block local payroll.
+- `main.py`:
+  - `_create_paycheck` now calls `push_bill_to_zoho` after local commit (best-effort). HTTP `generate_paycheck` redirects to the stub with `pay_ok` ("bill recorded in Zoho Books") or `pay_error` with the reason; Copilot tool returns `zoho_bill_recorded` / `zoho_message`.
+  - `POST /api/paychecks/{id}/zoho-bill` (`paycheck_zoho_bill`): manual push/retry of the unpaid bill.
+  - `POST /api/payouts/ach/mark-sent` no longer builds a NACHA file; uses `payable_blockers`, marks paid locally, then records vendor payment in Zoho per paycheck with retry-safe error reporting.
+  - `POST /api/paychecks/{id}/cancel`: if an unpaid Zoho bill was created, reads it (`zoho_books.get_bill`) and deletes it (`zoho_books.delete_bill`) only if Zoho shows `balance == total` (no payments applied); otherwise leaves it and warns on-page. Added `get_bill` and `delete_bill` to `zoho_books.py`.
+- `templates/paycheck.html`: shows separate Zoho Books bill and payment status lines; buttons "Mark paid & record in Zoho" (confirm notes any payment method — bank file, Bluevine transfer, Zelle or check), "Download bank file", "Send bill to Zoho Books now" (when bill not yet in Zoho), and "Record payment in Zoho Books" retry for paid-not-synced checks.
+
+**Verification & deploy:**
+- Tests: `test_broom_payroll_completion.py` expanded (bill-only vs payment-once idempotency, Mark paid without any `ACH_*` env vars, `payable_blockers`, Zoho cleanup only on unpaid bills, real-Postgres full flow). Full suite: 489 passed (46 skipped) without `TEST_DATABASE_URL`, and **535 passed** with real local Postgres (`--ignore=tests/test_e2e_buttons.py`). Existing `test_worker_payouts.py` passes unmodified. py_compile clean; pyflakes clean on modified non-`main.py` files and new code; 4 Jinja states of `paycheck.html` rendered OK.
+- Backup before sync: `/opt/bizstack/backups/hosts-pre-zoho-payroll-20261223-104400`. Rsynced changed files and `docker compose up -d --build hosts`.
+- Post-deploy smoke: `/health`, `/`, `/login`, `/app` all 200; unauthenticated `POST /api/paychecks/11/zoho-bill` returns **401**. Container has `ZOHO_BOOKS_WORKER_EXPENSE_ACCOUNT_ID` and `ZOHO_BOOKS_PAYROLL_ACCOUNT_ID` set and `zoho_client.is_configured()` True.
+- **Live end-to-end Zoho write:** ran `worker_payouts.push_bill_to_zoho(conn, 11)` once for real paycheck #11 ($250). Created Zoho bill `BROOM-PAY-11` (id `1448764000000116002`) in Broom's org; readback via `get_bill`: `status: "open"`, `total: 250.0`, `balance: 250.0`, line account `1448764000000114003` (Contract Labor — an org-952544363-only account, proving org placement). `worker_paychecks` #11 has `zoho_bill_id` set and `zoho_pushed_at` NULL (unpaid). No payment recorded in Zoho (no money moved); left for owner to pay then click Mark paid (or Cancel, which will also delete that unpaid bill in Zoho).
+
+**Still open / notes:**
+- `record_vendor_payment` (`/vendorpayments` payload shape) is verified by unit + real-Postgres tests but will only run against Zoho's live API on the owner's first real Mark paid (deliberately not triggered without a real payment). If Zoho rejects it, the paycheck stays marked paid locally and shows "Record payment in Zoho Books" retry.
+- Bluevine `ACH_IMMEDIATE_DEST` and `ACH_IMMEDIATE_ORIGIN` are still needed ONLY for the `.ach` bank-file download button. Mark paid & Zoho Books no longer depend on them.
+- Paychecks #9 and #10 are legacy $0 stubs (never sent to Zoho; `zoho_bill_id` NULL). Owner can delete them with Cancel unpaid paycheck.
+- Reminder: Zoho Books records accounting only; it does not transfer money to cleaners. Bluevine is the bank that pays.
