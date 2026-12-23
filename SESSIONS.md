@@ -1633,3 +1633,35 @@ Fix a gap in the inbound SMS flow: `/comms/sms-webhook` created a lead record fo
 - Bank file is downloaded one paycheck at a time. The endpoint takes a comma list; no batch UI yet.
 - Client card payments still run on Stripe until Zoho payments are verified.
 - Bluevine letter lists Broom accounts under BuildStack Construction LLC. Confirm account holder.
+
+## 2026-12-23 — Payroll $0 paycheck fix, no double-pay, clean bank-file errors & unpaid cancel
+
+Owner on Broom `/crew` payroll got $0 paychecks (#9 and #10, period Dec 9–Dec 23, worker 11)
+and, on "Download bank file", raw JSON 409:
+`Bank file settings are missing from the server: ACH_IMMEDIATE_DEST, ACH_IMMEDIATE_ORIGIN, ACH_COMPANY_ID, ACH_ODFI_ROUTING; ... paycheck amount is zero`.
+
+**Root causes (verified read-only in prod):**
+- Job 15 (scheduled Dec 24 08:30 ET, worked and marked completed Dec 23, clocked out 15:50 UTC, pay $250) was excluded because paychecks filtered on `start_time::date` (scheduled UTC date) instead of completion date. So Dec 9–23 matched 0 jobs and still created a $0 `worker_paychecks` row + $0 ledger expense.
+- Overlapping periods could re-pay the same jobs (no link between jobs and paychecks).
+- `paycheck.html` linked `<a href="/api/payouts/ach?...">` straight to a JSON endpoint, navigating away to raw JSON on 409.
+
+**Code (`61b2f20`, pushed to `origin/main`):**
+- `calendar_events`: additive `completed_at TIMESTAMPTZ` and `paycheck_id INTEGER` + idempotent backfill of `completed_at` for already-completed rows from last `worker_timeclocks` `'out'` (fallback `start_time`). Marking Done (admin route, worker route, `/bookings` status) now sets `completed_at = COALESCE(completed_at, NOW())`.
+- `_create_paycheck` (shared by HTTP `/api/workers/{id}/paycheck` and Copilot `generate_paycheck`): counts `completed` jobs with `paycheck_id IS NULL` whose Eastern completion date falls in the period, links them via `paycheck_id`, and **never creates a $0 paycheck or $0 ledger expense** — redirects to `/crew?pay_error=...` with a plain explanation (also distinguishes "already on another paycheck").
+- Cancel unpaid paycheck: `POST /api/paychecks/{id}/cancel` (admin only; refuses paid/sent runs or runs with linked `checks`; releases `paycheck_id`, removes `ref_type='paycheck'` ledger row, deletes stub). Button added to `paycheck.html`.
+- Bank file download: new browser route `GET /crew/paycheck/{id}/bank-file` downloads the `.ach` on success or 303s back to `/crew/paycheck/{id}?pay_error=...` on `NotReady`/`NotConfigured` instead of raw JSON. `/api/payouts/ach` unchanged for API callers. Stub page now lists the jobs included and shows an inline notice when bank-file settings are missing on the server.
+- `worker_payouts.py`: only `ACH_IMMEDIATE_DEST` and `ACH_IMMEDIATE_ORIGIN` are required. `ACH_COMPANY_ID` defaults to `ACH_IMMEDIATE_ORIGIN` and `ACH_ODFI_ROUTING` (already derived) defaults to `ACH_IMMEDIATE_DEST[:8]`.
+
+**Verification & deploy:**
+- New `test_broom_payroll_completion.py` (9 unit tests + 2 real-Postgres tests, generic fixtures only). Full suite with `TEST_DATABASE_URL` on a throwaway local DB: **529 passed** (`--ignore=tests/test_e2e_buttons.py`). py_compile OK; pyflakes clean on new code; full Jinja render of `paycheck.html` admin and paid states OK.
+- Backup before sync: `/opt/bizstack/backups/hosts-pre-payroll-fix-20261223-100808`. Rsynced changed files (never `git pull` in `/opt/bizstack/hosts`; never `--delete`) and `docker compose up -d --build hosts`.
+- Smoke: `/health`, `/`, `/login`, `/app`, `/worker-login` all 200. Unauth `/crew` and `/crew/paycheck/9` 303→`/login`; unauth `/crew/paycheck/9/bank-file`, `/api/payouts/ach?...`, `POST /api/paychecks/9/cancel` all 401. Server sha256 of all 4 changed app/template files matches local.
+- Prod read-only checks: job 15 `completed_at` backfilled to its real clock-out `2026-12-23 15:50:26 UTC`, `paycheck_id` NULL; Dec 9–23 unpaid selector matches 1 job ($250.00). No rows written to prod DB by verification; owner to cancel #9 and #10 via the new button and regenerate.
+
+**Still needed from owner (cannot be coded around):**
+1. **Bluevine ACH origination** enabled on Broom's Payroll account (last4 `4862`), and two values from Bluevine's NACHA header spec saved into `/opt/bizstack/hosts.env`:
+   - `ACH_IMMEDIATE_DEST` (Bluevine's 9-digit routing number for ACH file origination)
+   - `ACH_IMMEDIATE_ORIGIN` (10-char originator ID assigned by Bluevine)
+   Optional `ACH_COMPANY_NAME` (16 chars, defaults to "Broom Service"). Then recreate `hosts` so env reloads.
+   Note (from 2026-12-22 Bluevine letter): accounts `4862` etc. are titled "BuildStack Construction LLC" — confirm Bluevine allows ACH origination for Broom payroll from that account title.
+2. **Zoho Books for automatic "Mark paid" bookkeeping** (not needed to download the `.ach` file): Broom has `ZOHO_BOOKS_ORG_ID` and `ZOHO_CLIENT_ID`/`SECRET`, but no `zoho_refresh_token` in `app_settings` or env — owner must connect at Settings → Business banking → Connect Zoho (with `https://bizstackperks.com/oauth/zoho/callback` authorized on the Zoho OAuth client). After connecting, `ZOHO_BOOKS_WORKER_EXPENSE_ACCOUNT_ID` still needs to be set to Broom's cleaner-expense account ID; until then "Mark paid" marks paid locally and offers the "Record in Zoho Books" retry button once configured.
