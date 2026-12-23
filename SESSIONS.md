@@ -1547,3 +1547,30 @@ Fix a gap in the inbound SMS flow: `/comms/sms-webhook` created a lead record fo
 - Confirm Broom Zoho Payments/webhook setup only if Broom card processing moves to Zoho Payments; current Broom card processing remains Stripe.
 
 **Deploy:** py_compile clean. rsync to `/opt/bizstack/hosts`, `docker compose up -d --build hosts`, `/health` checked. Committed/pushed.
+
+## 2026-12-23 — Broom deposit account, Zoho status, open decisions
+
+**Changed (Broom, production):**
+- Client deposit account is now Bluevine Payments (last4 4920). The stored encrypted account decrypts to the same last4. The stale 0894 value is gone. Routing is the Bluevine ABA.
+- `hosts.env`: Broom's own Zoho Books IDs are set. `ZOHO_BOOKS_ORG_ID=952544363` ("Broom Service") and `ZOHO_BOOKS_BANK_ACCOUNT_ID=1448764000000105003` ("Broom Service Payments"). Backups: `hosts.env.20261223-101812.pre-broom-zoho` and `hosts.env.20261223-102349.pre-zoho-token-removal`.
+- Removed the stale `ZOHO_REFRESH_TOKEN` from Broom's env. It returned `invalid_code`, and Broom Settings wrongly showed "Zoho Books configured". Broom's Zoho sync is now off (`books_configured=False`). The Zoho app ID, secret, scopes, and DC copied from Construction remain in env. They do nothing without a login token.
+- `hosts` container recreated with `--no-deps --force-recreate`. `/health` 200.
+
+**Zoho login (owner decision needed):** The working login is the one Construction's app uses (stored in its database, not in `construction.env`). A login can reach every org on that Zoho account. Broom writes are limited to org 952544363 in code only.
+- A: share that login with Broom. Fast, needs explicit approval.
+- B: connect a Broom-only login through a Connect button in Broom Settings. Cleaner. Needs the Broom redirect URL added in the Zoho API console.
+
+**Read-only checks:**
+- Broom org 952544363: 0 contacts, 0 invoices. No BuildStack customer or invoice data.
+- Broom org still has two inactive accounts named "BuildStack Construction LLC" (0894, 1108). Delete or rename in Zoho when convenient.
+- Bluevine letter dated 2026-12-22 lists accounts 0894, 1108, 4862, and 4920 all under "BuildStack Construction LLC". Confirm the account holder for Broom's accounts before any ACH origination.
+
+**Must fix before enabling Broom's Zoho sync:**
+- The Zoho hook in the `checkout.session.completed` branch runs on every delivery. Local inserts are idempotent (`ON CONFLICT DO NOTHING`), but the Zoho invoice and payment are not. A redelivered Stripe event would duplicate the entry in Zoho. Fix: call Zoho only when the `payments` insert actually inserts a row, and store the Zoho IDs for dedupe, as Construction does with `zoho_invoice_id`.
+- Every payment currently posts to one generic "Broom Service Customer" contact.
+
+**Not done:**
+- Worker direct deposit / pay card. The Crew app payout button still goes to Stripe Connect, which is not approved, so it errors. Zoho Payroll and paycard capability were not verified this session (Zoho docs did not load). Treat earlier statements about them as unconfirmed.
+- Payroll account 4862 (Zoho ID 1448764000000106002) is not wired to anything.
+
+**Correction to the 2026-12-23 banking entry:** it said "Committed/pushed" before those steps ran. Actual commits: `3c47718` (banking settings and Zoho hook), `416502c` (cryptography dependency), `cf17cad` (Crew app direct-deposit card). Each was deployed by rsync and `docker compose up -d --build hosts`.
