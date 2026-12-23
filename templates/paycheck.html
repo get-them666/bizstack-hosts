@@ -94,6 +94,41 @@
                         <p class="mt-1">Zoho Books bill: {% if stub.get('zoho_bill_id') %}<span class="text-emerald-600 font-semibold">in Zoho Books (Accounts Payable)</span>{% else %}<span class="text-amber-600 font-semibold">not in Zoho Books yet</span>{% endif %}</p>
                         <p class="mt-1">Zoho Books payment: {% if stub.get('zoho_pushed_at') %}<span class="text-emerald-600 font-semibold">recorded</span>{% else %}<span class="text-slate-500">not recorded yet</span>{% endif %}</p>
                     </div>
+                    {% if revealed_bank %}
+                    <div class="mt-3 p-3 rounded-xl bg-white border-2 border-emerald-300">
+                        <div class="flex items-center justify-between gap-2 mb-2">
+                            <p class="text-xs font-bold text-emerald-800">Enter these on Bluevine to pay {{ stub['worker_name'] }}</p>
+                            <a href="/crew/paycheck/{{ stub['id'] }}" class="text-xs text-slate-500 underline">Hide</a>
+                        </div>
+                        <div class="grid grid-cols-1 sm:grid-cols-2 gap-2 text-xs font-mono text-slate-800">
+                            <p><span class="font-sans font-semibold text-slate-500">Holder:</span> {{ revealed_bank['account_holder'] }}</p>
+                            <p><span class="font-sans font-semibold text-slate-500">Type:</span> {{ revealed_bank['account_type'] }}</p>
+                            <p><span class="font-sans font-semibold text-slate-500">Routing:</span> {{ revealed_bank['routing_number'] }}</p>
+                            <p><span class="font-sans font-semibold text-slate-500">Account:</span> {{ revealed_bank['account_number'] }}</p>
+                        </div>
+                        <div class="mt-3 flex flex-wrap gap-2">
+                            <a href="https://www.bluevine.com" target="_blank" rel="noopener" class="px-3 py-1.5 text-xs font-bold text-white bg-emerald-600 hover:bg-emerald-700 rounded-lg">Open Bluevine ↗</a>
+                            <button type="button" onclick="copyPayBank(this)" data-name="{{ revealed_bank['account_holder']|e }}" data-routing="{{ revealed_bank['routing_number'] }}" data-account="{{ revealed_bank['account_number'] }}" data-type="{{ revealed_bank['account_type'] }}" data-amount="{{ '%.2f'|format(gross) }}" data-memo="Paycheck #{{ stub['id'] }} {{ stub['period_start'].strftime('%b %d') }}-{{ stub['period_end'].strftime('%b %d') }}" class="px-3 py-1.5 text-xs font-bold text-slate-800 bg-slate-100 hover:bg-slate-200 border border-slate-300 rounded-lg">Copy bank details</button>
+                        </div>
+                        <p class="mt-2 text-[11px] text-slate-500">In Bluevine: Payments / Transfers → External ACH (or Bluevine-to-Bluevine transfer if they also bank with Bluevine) → pay from <b>Broom Service Payroll</b> → amount ${{ '%.2f'|format(gross) }}. Once Bluevine says it is sent, come back here and click <b>Mark paid &amp; record in Zoho</b>. Not saved in any URL or browser cache.</p>
+                        <script>
+                        function copyPayBank(btn) {
+                            var text = "Name: " + btn.dataset.name + "\nRouting number: " + btn.dataset.routing + "\nAccount number: " + btn.dataset.account + "\nAccount type: " + btn.dataset.type + "\nAmount: $" + btn.dataset.amount + "\nMemo: " + btn.dataset.memo;
+                            function done() { btn.textContent = "Copied!"; setTimeout(function() { btn.textContent = "Copy bank details"; }, 2000); }
+                            if (navigator.clipboard && navigator.clipboard.writeText) { navigator.clipboard.writeText(text).then(done, done); }
+                        }
+                        </script>
+                    </div>
+                    {% elif (stub.get('payout_status') or 'unpaid') not in ['paid', 'processing'] %}
+                    <form method="post" action="/crew/paycheck/{{ stub['id'] }}/bank-details" class="mt-3 p-3 rounded-xl bg-white border border-slate-200">
+                        <label class="block text-xs font-semibold text-slate-700 mb-1">Paying by hand in Bluevine? Reveal cleaner's bank account numbers</label>
+                        <div class="flex flex-col sm:flex-row gap-2">
+                            <input type="password" name="password" required autocomplete="current-password" placeholder="Admin login password" class="flex-1 px-3 py-2 text-xs rounded-lg border border-slate-300 focus:outline-none focus:ring-2 focus:ring-emerald-400">
+                            <button type="submit" class="px-4 py-2 text-xs font-bold text-white bg-slate-700 hover:bg-slate-800 rounded-lg">Show bank details</button>
+                        </div>
+                        <p class="mt-1.5 text-[11px] text-slate-400">Uses your admin login password. Shown only in this response (never in a URL or browser cache).</p>
+                    </form>
+                    {% endif %}
                     {% if (stub.get('payout_status') or 'unpaid') not in ['paid', 'processing'] %}
                     <div class="mt-3 flex flex-wrap gap-2">
                         <form method="post" action="/api/payouts/ach/mark-sent" onsubmit="return confirm('Confirm only AFTER you have paid this cleaner (Bluevine bank file, transfer, Zelle or check). Mark paid and record payment in Zoho Books?');">

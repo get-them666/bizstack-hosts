@@ -6075,9 +6075,7 @@ async def generate_paycheck(request: Request, worker_id: int, period_start: str 
     msg = urllib.parse.quote(f"Paycheck created (${res['gross_dollars']:.2f}), but Zoho Books bill was not recorded: {res.get('zoho_msg') or 'unknown reason'}")
     return RedirectResponse(url=f"/crew/paycheck/{res['paycheck_id']}?pay_error={msg}", status_code=303)
 
-@app.get("/crew/paycheck/{paycheck_id}", response_class=HTMLResponse)
-@app.get("/worker/paycheck/{paycheck_id}", response_class=HTMLResponse)
-async def view_paycheck(paycheck_id: int, request: Request, db=Depends(get_db)):
+def _fetch_paycheck_row(db, paycheck_id: int):
     with db.cursor() as cur:
         cur.execute("""
             SELECT p.*, w.name AS worker_name, w.email AS worker_email, w.phone AS worker_phone, w.pay_rate_cents,
@@ -6085,9 +6083,11 @@ async def view_paycheck(paycheck_id: int, request: Request, db=Depends(get_db)):
             FROM worker_paychecks p JOIN workers w ON w.id = p.worker_id
             WHERE p.id = %s;
         """, (paycheck_id,))
-        row = cur.fetchone()
-    if not row or not _can_view_paycheck(request, row["worker_id"]):
-        return RedirectResponse(url="/login", status_code=303)
+        return cur.fetchone()
+
+
+def _render_paycheck_page(request: Request, db, paycheck_id: int, row: dict, *,
+                          revealed_bank: dict | None = None, extra_headers: dict | None = None):
     is_authed, user_email = require_auth(request)
     actor = current_actor(request)
     is_admin = bool(actor and actor.get("role") == "admin")
@@ -6117,10 +6117,49 @@ async def view_paycheck(paycheck_id: int, request: Request, db=Depends(get_db)):
             "payout": worker_payouts.payout_status(db, row["worker_id"]),
             "stub_jobs": stub_jobs,
             "ach_missing": worker_payouts.missing_env(),
+            "revealed_bank": revealed_bank if is_admin else None,
             "pay_error": request.query_params.get("pay_error", ""),
             "pay_ok": request.query_params.get("pay_ok", ""),
         },
+        headers=extra_headers,
     )
+
+
+@app.get("/crew/paycheck/{paycheck_id}", response_class=HTMLResponse)
+@app.get("/worker/paycheck/{paycheck_id}", response_class=HTMLResponse)
+async def view_paycheck(paycheck_id: int, request: Request, db=Depends(get_db)):
+    row = _fetch_paycheck_row(db, paycheck_id)
+    if not row or not _can_view_paycheck(request, row["worker_id"]):
+        return RedirectResponse(url="/login", status_code=303)
+    return _render_paycheck_page(request, db, paycheck_id, row)
+
+
+@app.post("/crew/paycheck/{paycheck_id}/bank-details", response_class=HTMLResponse)
+async def paycheck_bank_details(paycheck_id: int, request: Request, password: str = Form(""), db=Depends(get_db)):
+    """Reveal a cleaner's decrypted bank details for manual entry in Bluevine.
+
+    Admin session + admin password required. Rendered directly in the POST response
+    (never in URLs, query params or cookies) with Cache-Control: no-store.
+    """
+    require_admin(request)
+    back = f"/crew/paycheck/{paycheck_id}"
+    if _rate_limited("reveal_bank", "admin", 10, 300):
+        return RedirectResponse(url=back + "?pay_error=" + urllib.parse.quote("Too many attempts. Please wait a few minutes and try again."), status_code=303)
+    admin_password = (os.getenv("ADMIN_PASSWORD") or "").strip()
+    if not admin_password or not hmac.compare_digest((password or "").strip(), admin_password):
+        return RedirectResponse(url=back + "?pay_error=" + urllib.parse.quote("Wrong password — bank details were not shown. Use your admin login password."), status_code=303)
+    row = _fetch_paycheck_row(db, paycheck_id)
+    if not row:
+        return RedirectResponse(url="/crew?pay_error=" + urllib.parse.quote("Paycheck not found."), status_code=303)
+    try:
+        bank = worker_payouts.bank_details(db, row["worker_id"])
+    except worker_payouts.NotConfigured:
+        return RedirectResponse(url=back + "?pay_error=" + urllib.parse.quote("Bank encryption key on the server does not match the saved bank details."), status_code=303)
+    if not bank:
+        return RedirectResponse(url=back + "?pay_error=" + urllib.parse.quote("This cleaner has no bank account on file yet."), status_code=303)
+    print(f"[audit] Admin revealed bank details for paycheck {paycheck_id} (worker {row['worker_id']})", flush=True)
+    return _render_paycheck_page(request, db, paycheck_id, row, revealed_bank=bank,
+                                 extra_headers={"Cache-Control": "no-store, private"})
 
 
 @app.get("/crew/paycheck/{paycheck_id}/bank-file")

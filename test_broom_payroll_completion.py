@@ -247,6 +247,119 @@ def test_templates_wire_bank_file_cancel_and_error_banners():
     assert "Send bill to Zoho Books now" in paycheck and "Mark paid" in paycheck
     assert "ach_missing" in paycheck and "stub_jobs" in paycheck
     assert "pay_error" in crew and "pay_ok" in crew
+    assert "/crew/paycheck/{{ stub['id'] }}/bank-details" in paycheck and "revealed_bank" in paycheck
+
+
+def test_bank_details_decrypts_saved_account_and_handles_missing_bank():
+    key = Fernet.generate_key().decode()
+    import os
+    os.environ["BANK_ENCRYPTION_KEY"] = key
+    try:
+        store = {}
+
+        class Cur:
+            def __init__(self):
+                self._one = None
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+            def execute(self, sql, params=()):
+                s = " ".join(sql.split())
+                if s.startswith("INSERT INTO worker_bank_accounts"):
+                    store.update({"holder": params[1], "routing": params[2], "last4": params[3], "enc": params[4], "type": params[5]})
+                    self._one = None
+                elif s.startswith("SELECT account_holder, routing_number, account_type, account_enc"):
+                    if not store:
+                        self._one = None
+                    else:
+                        self._one = {"account_holder": store["holder"], "routing_number": store["routing"],
+                                     "account_type": store["type"], "account_enc": store["enc"]}
+
+            def fetchone(self):
+                return self._one
+
+        class Conn:
+            def cursor(self):
+                return Cur()
+
+            def commit(self):
+                pass
+
+        conn = Conn()
+        assert worker_payouts.bank_details(conn, 3) == {}
+        worker_payouts.save_bank(conn, 3, "Test Cleaner", "021000021", "987654321", "savings")
+        assert "987654321" not in store["enc"]
+        assert worker_payouts.bank_details(conn, 3) == {
+            "account_holder": "Test Cleaner", "routing_number": "021000021",
+            "account_number": "987654321", "account_type": "savings",
+        }
+    finally:
+        os.environ.pop("BANK_ENCRYPTION_KEY", None)
+
+
+def test_reveal_bank_details_requires_correct_admin_password_and_is_never_in_urls(monkeypatch):
+    monkeypatch.setenv("ADMIN_PASSWORD", "test-admin-secret-pass")
+    monkeypatch.setattr(main, "require_admin", lambda req: None)
+    monkeypatch.setattr(main, "_rate_limited", lambda *a, **k: False)
+    monkeypatch.setattr(main, "require_auth", lambda req: (True, "owner@example.com"))
+    monkeypatch.setattr(main, "current_actor", lambda req: {"role": "admin", "id": 0})
+    monkeypatch.setattr(worker_payouts, "payout_status", lambda db, wid: {"bank_on_file": True, "bank_last4": "4321", "w9_on_file": True, "tax_id_last4": "9999"})
+
+    row = {"id": 11, "worker_id": 3, "gross_cents": 25000, "job_count": 1, "payout_status": "unpaid",
+           "period_start": date(2026, 12, 9), "period_end": date(2026, 12, 23), "ach_sent_at": None,
+           "zoho_bill_id": "B1", "zoho_pushed_at": None, "pay_rate_cents": 25000, "worker_name": "Test Cleaner",
+           "worker_phone": "+15555550100", "worker_email": "worker@example.com"}
+    monkeypatch.setattr(main, "_fetch_paycheck_row", lambda db, pid: row)
+
+    class _EmptyCur:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def execute(self, *a, **k):
+            pass
+
+        def fetchall(self):
+            return []
+
+    class _Db:
+        def cursor(self):
+            return _EmptyCur()
+
+    from starlette.requests import Request as StarletteRequest
+    req = StarletteRequest({
+        "type": "http", "method": "POST", "path": "/crew/paycheck/11/bank-details",
+        "headers": [], "query_string": b"", "scheme": "https",
+        "server": ("bizstackperks.com", 443),
+    })
+    bank_calls = []
+    bank_payload = {"account_holder": "Test Cleaner", "routing_number": "021000021", "account_number": "55512398765", "account_type": "checking"}
+    monkeypatch.setattr(worker_payouts, "bank_details", lambda db, wid: bank_calls.append(wid) or bank_payload)
+
+    # Wrong password: decrypt is never called, no redirect or response leaks the account number.
+    wrong = asyncio.run(main.paycheck_bank_details(11, req, password="wrong-pass", db=_Db()))
+    assert wrong.status_code == 303 and "pay_error=" in wrong.headers["location"]
+    assert bank_calls == [] and "55512398765" not in wrong.headers["location"]
+
+    # Right password: decrypted bank returned in context, never in URL, Cache-Control: no-store.
+    ok = asyncio.run(main.paycheck_bank_details(11, req, password="test-admin-secret-pass", db=_Db()))
+    assert bank_calls == [3]
+    assert ok.headers.get("cache-control") == "no-store, private"
+    assert ok.context["revealed_bank"]["account_number"] == "55512398765"
+    html = ok.template.render(ok.context)
+    assert "55512398765" in html and "021000021" in html and "Copy bank details" in html
+
+    # Rate limited: refuses before decrypting.
+    monkeypatch.setattr(main, "_rate_limited", lambda *a, **k: True)
+    bank_calls.clear()
+    limited = asyncio.run(main.paycheck_bank_details(11, req, password="test-admin-secret-pass", db=_Db()))
+    assert limited.status_code == 303 and "Too many attempts" in urllib.parse.unquote(limited.headers["location"]) and bank_calls == []
 
 
 class _SimpleCur:

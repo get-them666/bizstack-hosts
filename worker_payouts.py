@@ -122,6 +122,24 @@ def save_bank(conn, worker_id: int, holder: str, routing: str, account: str, acc
     return {"ok": True}
 
 
+def bank_details(conn, worker_id: int) -> dict:
+    """Decrypted bank details for owner manual payment entry. Never log the return value."""
+    with conn.cursor() as cur:
+        cur.execute("""
+            SELECT account_holder, routing_number, account_type, account_enc
+              FROM worker_bank_accounts WHERE worker_id = %s;
+        """, (int(worker_id),))
+        row = cur.fetchone()
+    if not row:
+        return {}
+    return {
+        "account_holder": row["account_holder"],
+        "routing_number": row["routing_number"],
+        "account_number": _decrypt(row["account_enc"]),
+        "account_type": row["account_type"],
+    }
+
+
 def remove_bank(conn, worker_id: int) -> None:
     with conn.cursor() as cur:
         cur.execute("DELETE FROM worker_bank_accounts WHERE worker_id = %s;", (int(worker_id),))
