@@ -7624,6 +7624,12 @@ def _worker_app_data(db, worker_id: int):
         "totals": {"earned_cents": totals["earned_cents"], "jobs_done": totals["jobs_done"]},
         "jobs": jobs,
         "paychecks": paychecks,
+        "payout": {
+            "connected": bool((worker.get("stripe_account_id") or "").strip()),
+            "payouts_enabled": bool(worker.get("stripe_payouts_enabled")),
+            "details_submitted": bool(worker.get("stripe_details_submitted")),
+            "stripe_configured": stripe_svc.is_configured(),
+        },
     }
 
 @app.get("/api/worker/app/me")
