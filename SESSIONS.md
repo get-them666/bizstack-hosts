@@ -1699,3 +1699,32 @@ Owner reported "well it doesnt send it to zoho". Three blockers were found:
 - Bluevine `ACH_IMMEDIATE_DEST` and `ACH_IMMEDIATE_ORIGIN` are still needed ONLY for the `.ach` bank-file download button. Mark paid & Zoho Books no longer depend on them.
 - Paychecks #9 and #10 are legacy $0 stubs (never sent to Zoho; `zoho_bill_id` NULL). Owner can delete them with Cancel unpaid paycheck.
 - Reminder: Zoho Books records accounting only; it does not transfer money to cleaners. Bluevine is the bank that pays.
+
+## 2026-12-23 — Manual Bluevine pay tools: verified routing set, password bank reveal, $0 stub cleanup
+
+Owner asked how cleaners actually get paid in real money ("that doesnt move money") and said "please do as much as you can".
+
+**Bluevine routing pre-filled (verified from two independent sources, not guessed):**
+- `ACH_IMMEDIATE_DEST=125109019` set in `/opt/bizstack/hosts.env` (backup `/opt/bizstack/hosts.env.bak-achdest-<ts>`, chmod 600). Verified in Bluevine's official bank verification letter dated Dec 23, 2026 (Coastal Community Bank ABA `125109019`, listing accounts 0894/1108/**4862**/4920, support phone (888) 216-9619) AND in Zoho Books bank account `1448764000000106002` ("Broom Service Payroll" `xxxx4862`, routing `125109019`).
+- `worker_payouts.missing_env()` on prod is now only `['ACH_IMMEDIATE_ORIGIN']` — the bank-assigned Originator ID for ACH file uploads, which only Bluevine can supply. This affects ONLY the `.ach` bank-file download button, not manual payments or Zoho Books.
+
+**Code (`9c3f1fd`, pushed to `origin/main`):**
+- `worker_payouts.bank_details(conn, worker_id)`: returns decrypted `{account_holder, routing_number, account_type, account_number}` for one worker. Never logged.
+- `main.py`: refactored `view_paycheck` into `_fetch_paycheck_row` + `_render_paycheck_page` (identical layout/context). New `POST /crew/paycheck/{id}/bank-details` (`paycheck_bank_details`):
+  - `require_admin` (real session check), rate-limited (`_rate_limited("reveal_bank", "admin", 10, 300)`), and verifies `password` against `ADMIN_PASSWORD` with `hmac.compare_digest`.
+  - On wrong password: 303 back to stub with `pay_error` — never calls decrypt.
+  - On success: renders stub directly in POST response with `Cache-Control: no-store, private` and audit line (IDs only) in container log. Never puts bank numbers in URLs, query strings, or cookies.
+- `templates/paycheck.html`: inside admin box, shows password form ("Show bank details") on unpaid checks. When revealed, shows Holder / Routing / Account / Type in clear mono text, "Open Bluevine" link, "Copy bank details" button (copies name, routing, account, type, amount, pay-period memo), and step-by-step manual Bluevine instructions. Hide link returns to plain GET URL.
+- `test_broom_payroll_completion.py`: round-trip encryption/decryption test + route tests (wrong password never calls decrypt and never leaks number in Location; correct password returns 200 + `no-store` and renders numbers in HTML with real Starlette Request through template; rate limit refuses before decrypt).
+
+**Production verification & cleanup:**
+- Tests: 491 passed (46 skipped) without `TEST_DATABASE_URL`, **537 passed** with real local Postgres (`--ignore=tests/test_e2e_buttons.py`). py_compile OK, pyflakes clean on changed non-`main.py` files and test file.
+- Backup: `/opt/bizstack/backups/hosts-pre-bank-reveal-20261223-110733`. Rsynced changed files and `docker compose up -d --build hosts`.
+- Smoke: `/health`, `/`, `/login`, `/app` all 200. Unauthenticated `POST /crew/paycheck/11/bank-details` returns **401**. Server sha256 of `main.py`, `worker_payouts.py`, `templates/paycheck.html` matches local.
+- Live reveal route tested through real `require_admin` with a signed `auth_service` admin session token (no patching): wrong password 303 without decrypt; correct `ADMIN_PASSWORD` 200 + `no-store`; decrypted last4 matches stored `bank_last4`; routing 9 digits. Booleans only — no account numbers printed.
+- Broken $0 stubs #9 and #10 (created during owner's testing before the completion-date fix; 0 jobs, $0, unpaid, no Zoho bill): backed up with any linked rows to `/opt/bizstack/backups/purged-zero-paychecks-20261223-170834.json` (chmod 600) and cancelled via the app's own `cancel_unpaid_paycheck` route with a real signed admin session token. No SQL deletes run outside app code.
+- After: only paycheck **#11** remains in `worker_paychecks` ($250, unpaid, linked to Zoho bill `BROOM-PAY-11`); job #15 still linked to `paycheck_id=11`; #11 ledger expense ($250) intact. (Older historical `ledger_entries` rows with `ref_id` 1–8 predate this session and were left untouched.)
+- Local throwaway `broom_payroll_test` DB dropped.
+
+**Owner's manual pay flow right now (works today):**
+Open `/crew/paycheck/11` → enter admin password under "Paying by hand in Bluevine?" → click Show bank details → copy into Bluevine (Payments/Transfers from Payroll ••••4862, $250) → after Bluevine confirms sent, click "Mark paid & record in Zoho".
