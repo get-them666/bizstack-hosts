@@ -43,6 +43,7 @@ import deposit_instructions
 import zoho_client
 import zoho_books
 import zoho_oauth
+import worker_payouts
 import stripe
 import site_theme
 from signalwire_service import SignalWireService
@@ -1574,6 +1575,8 @@ def _run_schema_migrations():
                 cur.execute("ALTER TABLE worker_paychecks ADD COLUMN IF NOT EXISTS stripe_payout_id VARCHAR(255);")
                 cur.execute("ALTER TABLE worker_paychecks ADD COLUMN IF NOT EXISTS payout_method VARCHAR(30);")
                 cur.execute("ALTER TABLE worker_paychecks ADD COLUMN IF NOT EXISTS paid_at TIMESTAMP WITH TIME ZONE;")
+                for _stmt in worker_payouts.SCHEMA:
+                    cur.execute(_stmt)
                 cur.execute("""
                 CREATE TABLE IF NOT EXISTS worker_timeclocks (
                     id SERIAL PRIMARY KEY,
@@ -6045,6 +6048,7 @@ async def view_paycheck(paycheck_id: int, request: Request, db=Depends(get_db)):
             "can_stub_pdf": can_stub_pdf,
             "is_admin": is_admin,
             "stripe_configured": stripe_svc.is_configured(),
+            "payout": worker_payouts.payout_status(db, row["worker_id"]),
             "pay_error": request.query_params.get("pay_error", ""),
             "pay_ok": request.query_params.get("pay_ok", ""),
         },
@@ -7627,12 +7631,7 @@ def _worker_app_data(db, worker_id: int):
         "totals": {"earned_cents": totals["earned_cents"], "jobs_done": totals["jobs_done"]},
         "jobs": jobs,
         "paychecks": paychecks,
-        "payout": {
-            "connected": bool((worker.get("stripe_account_id") or "").strip()),
-            "payouts_enabled": bool(worker.get("stripe_payouts_enabled")),
-            "details_submitted": bool(worker.get("stripe_details_submitted")),
-            "stripe_configured": stripe_svc.is_configured(),
-        },
+        "payout": worker_payouts.payout_status(db, worker_id),
     }
 
 @app.get("/api/worker/app/me")
@@ -7644,6 +7643,98 @@ async def worker_app_me(request: Request, db=Depends(get_db)):
     if not data:
         return JSONResponse(status_code=401, content={"status": "error", "message": "Not logged in"})
     return JSONResponse(content={"status": "ok", **data})
+
+def _worker_pin_ok(worker, pin: str) -> bool:
+    return bool(worker.get("pin_hash")) and worker["pin_hash"] == _hash_pin((pin or "").strip())
+
+def _paycheck_ids(raw: str) -> list[int]:
+    try:
+        return [int(x) for x in (raw or "").replace(" ", "").split(",") if x]
+    except ValueError:
+        raise HTTPException(status_code=400, detail="Paycheck ids must be numbers")
+
+@app.post("/api/worker/app/bank")
+async def worker_app_bank(request: Request, holder: str = Form(""), routing: str = Form(""), account: str = Form(""),
+                          account_type: str = Form("checking"), pin: str = Form(""), db=Depends(get_db)):
+    worker = _require_worker(request, db)
+    if not worker:
+        return JSONResponse(status_code=401, content={"status": "error", "message": "Not logged in"})
+    if not _worker_pin_ok(worker, pin):
+        return JSONResponse(status_code=403, content={"status": "error", "message": "Wrong PIN"})
+    try:
+        res = worker_payouts.save_bank(db, worker["id"], holder, routing, account, account_type)
+    except worker_payouts.NotConfigured:
+        return JSONResponse(status_code=503, content={"status": "error", "message": "Direct deposit is not available yet. Ask the office."})
+    if not res["ok"]:
+        return JSONResponse(status_code=400, content={"status": "error", "message": res["error"]})
+    return JSONResponse(content={"status": "ok", "payout": worker_payouts.payout_status(db, worker["id"])})
+
+@app.post("/api/worker/app/bank/remove")
+async def worker_app_bank_remove(request: Request, pin: str = Form(""), db=Depends(get_db)):
+    worker = _require_worker(request, db)
+    if not worker:
+        return JSONResponse(status_code=401, content={"status": "error", "message": "Not logged in"})
+    if not _worker_pin_ok(worker, pin):
+        return JSONResponse(status_code=403, content={"status": "error", "message": "Wrong PIN"})
+    worker_payouts.remove_bank(db, worker["id"])
+    return JSONResponse(content={"status": "ok", "payout": worker_payouts.payout_status(db, worker["id"])})
+
+@app.post("/api/worker/app/tax")
+async def worker_app_tax(request: Request, legal_name: str = Form(""), tax_id: str = Form(""), tax_id_type: str = Form("ssn"),
+                         address: str = Form(""), certify: str = Form(""), pin: str = Form(""), db=Depends(get_db)):
+    worker = _require_worker(request, db)
+    if not worker:
+        return JSONResponse(status_code=401, content={"status": "error", "message": "Not logged in"})
+    if not _worker_pin_ok(worker, pin):
+        return JSONResponse(status_code=403, content={"status": "error", "message": "Wrong PIN"})
+    if certify != "yes":
+        return JSONResponse(status_code=400, content={"status": "error", "message": "Tick the box to confirm the tax form is true, correct and complete."})
+    try:
+        res = worker_payouts.save_tax_form(db, worker["id"], legal_name, tax_id, tax_id_type, address)
+    except worker_payouts.NotConfigured:
+        return JSONResponse(status_code=503, content={"status": "error", "message": "Direct deposit is not available yet. Ask the office."})
+    if not res["ok"]:
+        return JSONResponse(status_code=400, content={"status": "error", "message": res["error"]})
+    return JSONResponse(content={"status": "ok", "payout": worker_payouts.payout_status(db, worker["id"])})
+
+@app.get("/api/payouts/ach")
+async def payouts_ach_file(request: Request, paycheck_ids: str = "", db=Depends(get_db)):
+    require_admin(request)
+    try:
+        text, _summary = worker_payouts.build_file(db, _paycheck_ids(paycheck_ids))
+    except worker_payouts.NotReady as exc:
+        return JSONResponse(status_code=409, content={"status": "error", "problems": exc.problems})
+    except worker_payouts.NotConfigured:
+        return JSONResponse(status_code=503, content={"status": "error", "message": "BANK_ENCRYPTION_KEY is not set"})
+    return Response(content=text, media_type="text/plain", headers={
+        "Content-Disposition": f'attachment; filename="broom-payroll-{date.today().isoformat()}.ach"'})
+
+@app.post("/api/payouts/ach/mark-sent")
+async def payouts_ach_mark_sent(request: Request, paycheck_ids: str = Form(""), db=Depends(get_db)):
+    require_admin(request)
+    ids = _paycheck_ids(paycheck_ids)
+    if not ids:
+        raise HTTPException(status_code=400, detail="Choose a paycheck")
+    back = f"/crew/paycheck/{ids[0]}"
+    try:
+        worker_payouts.build_file(db, ids)
+    except worker_payouts.NotReady as exc:
+        return RedirectResponse(url=back + "?pay_error=" + urllib.parse.quote("; ".join(exc.problems)[:300]), status_code=303)
+    except worker_payouts.NotConfigured:
+        return RedirectResponse(url=back + "?pay_error=BANK_ENCRYPTION_KEY+is+not+set", status_code=303)
+    marked = worker_payouts.mark_sent(db, ids)
+    results = [worker_payouts.push_to_zoho(db, pid) for pid in ids]
+    failed = [msg for ok, msg in results if not ok]
+    if failed:
+        return RedirectResponse(url=back + "?pay_error=" + urllib.parse.quote("Marked paid. Zoho: " + "; ".join(failed))[:400], status_code=303)
+    return RedirectResponse(url=back + "?pay_ok=" + urllib.parse.quote(f"Marked paid ({marked}). Recorded in Zoho Books."), status_code=303)
+
+@app.post("/api/payouts/zoho/{paycheck_id}")
+async def payouts_zoho_retry(paycheck_id: int, request: Request, db=Depends(get_db)):
+    require_admin(request)
+    ok, msg = worker_payouts.push_to_zoho(db, paycheck_id)
+    key = "pay_ok" if ok else "pay_error"
+    return RedirectResponse(url=f"/crew/paycheck/{paycheck_id}?{key}={urllib.parse.quote(msg)}", status_code=303)
 
 # --- MESSAGING / COMMS CENTER ---
 

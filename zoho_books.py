@@ -325,6 +325,64 @@ def record_payment(payment_data: Dict[str, Any]) -> Optional[Dict]:
         return None
 
 
+def create_bill(bill_data: Dict[str, Any]) -> Optional[Dict]:
+    """Create a bill owed to a cleaner (vendor). Keys: vendor_id, bill_number, date, due_date, account_id, amount, description."""
+    if not zoho_client.is_configured() or not ORG_ID:
+        return None
+    headers = get_headers_with_org()
+    if not headers:
+        return None
+    payload = {
+        "vendor_id": bill_data["vendor_id"],
+        "bill_number": bill_data["bill_number"],
+        "date": bill_data["date"],
+        "due_date": bill_data["due_date"],
+        "line_items": [{
+            "account_id": bill_data["account_id"],
+            "description": (bill_data.get("description") or "Cleaner pay")[:200],
+            "rate": bill_data["amount"],
+            "quantity": 1,
+        }],
+    }
+    resp = zoho_client.api_request("POST", f"{BOOKS_BASE}/bills", json=payload, headers=headers)
+    if not resp or resp.status_code not in (200, 201):
+        print(f"[zoho_books] create_bill failed: {getattr(resp, 'status_code', None)}", flush=True)
+        return None
+    try:
+        return resp.json()
+    except Exception as e:
+        print(f"[zoho_books] create_bill parse error: {e}", flush=True)
+        return None
+
+
+def record_vendor_payment(payment_data: Dict[str, Any]) -> Optional[Dict]:
+    """Pay one bill from the Payroll bank account. Keys: vendor_id, bill_id, amount, date, paid_through_account_id, reference_number, description."""
+    if not zoho_client.is_configured() or not ORG_ID:
+        return None
+    headers = get_headers_with_org()
+    if not headers:
+        return None
+    payload = {
+        "vendor_id": payment_data["vendor_id"],
+        "payment_mode": "banktransfer",
+        "amount": payment_data["amount"],
+        "date": payment_data["date"],
+        "paid_through_account_id": payment_data["paid_through_account_id"],
+        "reference_number": payment_data["reference_number"],
+        "description": (payment_data.get("description") or "")[:200],
+        "bills": [{"bill_id": payment_data["bill_id"], "amount_applied": payment_data["amount"]}],
+    }
+    resp = zoho_client.api_request("POST", f"{BOOKS_BASE}/vendorpayments", json=payload, headers=headers)
+    if not resp or resp.status_code not in (200, 201):
+        print(f"[zoho_books] record_vendor_payment failed: {getattr(resp, 'status_code', None)}", flush=True)
+        return None
+    try:
+        return resp.json()
+    except Exception as e:
+        print(f"[zoho_books] record_vendor_payment parse error: {e}", flush=True)
+        return None
+
+
 def get_or_create_customer(customer_data: Dict[str, Any]) -> Optional[str]:
     """Find a Zoho Books contact by email/phone, or create one.
 

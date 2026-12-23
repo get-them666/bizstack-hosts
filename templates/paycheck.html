@@ -65,18 +65,25 @@
 
                 {% if is_admin %}
                 <div class="mt-6 p-4 rounded-xl bg-slate-50 border border-slate-200">
-                    <p class="text-sm font-bold text-slate-900">Pay this cleaner</p>
-                    <p class="text-xs text-slate-500 mt-1">Sends this paycheck to the cleaner's connected payout method (instant to eligible debit cards, including many Chime/Cash App/prepaid cards; otherwise standard payout).</p>
+                    <p class="text-sm font-bold text-slate-900">Pay this cleaner by bank file</p>
+                    <p class="text-xs text-slate-500 mt-1">Direct deposit (ACH) from Broom's Payroll account at Bluevine. Download the file, upload it to Bluevine, then mark the paycheck paid here.</p>
                     <div class="mt-2 text-xs text-slate-600">
-                        <p>Payout setup: {% if stub.get('stripe_payouts_enabled') %}<span class="text-emerald-600 font-semibold">Ready</span>{% elif stub.get('stripe_details_submitted') %}<span class="text-amber-600 font-semibold">Submitted (verifying)</span>{% elif stub.get('stripe_account_id') %}<span class="text-amber-600 font-semibold">Started but incomplete</span>{% else %}<span class="text-red-600 font-semibold">Not set up</span>{% endif %}</p>
-                        {% if stub.get('stripe_transfer_id') %}<p class="mt-1">Transfer: {{ stub.get('stripe_transfer_id') }}{% if stub.get('stripe_payout_id') %} · Payout: {{ stub.get('stripe_payout_id') }} ({{ stub.get('payout_method') or 'standard' }}){% endif %}</p>{% endif %}
-                        {% if stub.get('paid_at') %}<p class="mt-1">Paid at: {{ stub.get('paid_at') }}</p>{% endif %}
+                        <p>Bank account: {% if payout.bank_on_file %}<span class="text-emerald-600 font-semibold">on file, ending {{ payout.bank_last4 }}</span>{% else %}<span class="text-red-600 font-semibold">not on file</span>{% endif %}</p>
+                        <p class="mt-1">W-9: {% if payout.w9_on_file %}<span class="text-emerald-600 font-semibold">on file, ending {{ payout.tax_id_last4 }}</span>{% else %}<span class="text-red-600 font-semibold">not on file</span>{% endif %}</p>
+                        {% if stub.get('ach_sent_at') %}<p class="mt-1">Marked paid: {{ stub.get('ach_sent_at') }}</p>{% endif %}
+                        {% if stub.get('zoho_pushed_at') %}<p class="mt-1">Zoho Books: recorded</p>{% endif %}
                     </div>
                     {% if (stub.get('payout_status') or 'unpaid') not in ['paid', 'processing'] %}
-                    <form method="post" action="/api/paychecks/{{ stub['id'] }}/pay" class="mt-3" onsubmit="return confirm('Send ${{ '%.2f'|format(gross) }} to {{ stub['worker_name'] }} now?');">
-                        <button type="submit" class="px-5 py-2.5 text-sm font-bold text-white bg-emerald-600 hover:bg-emerald-700 rounded-xl transition-all" {% if not stripe_configured %}disabled{% endif %}>
-                            Pay Now
-                        </button>
+                    <div class="mt-3 flex flex-wrap gap-2">
+                        <a href="/api/payouts/ach?paycheck_ids={{ stub['id'] }}" class="px-5 py-2.5 text-sm font-bold text-white bg-slate-800 hover:bg-slate-900 rounded-xl">Download bank file</a>
+                        <form method="post" action="/api/payouts/ach/mark-sent" onsubmit="return confirm('Only confirm after the bank file is uploaded to Bluevine. Mark this paycheck paid?');">
+                            <input type="hidden" name="paycheck_ids" value="{{ stub['id'] }}">
+                            <button type="submit" class="px-5 py-2.5 text-sm font-bold text-white bg-emerald-600 hover:bg-emerald-700 rounded-xl">Mark paid</button>
+                        </form>
+                    </div>
+                    {% elif not stub.get('zoho_pushed_at') %}
+                    <form method="post" action="/api/payouts/zoho/{{ stub['id'] }}" class="mt-3">
+                        <button type="submit" class="px-5 py-2.5 text-sm font-bold text-white bg-violet-600 hover:bg-violet-700 rounded-xl">Record in Zoho Books</button>
                     </form>
                     {% endif %}
                 </div>

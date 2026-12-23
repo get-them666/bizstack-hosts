@@ -137,6 +137,31 @@
                     <div id="payout-card" class="hidden mb-4 p-4 rounded-2xl bg-slate-50 border border-slate-100">
                         <p class="text-sm font-bold text-slate-900">Direct deposit</p>
                         <p id="payout-status" class="text-xs text-slate-500 mt-1"></p>
+                        <details class="mt-3">
+                            <summary class="text-xs font-bold text-violet-700 cursor-pointer">Set up or update direct deposit</summary>
+                            <form id="bank-form" class="mt-3 space-y-2" onsubmit="event.preventDefault(); savePayout();">
+                                <p class="text-xs font-bold text-slate-700">Bank account</p>
+                                <input id="bank-holder" type="text" autocomplete="off" placeholder="Name on the bank account" class="w-full px-3 py-2 text-sm rounded-xl border border-slate-200">
+                                <input id="bank-routing" type="text" inputmode="numeric" maxlength="9" placeholder="Routing number (9 digits)" class="w-full px-3 py-2 text-sm rounded-xl border border-slate-200">
+                                <input id="bank-account" type="text" inputmode="numeric" maxlength="17" placeholder="Account number" class="w-full px-3 py-2 text-sm rounded-xl border border-slate-200">
+                                <select id="bank-type" class="w-full px-3 py-2 text-sm rounded-xl border border-slate-200">
+                                    <option value="checking">Checking</option>
+                                    <option value="savings">Savings</option>
+                                </select>
+                                <p class="text-xs font-bold text-slate-700 pt-2">Tax form (W-9)</p>
+                                <input id="tax-name" type="text" autocomplete="off" placeholder="Legal name, as on your tax return" class="w-full px-3 py-2 text-sm rounded-xl border border-slate-200">
+                                <select id="tax-type" class="w-full px-3 py-2 text-sm rounded-xl border border-slate-200">
+                                    <option value="ssn">Social Security number</option>
+                                    <option value="ein">Business EIN</option>
+                                </select>
+                                <input id="tax-id" type="text" inputmode="numeric" maxlength="11" placeholder="SSN or EIN (9 digits)" class="w-full px-3 py-2 text-sm rounded-xl border border-slate-200">
+                                <input id="tax-address" type="text" autocomplete="street-address" placeholder="Mailing address" class="w-full px-3 py-2 text-sm rounded-xl border border-slate-200">
+                                <label class="flex items-start gap-2 text-xs text-slate-600"><input id="tax-certify" type="checkbox" class="mt-0.5"><span>Under penalties of perjury, the tax details above are true, correct and complete.</span></label>
+                                <input id="payout-pin" type="password" inputmode="numeric" maxlength="4" placeholder="Your 4-digit PIN to confirm" class="w-full px-3 py-2 text-sm rounded-xl border border-slate-200">
+                                <button type="submit" class="w-full py-2.5 text-sm font-bold text-white bg-violet-600 hover:bg-violet-700 rounded-xl">Save direct deposit</button>
+                                <p id="payout-msg" class="text-xs text-slate-500"></p>
+                            </form>
+                        </details>
                     </div>
                     <div id="paychecks-list" class="space-y-3"></div>
                 </section>
@@ -388,9 +413,39 @@
 
         function renderPayout() {
             const p = state.payout || {};
-            $('payout-status').textContent = p.payouts_enabled
-                ? 'Direct deposit is set up.'
-                : 'Not set up yet. Ask the office to set up your direct deposit.';
+            if (p.payouts_enabled) {
+                $('payout-status').textContent = 'Direct deposit is set up. Bank account ending ' + p.bank_last4 + '.';
+                return;
+            }
+            const missing = [];
+            if (!p.bank_on_file) missing.push('bank account');
+            if (!p.w9_on_file) missing.push('tax form (W-9)');
+            $('payout-status').textContent = 'Not finished yet. Still needed: ' + missing.join(' and ') + '.';
+        }
+
+        async function savePayout() {
+            const msg = $('payout-msg');
+            const pin = $('payout-pin').value;
+            const saves = [];
+            if ($('bank-holder').value || $('bank-routing').value || $('bank-account').value) {
+                saves.push(['/api/worker/app/bank', { holder: $('bank-holder').value, routing: $('bank-routing').value,
+                    account: $('bank-account').value, account_type: $('bank-type').value, pin }]);
+            }
+            if ($('tax-name').value || $('tax-id').value || $('tax-address').value) {
+                saves.push(['/api/worker/app/tax', { legal_name: $('tax-name').value, tax_id: $('tax-id').value,
+                    tax_id_type: $('tax-type').value, address: $('tax-address').value,
+                    certify: $('tax-certify').checked ? 'yes' : '', pin }]);
+            }
+            if (!saves.length) { msg.textContent = 'Enter your bank account or tax form first.'; return; }
+            for (const [path, fields] of saves) {
+                const { res, data } = await api(path, { method: 'POST', body: new URLSearchParams(fields) });
+                if (!res.ok) { msg.textContent = data.message || 'Could not save. Try again.'; return; }
+                state.payout = data.payout || state.payout;
+            }
+            ['bank-holder', 'bank-routing', 'bank-account', 'tax-name', 'tax-id', 'tax-address', 'payout-pin'].forEach(id => $(id).value = '');
+            $('tax-certify').checked = false;
+            msg.textContent = 'Saved.';
+            renderPayout();
         }
 
         function renderPaychecks() {
