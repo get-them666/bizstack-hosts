@@ -1604,3 +1604,32 @@ Fix a gap in the inbound SMS flow: `/comms/sms-webhook` created a lead record fo
 - Broom's login is the same Zoho user as Construction. Org ID in code is the only boundary. Full separation needs a separate Zoho user.
 - `construction.env` has a stale `ZOHO_REFRESH_TOKEN`. The app uses its stored token. Do not rely on the env value.
 - Broom `hosts.env` still has Construction's Zoho app client ID and secret (same Zoho app). Harmless without a token, but it is cross-brand config.
+
+## 2026-12-23 — Cleaner direct deposit by ACH bank file (Zoho Books recording), Stripe payout button removed
+
+**Code:** `f01b78b` (pushed). Deployed by rsync and `docker compose up -d --build hosts`. Backup of env before change: `hosts.env.20261223-104200.pre-payroll-account`.
+
+**Changed:**
+- `worker_payouts.py` (new): cleaners' bank account and W-9 stored Fernet-encrypted (`BANK_ENCRYPTION_KEY`). Only last four digits shown again. NACHA PPD builder and validator ported from Construction's `direct_deposit.py`. `preflight` blocks a file unless bank, W-9, ACH settings, and amount are all present. Zoho push: vendor, bill, vendor payment from Payroll account, once per paycheck. Retry reuses the bill.
+- `main.py`: Crew app endpoints `POST /api/worker/app/bank`, `/bank/remove`, `/tax` (PIN-confirmed, W-9 certification required). Admin: `GET /api/payouts/ach?paycheck_ids=`, `POST /api/payouts/ach/mark-sent`, `POST /api/payouts/zoho/{id}`. Additive schema only: tables `worker_bank_accounts`, `worker_tax_forms`; columns `workers.zoho_vendor_id`, `worker_paychecks.ach_sent_at`, `zoho_bill_id`, `zoho_pushed_at`.
+- `zoho_books.py`: `create_bill`, `record_vendor_payment`.
+- `templates/app.html`: direct-deposit form in the Crew app (bank, W-9, PIN).
+- `templates/paycheck.html`: Stripe "Pay Now" replaced with Download bank file / Mark paid / Record in Zoho Books. Stripe payout routes are still in code but no longer reachable from the UI.
+- `test_worker_payouts.py`: 8 tests (encryption, routing, W-9 validation, NACHA totals, preflight blockers, Zoho idempotency and retry, missing Zoho accounts).
+
+**Verification:** full pytest (browser e2e excluded) 475 passed, 43 skipped. pyflakes clean for new files. Jinja parse OK for edited templates. Post-deploy: `/health` 200, `/app` 200, `/api/payouts/ach` 401, `/api/worker/app/bank` 401, `/api/worker/app/me` 401. Schema migration confirmed in the DB.
+
+**Env:** `ZOHO_BOOKS_PAYROLL_ACCOUNT_ID=1448764000000106002` (Broom Service Payroll, Bluevine 4862) set in `hosts.env`.
+
+**Still missing before anyone can be paid:**
+1. Bluevine ACH origination enabled on the Payroll account, and file-header values: `ACH_IMMEDIATE_DEST`, `ACH_IMMEDIATE_ORIGIN`, `ACH_COMPANY_ID`, `ACH_ODFI_ROUTING` (optional `ACH_COMPANY_NAME`, `ACH_DEST_NAME`). The bank file endpoint lists any that are missing and refuses to build.
+2. `ZOHO_BOOKS_WORKER_EXPENSE_ACCOUNT_ID` (expense account for cleaner bills). Needs Broom's Zoho connected first.
+3. Broom Zoho connect (Settings → Connect Zoho). Not done yet.
+
+**Not verified live:** Zoho bill and vendor-payment request shapes are from the Zoho Books v3 docs and are covered only by mocked tests. Bluevine acceptance of the file is unverified until a real test upload. The Crew app form was not run in a browser.
+
+**Open:**
+- 1099-NEC year-end reporting is not built.
+- Bank file is downloaded one paycheck at a time. The endpoint takes a comma list; no batch UI yet.
+- Client card payments still run on Stripe until Zoho payments are verified.
+- Bluevine letter lists Broom accounts under BuildStack Construction LLC. Confirm account holder.
