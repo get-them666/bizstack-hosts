@@ -1531,3 +1531,19 @@ Fix a gap in the inbound SMS flow: `/comms/sms-webhook` created a lead record fo
 - `NOTIFY_EMAIL` and `OWNER_MOBILE`/`OWNER_SMS_ENABLED` must be set in production `hosts.env` for owner alerts to actually leave the system. Without them, the `alerts` row is still written (visible on `/dashboard`/`/comms`) but email/SMS delivery is skipped.
 - `OPENAI_API_KEY` must be set for the AI assistant to generate replies (without it, callers/texters get the fallback "Message received. Our team will follow up.").
 - `SIGNALWIRE_PHONE` / `CONSTRUCTION_SIGNALWIRE_PHONE` and SignalWire webhook URLs must point to `/comms/voice-webhook` and `/comms/sms-webhook` on the public domain.
+
+## 2026-12-23 — Broom banking details + Zoho Books sync hook (isolated)
+
+**What was asked:** set Broom up with the same checking-account/payment-processing setup as Construction, but Broom must use its own books/accounting (no shared books).
+
+**Changes (Broom only):**
+- Added `deposit_instructions.py`, `zoho_client.py`, `zoho_books.py` (same safe pattern as Construction) and a Broom Settings “Business banking” card + `/api/settings/banking` route. Stores bank name, Zelle handle, routing, encrypted account number (last4 shown); values come from Broom `app_settings` only.
+- Added `/pay/deposit/{token}` (Broom-branded, noindex) showing Zelle/ACH details from the signed token. No Construction branding/phone.
+- Added best-effort `_record_broom_payment_in_books()` and called it from the Stripe `checkout.session.completed` booking-payment path. It only runs when Broom Zoho Books env vars are configured (`ZOHO_CLIENT_ID/SECRET/REFRESH_TOKEN`, `ZOHO_BOOKS_ORG_ID`, and optionally `ZOHO_BOOKS_BANK_ACCOUNT_ID` for Broom’s own Zoho Books bank account). It never blocks local ledger recording.
+- Copied the existing Bluevine/Zelle/routing/account settings into Broom’s `app_settings` (same bank details) so the card shows ready; no secrets committed.
+
+**Not done / needs owner (required to “hit Broom’s books”):**
+- Set Broom’s own Zoho Books credentials/org in `/opt/bizstack/hosts.env` (separate from Construction): `ZOHO_CLIENT_ID`, `ZOHO_CLIENT_SECRET`, `ZOHO_REFRESH_TOKEN`, `ZOHO_DC_SUFFIX`, `ZOHO_BOOKS_ORG_ID` (Broom’s Books org), and `ZOHO_BOOKS_BANK_ACCOUNT_ID` (Broom’s Zoho Books bank account for Bluevine 0894). Do NOT reuse Construction’s Zoho Books bank account ID for Broom unless it is intentionally the same Broom Books account. Back up hosts.env before editing.
+- Confirm Broom Zoho Payments/webhook setup only if Broom card processing moves to Zoho Payments; current Broom card processing remains Stripe.
+
+**Deploy:** py_compile clean. rsync to `/opt/bizstack/hosts`, `docker compose up -d --build hosts`, `/health` checked. Committed/pushed.

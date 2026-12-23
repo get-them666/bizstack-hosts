@@ -39,6 +39,9 @@ import lead_sources
 import inbound_email
 from analysis_service import RentalAnalysisService
 from stripe_service import StripeService
+import deposit_instructions
+import zoho_client
+import zoho_books
 import stripe
 import site_theme
 from signalwire_service import SignalWireService
@@ -7658,6 +7661,84 @@ async def comms_page(request: Request, db=Depends(get_db)):
 
 # --- SETTINGS ---
 
+
+def _docs_recipient(db) -> str:
+    saved = (_get_setting(db, "pnc_docs_email") or "").strip()
+    if saved:
+        return saved
+    return (os.getenv("BROOM_DOCS_EMAIL") or os.getenv("SMTP_FROM") or "").strip()
+
+
+def _broom_bank_details(getter) -> dict:
+    return deposit_instructions.details(getter)
+
+
+def _broom_ach_details(getter) -> dict:
+    return deposit_instructions.ach_details(getter)
+
+
+_BROOM_BOOKS_LAST_ERR = ""
+
+
+def _broom_books_configured() -> bool:
+    return bool(zoho_client.is_configured() and (os.getenv("ZOHO_BOOKS_ORG_ID") or "").strip())
+
+
+def _record_broom_payment_in_books(db, *, amount_cents: int, reference: str, description: str, payment_date=None, mode: str = "cash") -> bool:
+    """Best-effort record of a Broom payment in Zoho Books (Broom's own books).
+
+    Never raises; never blocks the local ledger. Returns True on success.
+    """
+    global _BROOM_BOOKS_LAST_ERR
+    if not _broom_books_configured():
+        _BROOM_BOOKS_LAST_ERR = "Zoho Books not configured for Broom"
+        return False
+    try:
+        customer = {
+            "name": "Broom Service Customer",
+            "company_name": "Broom Service",
+            "email": "",
+            "phone": "",
+            "address": "",
+            "city": "",
+            "state": "",
+            "zip_code": "",
+        }
+        contact_id = zoho_books.get_or_create_customer(customer)
+        if not contact_id:
+            _BROOM_BOOKS_LAST_ERR = "could not create/find Zoho Books contact"
+            return False
+        inv = zoho_books.create_invoice({
+            "customer_id": contact_id,
+            "date": (payment_date or date.today()).isoformat(),
+            "due_date": (payment_date or date.today()).isoformat(),
+            "line_items": [{"name": (description or "Broom service payment")[:120], "rate": round(amount_cents / 100.0, 2), "quantity": 1}],
+            "notes": reference or "",
+        })
+        invoice = (inv or {}).get("invoice") or {}
+        invoice_id = invoice.get("invoice_id")
+        if not invoice_id:
+            _BROOM_BOOKS_LAST_ERR = "Zoho Books invoice was not created"
+            return False
+        mode_map = {"stripe":"creditcard","card":"creditcard","ach":"banktransfer","zelle":"banktransfer","cash":"cash","check":"check","other":"others","venmo":"others"}
+        pay = zoho_books.record_payment({
+            "invoice_id": invoice_id,
+            "customer_id": contact_id,
+            "amount": round(amount_cents / 100.0, 2),
+            "date": (payment_date or date.today()).isoformat(),
+            "payment_mode": mode_map.get((mode or "").lower(), "cash"),
+            "description": description or "Broom service payment",
+            "reference_number": (reference or "")[:100],
+        })
+        if not pay:
+            _BROOM_BOOKS_LAST_ERR = "Zoho Books payment was not recorded"
+            return False
+        _BROOM_BOOKS_LAST_ERR = ""
+        return True
+    except Exception as e:
+        _BROOM_BOOKS_LAST_ERR = str(e)[:200]
+        print(f"[broom_books] record failed: {e}", flush=True)
+        return False
 def _disabled(var: str) -> bool:
     """True only when `var` is genuinely switched on.
 
@@ -7832,6 +7913,8 @@ async def settings_page(request: Request, db=Depends(get_db)):
         resimply_status = await asyncio.to_thread(
             resimply_service.verify, lambda k: _get_setting(db, k))
 
+    banking = _broom_bank_details(lambda k: _get_setting(db, k))
+    zoho_books_ready = _broom_books_configured()
     return templates.TemplateResponse(
         request=request,
         name="settings.html",
@@ -7866,6 +7949,10 @@ async def settings_page(request: Request, db=Depends(get_db)):
                 "enabled": (_get_setting(db, "call_forwarding_enabled") or "").lower() in ("1", "true", "yes"),
                 "owner_cell": _get_setting(db, "owner_personal_cell") or "",
             },
+            "banking": banking,
+            "zoho_books_ready": zoho_books_ready,
+            "zoho_books_bank_id_set": bool((os.getenv("ZOHO_BOOKS_BANK_ACCOUNT_ID") or "").strip()),
+            "docs_email": _docs_recipient(db),
         },
     )
 
@@ -9248,6 +9335,75 @@ async def save_email_settings(request: Request, db=Depends(get_db)):
     return RedirectResponse(url="/docs?saved=1", status_code=303)
 
 
+@app.post("/api/settings/banking")
+async def save_banking_settings(request: Request, pnc_account_last4: str = Form(""),
+                                pnc_routing_number: str = Form(""),
+                                zelle_handle: str = Form(""), pnc_account_number: str = Form(""),
+                                pnc_docs_email: str = Form(""),
+                                bank_name: str = Form(""),
+                                db=Depends(get_db)):
+    """Store Broom bank/Zelle details (same safe pattern as Construction)."""
+    require_admin(request)
+    digits = lambda raw: "".join(ch for ch in (raw or "") if ch.isdigit())
+    last4 = digits(pnc_account_last4)[-4:]
+    routing = digits(pnc_routing_number)
+    account = digits(pnc_account_number)
+    zelle = (zelle_handle or "").strip()
+    if last4 and len(last4) != 4:
+        return RedirectResponse(url="/settings?error=Last+four+must+be+4+digits#banking",
+                                status_code=status.HTTP_303_SEE_OTHER)
+    if routing and not (routing.isdigit() and len(routing) == 9):
+        return RedirectResponse(url="/settings?error=Routing+number+must+be+9+digits#banking",
+                                status_code=status.HTTP_303_SEE_OTHER)
+    if zelle and not deposit_instructions.normalize_zelle(zelle):
+        return RedirectResponse(url="/settings?error=Zelle+handle+must+be+a+phone+number+or+an+email+address#banking",
+                                status_code=status.HTTP_303_SEE_OTHER)
+    if account and not (4 <= len(account) <= 17):
+        return RedirectResponse(url="/settings?error=Account+number+should+be+4+to+17+digits#banking",
+                                status_code=status.HTTP_303_SEE_OTHER)
+    if account and not routing:
+        return RedirectResponse(url="/settings?error=Add+the+routing+number+with+the+account+number#banking",
+                                status_code=status.HTTP_303_SEE_OTHER)
+    docs_email = (pnc_docs_email or "").strip()
+    if docs_email and ("@" not in docs_email or " " in docs_email):
+        return RedirectResponse(url="/settings?error=The+documents+email+must+be+a+single+email+address#banking",
+                                status_code=status.HTTP_303_SEE_OTHER)
+    try:
+        deposit_instructions.save(lambda k, v: _set_setting(db, k, v), zelle, routing, account, bank=bank_name)
+    except deposit_instructions.NotConfigured as e:
+        return RedirectResponse(url=f"/settings?error={urllib.parse.quote(str(e))}#banking",
+                                status_code=status.HTTP_303_SEE_OTHER)
+    if docs_email:
+        _set_setting(db, "pnc_docs_email", docs_email)
+    if last4:
+        _set_setting(db, "pnc_account_last4", last4)
+    return RedirectResponse(url="/settings?saved=banking#banking", status_code=status.HTTP_303_SEE_OTHER)
+
+
+@app.get("/pay/deposit/{token}", response_class=HTMLResponse)
+async def broom_deposit_pay_page(token: str, request: Request, db=Depends(get_db)):
+    rec = deposit_instructions.record_from_token(token)
+    if not rec:
+        raise HTTPException(status_code=404, detail="Link not found")
+    ref = deposit_instructions.reference(rec["id"], kind=rec["kind"])
+    pay = deposit_instructions.details(lambda k: _get_setting(db, k))
+    # show ACH details only on this authenticated-by-token page
+    try:
+        ach = deposit_instructions.ach_details(lambda k: _get_setting(db, k))
+    except Exception:
+        ach = pay
+    return templates.TemplateResponse(request=request, name="deposit_pay.html", context={
+        "request": request,
+        "ref": ref,
+        "pay": ach,
+        "amount_cents": rec.get("amount_cents") or 0,
+        "brand": "Broom Service",
+        "company_name": "Broom Service",
+        "support_phone": os.getenv("SIGNALWIRE_PHONE", ""),
+    })
+
+
+
 # --- Back-log ---------------------------------------------------------------
 # Record real work that happened before it was entered, with its true date, so
 # revenue, bookings, and host relationships reflect reality.
@@ -9929,6 +10085,13 @@ async def payments_webhook(request: Request, db=Depends(get_db)):
                         (int(event_id), f"Host payment — {host_name} ({evt['service_type'] or 'service'})", amount_total),
                     )
                 db.commit()
+
+                # Best-effort Broom Zoho Books record (separate books/org configured via env).
+                try:
+                    desc = f"Host payment — {(evt['customer_name'] if evt else 'Host')} ({(evt['service_type'] if evt else 'service') or 'service'})"
+                    _record_broom_payment_in_books(db, amount_cents=amount_total, reference=f"stripe:{session.get('id')}", description=desc, mode="stripe")
+                except Exception as e:
+                    print(f"[broom_books] stripe webhook sync failed: {e}", flush=True)
 
     return Response(content='{"received": true}', media_type="application/json")
 
