@@ -1574,3 +1574,33 @@ Fix a gap in the inbound SMS flow: `/comms/sms-webhook` created a lead record fo
 - Payroll account 4862 (Zoho ID 1448764000000106002) is not wired to anything.
 
 **Correction to the 2026-12-23 banking entry:** it said "Committed/pushed" before those steps ran. Actual commits: `3c47718` (banking settings and Zoho hook), `416502c` (cryptography dependency), `cf17cad` (Crew app direct-deposit card). Each was deployed by rsync and `docker compose up -d --build hosts`.
+
+## 2026-12-23 — Broom Zoho connect, idempotent Stripe-to-Zoho posts, Crew payout copy
+
+**Code:** `1b0e2c5` (pushed). Deployed by rsync to `/opt/bizstack/hosts` and `docker compose up -d --build hosts`. Post-deploy: `/health` 200, `/oauth/zoho/connect` 401 when logged out (admin only), `/settings` 303, `/app` 200.
+
+**Changed:**
+- `zoho_oauth.py` (new): Broom's own Zoho sign-in. Books scope only (`ZohoBooks.fullaccess.all`). Redirect `https://bizstackperks.com/oauth/zoho/callback`. Refresh token stored in Broom `app_settings` (`zoho_refresh_token`), which zoho_client prefers.
+- `main.py`: `/oauth/zoho/connect` and `/oauth/zoho/callback`, admin only, with CSRF state. Settings banking card shows Connect/Reconnect Zoho and sign-in errors.
+- `_record_broom_payment_in_books`: posts once per booking. New additive columns `payments.zoho_invoice_id` and `payments.zoho_pushed_at`. A redelivered Stripe event does not repost. A failed payment retries on the same invoice. Contact is the booking's customer name, not one generic contact.
+- Crew app and web portal: broken Stripe payout button replaced with "Ask the office to set up your direct deposit."
+- `test_broom_zoho_books_dedupe.py`: 2 regression tests.
+
+**Verification:** full pytest 466 passed, 43 skipped, 6 errors. The errors are `tests/test_e2e_buttons.py`, which needs local uvicorn servers. Local `.venv` had no `cryptography`; installed it locally.
+
+**Owner steps to go live:**
+1. Zoho API console: add `https://bizstackperks.com/oauth/zoho/callback` as a redirect URI on the existing client.
+2. Broom Settings, Business banking: Connect Zoho, sign in with the Zoho account that owns the Broom Service org, Allow.
+
+**Accounting notes:**
+- Card payments post to Undeposited Funds in Zoho. Move them to Broom Service Payments when Stripe pays out.
+- Payments before Zoho is connected are not backfilled.
+- Zoho IDs: org `952544363`; Payments bank account `1448764000000105003` (`ZOHO_BOOKS_BANK_ACCOUNT_ID`); Payroll `1448764000000106002` (not wired).
+
+**Open:**
+- Direct deposit payouts are not built. Needs decisions: W-2 employees or 1099 contractors; bank file from Payroll 4862 or Zoho Payroll.
+- Bluevine letter (2026-12-22) lists the Broom accounts under BuildStack Construction LLC. Confirm the account holder.
+- Broom's Zoho org has two inactive accounts named "BuildStack Construction LLC" (0894, 1108). Delete them in Zoho.
+- Broom's login is the same Zoho user as Construction. Org ID in code is the only boundary. Full separation needs a separate Zoho user.
+- `construction.env` has a stale `ZOHO_REFRESH_TOKEN`. The app uses its stored token. Do not rely on the env value.
+- Broom `hosts.env` still has Construction's Zoho app client ID and secret (same Zoho app). Harmless without a token, but it is cross-brand config.
